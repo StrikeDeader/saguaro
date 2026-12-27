@@ -152,6 +152,31 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CU
   set(_maya_tests_default ON)
 endif()
 option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
+# The engines moved onto the model host (app/model_host/families.hpp has a row for each; docs/design/<NAME>-ON-HOST.md):
+# -DSAGUARO_HOST_<NAME>=ON registers the family in saguaro-model and links its engine (a GPU build; a CPU build declares
+# and plans it). OFF: saguaro-model does not know the family, its own program serves it.
+set(SAGUARO_HOST_FAMILIES ik2 ling ds4 mm3 glm hy4)
+foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
+  string(TOUPPER ${_f} _F)
+  option(SAGUARO_HOST_${_F} "saguaro-model carries the ${_f} family and its engine (not measured on a card yet)" OFF)
+endforeach()
+# These engines carry copies of each other's sources (src/ds4's and src/hy4's kernels and CPU rows), each built with its
+# own settings.  In one program they need names of their own: saguaro_host_own_names(<family> <target>...) builds the
+# targets with the namespaces below renamed (ds4 -> ds4_ling).  Nothing changes while the family's switch is off.
+set(SAGUARO_HOST_NAMES_ik2 ds4 hy4)
+set(SAGUARO_HOST_NAMES_ling ds4 hy4)
+set(SAGUARO_HOST_NAMES_mm3 ds4)
+set(SAGUARO_HOST_NAMES_hy4 ds4)
+function(saguaro_host_own_names family)
+  string(TOUPPER ${family} _F)
+  if(SAGUARO_HOST_${_F})
+    foreach(_t ${ARGN})
+      foreach(_n ${SAGUARO_HOST_NAMES_${family}})
+        target_compile_definitions(${_t} PRIVATE ${_n}=${_n}_${family})
+      endforeach()
+    endforeach()
+  endif()
+endfunction()
 option(MAYA_WERROR "Treat compiler warnings as errors" OFF)
 
 # Apple Silicon: maya-metal (GLM-5.3-Flash through ggml's Metal backend, cmake/metal_backend.cmake) and nothing else
@@ -428,6 +453,18 @@ add_library(saguaro_experts_residency STATIC runtime/experts/src/residency.cpp)
 target_include_directories(saguaro_experts_residency PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/runtime/experts/include)
 target_link_libraries(saguaro_experts_residency PUBLIC maya_warnings)
+# ---- saguaro_experts_tier -----------------------------------------------------
+# The bytes behind the residency rules (docs/design/EXPERTS-ON-HOST.md): the RAM store and the drive behind one
+# ExpertSource, the upload ring's bookkeeping and the CPU lane's split.  Host code, no device call.  Only host_mem.cpp
+# sees the QFN engine's headers (its NUMA mappings and address ranges), as saguaro_artifact's gguf_source.cpp does.
+add_library(saguaro_experts_tier STATIC runtime/experts/src/source.cpp runtime/experts/src/ram_store.cpp
+  runtime/experts/src/file_tier.cpp runtime/experts/src/host_mem.cpp runtime/experts/src/upload_ring.cpp
+  runtime/experts/src/cpu_lane.cpp engines/qfn/src/platform/numa.cpp)
+target_include_directories(saguaro_experts_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(saguaro_experts_tier PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/engines/qfn/include)
+find_package(Threads REQUIRED)
+target_link_libraries(saguaro_experts_tier PUBLIC saguaro_experts_residency Threads::Threads)
 # ---- maya_exec_choose --------------------------------------------------------
 # The pure exec::choose (PLAN-migration P9 item 1; PLAT-3): one parallel plan for every engine - the layer
 # split / tensor parallel / expert parallel per card set, the link each step's traffic takes (NVLink, P2P on
@@ -1079,6 +1116,19 @@ if(MAYA_BUILD_TESTS)
   add_executable(experts_residency_sim_test runtime/experts/tests/residency_sim_test.cpp)
   target_link_libraries(experts_residency_sim_test PRIVATE saguaro_experts_residency)
   add_test(NAME experts_residency_sim_test COMMAND experts_residency_sim_test)
+  # the RAM store and the drive behind one ExpertSource: made-up experts in small files, and what goes wrong (a short
+  # file, no memory, a refused pin, a stop in the middle, readers beside give-ways)
+  add_executable(experts_source_test runtime/experts/tests/source_test.cpp)
+  target_link_libraries(experts_source_test PRIVATE saguaro_experts_tier)
+  target_compile_definitions(experts_source_test PRIVATE
+    EXPERTS_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}/experts_source_test_files")
+  add_test(NAME experts_source_test COMMAND experts_source_test)
+  set_tests_properties(experts_source_test PROPERTIES TIMEOUT 120)
+  # the upload ring, the stream ring, the CPU lane's plan and its row split, against copies the test lands itself
+  add_executable(experts_ring_lane_test runtime/experts/tests/ring_lane_test.cpp)
+  target_link_libraries(experts_ring_lane_test PRIVATE saguaro_experts_tier)
+  add_test(NAME experts_ring_lane_test COMMAND experts_ring_lane_test)
+  set_tests_properties(experts_ring_lane_test PROPERTIES TIMEOUT 60)
 endif()
 # maya-ds4's Engram reader: a batch read ahead (a prompt's next part's rows) waits behind the others, every read the
 # file's bytes (src/ds4/ds4_engram_io.hpp; a file in the temp folder, host code only)
@@ -1394,7 +1444,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(maya_engine STATIC src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/expert_cache.cpp
-    src/core/glm_model.cu src/core/glm_fast_path.cu src/core/glm_prefill.cu src/core/glm_multi.cu src/core/glm_rows.cu
+    src/core/glm_model.cu src/core/glm_fast_path.cu src/core/glm_prefill.cu src/core/glm_multi.cu src/core/glm_host.cu src/core/glm_rows.cu
     src/core/glm_window.cu src/core/glm_dflash.cu src/core/glm_mtp.cu src/core/glm_mtp_rows.cu)
   target_include_directories(maya_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # maya_spec since int-136: glm_dflash.cu's lookup block (port-maya-1166, PR #1166) calls SuffixDrafter's
@@ -1530,17 +1580,7 @@ int main() {
 
   add_executable(maya src/program/generate.cpp)
   set_target_properties(maya PROPERTIES OUTPUT_NAME saguaro-glm)   # the program's name (the target keeps its old one)
-  # the GLM family's ARCH 3 seat (models/glm/, PLAN-p7-glm-port-1 unit 1): the declaration (glm_spec.hpp), the
-  # Model implementation over this engine (glm_runtime.cpp) and the registration (register.cpp) compile here -
-  # the Model needs the engine's objects. The include seats: models/ (the family's headers), the runtime's
-  # seats (model.hpp reaches the planner's verdict, the exec plan, the sampler's window type), include/ (the
-  # engine's maya/core headers; maya_engine already exports it PUBLIC, listed here as the Hy4 port lists it).
-  target_include_directories(maya PRIVATE ${_maya_gpu_include_directories}
-                           ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/models
-                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/include
-                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/exec/include
-                           ${CMAKE_CURRENT_SOURCE_DIR}/runtime/sample/include)
-  target_sources(maya PRIVATE models/glm/glm_runtime.cpp models/glm/register.cpp)
+  target_include_directories(maya PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(maya PRIVATE maya_engine maya_prefill maya_spec ${_maya_gpu_runtime_target})
 
   # DeepSeek-V4.1-Flash (EXL3, tools/ds4/pack.py; or a GGUF, tools/ds4/pack_gguf.py): its own engine over the kernel
@@ -1558,7 +1598,7 @@ int main() {
     add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_vision.cu
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
                               src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp
-                              src/ds4/ds4_arch_defaults.cpp
+                              src/ds4/ds4_arch_defaults.cpp src/ds4/ds4_module_warm.cpp src/ds4/ds4_startup.cpp
                               # (fix pass 3, the review's item 5: the elastic pool's VMM calls are the runtime's -
                               # the pool holds a saguaro::mem::Backend* and calls the family (MANAGER RULING 12-21
                               # Q3); CudaBackend's implementation (the one source of the CUDA driver-entry and the
@@ -1605,10 +1645,9 @@ int main() {
     target_include_directories(maya-ds4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(maya-ds4 PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
                           ${_maya_gpu_blas_target})
-    # PLAN-p7-ds4-port-1 unit 1: the DS4 family's Model (models/ds4/ds4_runtime.cpp) and its
-    # registration (models/ds4/register.cpp) compile into the engine binary - the registrar runs at
-    # start, nothing in the engine path calls it yet (the old path stays the default until units 2-3
-    # and the card gates; the plan's "behind the existing engine path")
+    # the DS4 family's Model on the model host (models/ds4/ds4_runtime.cpp), built with the engine it wraps; this
+    # program's own path never calls it (SAGUARO_HOST_DS4=ON links these objects into saguaro-model)
+    set_source_files_properties(models/ds4/register.cpp PROPERTIES COMPILE_DEFINITIONS SAGUARO_HOST_DS4=1)
     target_sources(maya-ds4 PRIVATE models/ds4/ds4_runtime.cpp models/ds4/register.cpp)
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's dense GEMMs: ds4_lt.cu)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
@@ -1819,19 +1858,24 @@ int main() {
     # (AMD (HIP) builds the same engine: the EXL3 kernels' HIP paths as the shared exl3.cu's, tensor parallel over
     #  peer copies, the DSpark draft and the vision tower through hipBLAS - include/saguaro/hip_compat)
     set(_mm3_nv_sources src/mm3/mm3_exl3.cu src/mm3/mm3_dspark.cu src/mm3/mm3_vision.cu src/mm3/mm3_tp.cu)
-    add_executable(maya-mm3 src/mm3/mm3_main.cpp src/mm3/mm3_model.cu src/mm3/mm3_kernels.cu src/mm3/mm3_cpu.cpp
+    # (the engine as a library: saguaro-mm3's program and the model host's family - models/mm3 - link the same objects)
+    add_library(mm3_engine STATIC src/mm3/mm3_model.cu src/mm3/mm3_kernels.cu src/mm3/mm3_cpu.cpp
                             src/mm3/mm3_host.cpp ${_mm3_nv_sources} ${_mm3_gguf_sources} ${_mm3_gguf_cpu_sources})
+    add_executable(maya-mm3 src/mm3/mm3_main.cpp)
     set_target_properties(maya-mm3 PROPERTIES OUTPUT_NAME saguaro-mm3)   # the program's name (the target keeps its old one)
+    target_include_directories(mm3_engine PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
     target_include_directories(maya-mm3 PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
     # (the CPU lane: the shared CPU EXL3 kernels, used as they are; ggml-cpu's dots for a GGUF's experts)
-    target_link_libraries(maya-mm3 PRIVATE maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
-                                           ${_maya_gpu_blas_target})
+    target_link_libraries(mm3_engine PUBLIC maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
+                                            ${_maya_gpu_blas_target})
+    target_link_libraries(maya-mm3 PRIVATE mm3_engine)
     # (ds4_iq.cu without the rest of maya-ds4: its dependent launch (src/ds4/ds4_pdl.cuh) and its AMD prompt experts'
     #  MMQ (MAYA_DS4_EXPERT_MMQ) left out - MiniMax's kernels launch as before)
-    target_compile_definitions(maya-mm3 PRIVATE MAYA_DS4_IQ_ONLY)
+    target_compile_definitions(mm3_engine PRIVATE MAYA_DS4_IQ_ONLY)
+    saguaro_host_own_names(mm3 mm3_engine maya-mm3)
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's dense GEMMs on AMD: ds4_lt.cu, measured)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
-      target_link_libraries(maya-mm3 PRIVATE roc::hipblaslt)
+      target_link_libraries(mm3_engine PUBLIC roc::hipblaslt)
     endif()
     # Tencent's Hy4-flash (a GGUF set, tools/hy4/pack_gguf.py): its own engine (src/hy4) on the ggml block-type kernels
     # and CPU rows of src/hy4/ds4 (upstream Maya v1.1.72's src/ds4/ds4_iq* + our AVX1 rows; the other engines keep
@@ -1852,6 +1896,7 @@ int main() {
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads)
       target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+      saguaro_host_own_names(hy4 maya-hy4)
       if(MAYA_ENABLE_HIP)   # (G12: the elastic K / V of the whole-context rows (src/hy4/hy4_elastic.hpp) grows on
                             #  hipMemAddressReserve / hipMemCreate / hipMemMap when this ROCm ships them, as
                             #  saguaro-ik2's does; where a piece is missing the engine allocates the rows whole for
@@ -2035,7 +2080,7 @@ int main() {
       endif()
     endif()
     if(_mm3_filter)
-      foreach(_t maya-mm3 mm3_exl3_test mm3_gguf_test mm3_kv_test mm3_kernels_test)
+      foreach(_t mm3_engine maya-mm3 mm3_exl3_test mm3_gguf_test mm3_kv_test mm3_kernels_test)
         if(TARGET ${_t})
           set_target_properties(${_t} PROPERTIES CUDA_ARCHITECTURES "${_mm3_archs}")
         endif()
@@ -2178,6 +2223,21 @@ int main() {
         target_link_libraries(saguaro-ik2 PRIVATE roc::hipblaslt)
       endif()
     endif()
+    # (the same engine as a library for the model host, src/ik2/ik2_host.hpp: models/ik2 links it)
+    if(SAGUARO_HOST_IK2)
+    get_target_property(_ik2_eng_src saguaro-ik2 SOURCES)
+    get_target_property(_ik2_eng_inc saguaro-ik2 INCLUDE_DIRECTORIES)
+    get_target_property(_ik2_eng_def saguaro-ik2 COMPILE_DEFINITIONS)
+    get_target_property(_ik2_eng_lib saguaro-ik2 LINK_LIBRARIES)
+    add_library(ik2_engine STATIC ${_ik2_eng_src})
+    target_include_directories(ik2_engine PRIVATE ${_ik2_eng_inc})
+    target_compile_definitions(ik2_engine PRIVATE ${_ik2_eng_def} SAGUARO_IK2_HOSTED=1)
+    target_link_libraries(ik2_engine PRIVATE ${_ik2_eng_lib})
+    if(TARGET maya_build_id)
+      add_dependencies(ik2_engine maya_build_id)
+    endif()
+    saguaro_host_own_names(ik2 ik2_engine)
+    endif()
     # (the kernels against a double reference, no model: the card check tools/ik2/t4_check.sh runs it)
     add_executable(ik2_kernels_test tests/ik2_kernels_test.cu)
     target_link_libraries(ik2_kernels_test PRIVATE ik2_kernels)
@@ -2190,6 +2250,9 @@ int main() {
     add_executable(strata_fmt_gpu_test tests/strata_fmt_gpu_test.cu)
     target_link_libraries(strata_fmt_gpu_test PRIVATE ik2_kernels strata_fmt)
     set(_ik2_targets ik2_kernels saguaro-ik2 ik2_kernels_test strata_fmt_gpu_test)
+    if(TARGET ik2_engine)
+      list(APPEND _ik2_targets ik2_engine)
+    endif()
     # (the probe's exact dot comparison is a special build: RQ_PROBE=1 compiles experts_rdna_iq_probe into
     #  ik2_kernels and the test's probe block in, and the test runs it under IK2_RQ_PROBE=1.  OFF by default -
     #  the standard ik2_rdna_iq_test is the generic bit-compare and carries no probe, so this changes nothing
@@ -2324,12 +2387,15 @@ int main() {
   #  configure - saguaro.py's compile_engine_hip passes them for the whole build - so saguaro-ling needs no
   #  forwarding of its own, the way engines/qfn's ExternalProject does)
   if(_ling_os AND ((MAYA_ENABLE_CUDA AND (_ling_archs OR NOT _ling_filter)) OR MAYA_ENABLE_HIP))
-    add_executable(saguaro-ling src/ling/ling_main.cu src/ling/ling_model.cu src/ling/ling_kernels.cu src/ling/ling_vision.cu
+    # (ling_engine: everything but the program's main, for saguaro-ling and for the model host's family, models/ling)
+    add_library(ling_engine OBJECT src/ling/ling_model.cu src/ling/ling_kernels.cu src/ling/ling_vision.cu
                                 src/ling/ling_parity.cpp src/ling/ling_ds4_compat.cu
                                 src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp
                                 src/kernels/cuda/glmd_dec.cu src/kernels/cuda/glmd_batch.cu
                                 src/ds4/ds4_iq.cu src/hy4/ds4/ds4_iq_cpu.cpp src/ds4/ds4_lane_parity.cpp
                                 src/hy4/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_lt.cu)
+    add_executable(saguaro-ling src/ling/ling_main.cu)
+    target_link_libraries(saguaro-ling PRIVATE ling_engine)
     if(MSVC OR _maya_clang_cl)   # (no contraction either way: the CPU lane's rows must match the GPU's bit for bit)
       set_source_files_properties(src/ling/ling_parity.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
     else()
@@ -2340,14 +2406,15 @@ int main() {
     #  links, and ling_parity.cpp's TU, which reads ds4_gguf_cpu.hpp directly and hy4_lane.hpp's copy of it, sees the
     #  entities once; the unchanged ones (ds4_os.hpp, ds4_watchdog.hpp, ds4_lane_parity.hpp, ds4_par_exp.h,
     #  ds4_cpu_prepare_rows.hpp, ds4_iq1_codes.hpp, ds4_pdl.cuh, ds4_mx_kern.inc) come from src/ds4)
-    target_include_directories(saguaro-ling PRIVATE ${_maya_gpu_include_directories} include src/ling src/hy4
+    target_include_directories(ling_engine PUBLIC ${_maya_gpu_include_directories} include src/ling src/hy4
                                                     src/ds4 src/mm3 src/kernels/cuda third_party/ggml)
-    target_link_libraries(saguaro-ling PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target}
+    target_link_libraries(ling_engine PUBLIC maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target}
                                                ${_maya_gpu_blas_target} Threads::Threads)
     # MAYA_LING_SWIGLU: the post-SiLU clamp (a negative limit) in the shared kernel sources (ds4_iq.cu, ds4_iq_cpu.cpp,
     # ds4_lane_parity.cpp, ds4_par_exp.h) - defined for this target ONLY, so every other engine compiles exactly the
     # sources it had before Ling
-    target_compile_definitions(saguaro-ling PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
+    target_compile_definitions(ling_engine PUBLIC MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS MAYA_LING_SWIGLU)
+    saguaro_host_own_names(ling ling_engine saguaro-ling)
     if(MAYA_ENABLE_HIP)   # (L11, PLAN-l11-ling-hip-elastic: the elastic K/V and the give-way expert pool (src/ling/
                           #  ling_model.cu over src/ling/ling_vmm.hpp) grow on hipMemAddressReserve / hipMemCreate /
                           #  hipMemMap when this ROCm ships them, as saguaro-hy4's, saguaro-ik2's and saguaro-glm's
@@ -2387,18 +2454,18 @@ int main() {
         set(_ling_hip_vmm ${LING_HIP_HAS_VMM})
       endif()
       if(_ling_hip_vmm)
-        target_compile_definitions(saguaro-ling PRIVATE SAGUARO_LING_HIP_VMM=1)
+        target_compile_definitions(ling_engine PUBLIC SAGUARO_LING_HIP_VMM=1)
         message(STATUS "Saguaro: saguaro-ling grows its K / V on HIP virtual memory")
       elseif(NOT WIN32)   # (Windows said so above; here a ROCm that ships no VMM)
         message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-ling keeps its K / V one carve")
       endif()
     endif()
     if(_ling_filter)
-      set_target_properties(saguaro-ling PROPERTIES CUDA_ARCHITECTURES "${_ling_archs}")
+      set_target_properties(ling_engine saguaro-ling PROPERTIES CUDA_ARCHITECTURES "${_ling_archs}")
     endif()
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (ds4_lt.cu's dense GEMMs on AMD, as saguaro-hy4's)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
-      target_link_libraries(saguaro-ling PRIVATE roc::hipblaslt)
+      target_link_libraries(ling_engine PUBLIC roc::hipblaslt)
     endif()
     if(MAYA_BUILD_TESTS)
       add_executable(ling_kernels_test tests/ling_kernels_test.cu src/ling/ling_kernels.cu)
@@ -3726,8 +3793,8 @@ endif()
 # the same flags as before (after the gencode flags now, not before them - the same code); the genex keeps it off
 # the HIP pass and off every C++ file.
 if(_maya_pascal_dlcm)
-  foreach(_t maya_core maya_kernels maya_engine maya_prefill maya maya-ds4 maya-mm3 maya-hy4
-             ik2_kernels saguaro-ik2 saguaro-ling maya_mmq)
+  foreach(_t maya_core maya_kernels maya_engine maya_prefill maya maya-ds4 mm3_engine maya-hy4
+             ik2_kernels saguaro-ik2 ik2_engine ling_engine saguaro-ling maya_mmq)
     if(TARGET ${_t})
       target_compile_options(${_t} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas -dlcm=ca>)
     endif()
@@ -3742,14 +3809,26 @@ add_subdirectory(models/glimmer)
 add_subdirectory(models/ds4)
 
 # GLM-5.3-Flash (glm5-next's engine; PLAN-p7-glm-port-1 unit 1): the family's ARCH 3 declaration's two CPU
-# tests (the declaration's arithmetic, the Ledger route). The Model implementation + registration compile
-# into maya (the root CMakeLists' target_sources); the engine itself is src/core/glm_*.cu.
+# tests (the declaration's arithmetic, the Ledger route). The Model is over maya_engine
+# (src/core/glm_*.cu) where that is built.
 add_subdirectory(models/glm)
 # QFN (engines/qfn's two shapes - Qwen3.8-Flash-Next / Qwen4-35B-A3B; PLAN-p4-qfn-model-1 part 1 / MU-6):
 # the family's ARCH 3 declaration (qfn_spec.hpp - the eight state parts in the runtime's form), the Model
 # seat over today's engine (qfn_model.cpp - refuses by name until MU-6's routing unit extracts the
 # engine's host API) and their ctest. The library is CPU code; it links into saguaro-model below.
 add_subdirectory(models/qfn)
+# The families of SAGUARO_HOST_FAMILIES: their declaration, plan and CPU tests in every build
+add_subdirectory(models/ik2)   # Inkling 2 over src/ik2's engine
+add_subdirectory(models/ling)   # Ling-3.2-air over src/ling's engine
+add_subdirectory(models/mm3)   # MiniMax-M3.1-Flash over src/mm3's engine
+foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
+  foreach(_t ${_f}_model hy4_host_check ik2_card_test)   # (the family over its engine, and the card checks that read its headers)
+    if(TARGET ${_t} AND _t MATCHES "^${_f}_")
+      saguaro_host_own_names(${_f} ${_t})
+    endif()
+  endforeach()
+endforeach()
+add_subdirectory(models/hy4)   # Hy4-Flash over src/hy4's engine
 
 # kernel-names-143 step 3: no strong symbol defined twice among the kernel
 # libraries one program links (saguaro-model links maya_kernels_cpu and
@@ -3811,6 +3890,19 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
 endif()
 add_executable(saguaro-model app/model_host/main.cpp)
 target_link_libraries(saguaro-model PRIVATE saguaro_host nemochonk_model glimmer_model qfn_model maya_warnings)
+foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)
+  string(TOUPPER ${_f} _F)
+  if(SAGUARO_HOST_${_F})
+    target_link_libraries(saguaro-model PRIVATE ${_f}_model)
+    target_compile_definitions(saguaro-model PRIVATE SAGUARO_HOST_${_F}=1)
+  endif()
+endforeach()
+# DeepSeek-V4.1's engine (docs/design/DS4-ON-HOST.md) is maya-ds4's own objects but its main
+if(SAGUARO_HOST_DS4 AND TARGET maya-ds4)
+  target_sources(saguaro-model PRIVATE
+                 $<FILTER:$<TARGET_OBJECTS:maya-ds4>,EXCLUDE,ds4_main|backend_cuda|device_arena_backend>)
+  target_link_libraries(saguaro-model PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_blas_target})
+endif()
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   # (PLAN-rt-device-arena item 3: the DeviceArena's backends - the CUDA VMM ops and the HIP dynamic pool -
   # compile in every GPU build, so the HIP syntax check and the CUDA build see them; nothing calls them
@@ -3900,6 +3992,11 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(host_devices_test PRIVATE saguaro_host saguaro_toy_family maya_warnings)
   add_test(NAME host_devices_test COMMAND host_devices_test)
   set_tests_properties(host_devices_test PROPERTIES TIMEOUT 120 LABELS host)
+  # every family's experts' RAM through the one booking (Placement::expert_ram_bytes)
+  add_executable(expert_ram_test app/model_host/tests/expert_ram_test.cpp)
+  target_link_libraries(expert_ram_test PRIVATE saguaro_host maya_warnings)
+  add_test(NAME expert_ram_test COMMAND expert_ram_test)
+  set_tests_properties(expert_ram_test PROPERTIES LABELS host)
   # the device set: the families' placement reports, the per-card plan, a refusal, the parts on their cards (gpu::fake)
   add_executable(host_place_test app/model_host/tests/host_place_test.cpp runtime/mem/src/part_memory_device.cpp
                                  runtime/mem/src/backend_cuda.cpp)
@@ -3938,6 +4035,19 @@ if(MAYA_BUILD_TESTS)
                                ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml)
     target_link_libraries(saguaro-model-fake PRIVATE saguaro_host maya_gpu_fake glimmer_model nemochonk_mtp nemochonk_kernels nemochonk_moe
                           nemochonk_vision maya_artifact maya_sample maya_mem_planner maya_exec_comm maya_warnings)
+    foreach(_f IN LISTS SAGUARO_HOST_FAMILIES)   # (every ported family's plan on the fake cards, whatever the switches say)
+      string(TOUPPER ${_f} _F)
+      target_link_libraries(saguaro-model-fake PRIVATE ${_f}_model)
+      target_compile_definitions(saguaro-model-fake PRIVATE SAGUARO_HOST_${_F}=1)
+    endforeach()
+    # DeepSeek-V4.1's plan on a fake 24 GiB card, from a made-up pack ds4_pack_test writes
+    add_test(NAME ds4_pack_write COMMAND ds4_pack_test --write ${PROJECT_BINARY_DIR}/ds4-fixtures/Made-Up/maya-ds4)
+    set_tests_properties(ds4_pack_write PROPERTIES FIXTURES_SETUP ds4_fixtures LABELS host)
+    add_test(NAME ds4_host_plan COMMAND saguaro-model-fake --plan --family ds4 --pack
+             ${PROJECT_BINARY_DIR}/ds4-fixtures/Made-Up/maya-ds4 --devices 0 --max-context 1048576 --parallel 2)
+    set_tests_properties(ds4_host_plan PROPERTIES FIXTURES_REQUIRED ds4_fixtures LABELS host
+                         ENVIRONMENT "MODEL_HOST_TEST_FAKE_CARDS=1;MODEL_HOST_TEST_FAKE_MIB=24576"
+                         PASS_REGULAR_EXPRESSION "card 0: must")
   endif()
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
@@ -3975,6 +4085,8 @@ endif()
 # saguaro-qfn (the strata target's OUTPUT_NAME - no renaming), libsaguaro_kq.so + libsaguaro_kq_tab.so (one set, loaded
 # from the binary's folder).
 option(SAGUARO_QFN "Build the QFN engine (engines/qfn) as saguaro-qfn" OFF)
+# QFN inside saguaro-model (models/qfn/qfn_host.hpp).  Off: every saguaro-model build would compile the QFN engine.
+option(SAGUARO_QFN_HOST "Link the QFN engine into saguaro-model (needs SAGUARO_QFN; served with SAGUARO_QFN_HOST=1 set)" OFF)
 set(SAGUARO_QFN_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp" CACHE PATH "the llama.cpp checkout engines/qfn takes ggml from")
 set(SAGUARO_QFN_ISA_FLOOR "" CACHE STRING "CPU floor for an all-pre-Turing engines/qfn build: empty (this host), avx or none (issue #1: the setup names it on an AVX1-only PC)")
 if(SAGUARO_QFN)
@@ -4124,6 +4236,11 @@ elseif(SAGUARO_QFN AND MAYA_ENABLE_HIP)
   #  integrated chip stayed visible to every start - 1.3.11 hip-hide-igpu.  engines/qfn builds its own as
   #  strata-device-qfn -> qfn/strata-device, since the top project's strata-device is another tool in build/)
   add_custom_target(saguaro-qfn DEPENDS strata strata-device-qfn)
+endif()
+
+if(TARGET saguaro_qfn_host)
+  target_link_libraries(saguaro-model PRIVATE saguaro_qfn_host)
+  target_compile_definitions(saguaro-model PRIVATE SAGUARO_QFN_HOST_ENGINE=1)
 endif()
 
 # the glm-dsa (GLM-5.3) sources and tests, kept in their own file

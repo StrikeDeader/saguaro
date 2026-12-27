@@ -9,6 +9,21 @@
 
 namespace mm3::gg {
 
+// the device scratch of mm3_gguf.cu's kernels, a stream's (here: the declaration counts it without a GPU header)
+constexpr int kMaxEnt = 16;          // a window's tokens at most (mm3_model.cu's kWin)
+constexpr int kMaxEmbd = 8192;       // n_embd and n_ff at most (MiniMax-M3.1: 6144, 3072)
+constexpr int kMaxQK = 16384;        // a GEMV's inputs at most (the dense MLP's down: 12288)
+constexpr int kMvInputs = 8 * 16;    // x3::kMaxMvJobs x x3::kMaxMvCols
+constexpr size_t kBand = 64u << 20;  // a GEMM's FP16 weight band (bytes): the rows decoded at a time
+constexpr size_t kNx = (size_t) kMaxEnt * kMaxEmbd, kNh = (size_t) kMaxEnt * 8 * kMaxEmbd,
+                 kNm = (size_t) kMvInputs * kMaxQK;
+inline size_t scratch_bytes() {
+    // (+ cuBLAS' workspace, and ds4_iq's light sets' int8 rows - 512 experts x 16 rows of up to 8192 values - which it
+    //  takes on a stream's first prompt)
+    const size_t n8 = kNx + kNh + kNm;
+    return 2 * (size_t) 8 * kMaxEmbd * 4 + n8 + n8 / 32 * 4 + kNm / 32 * 4 + kBand + (16u << 20) + (72u << 20);
+}
+
 /// F16 bits -> F32, exactly (subnormals too).
 inline float host_f16(uint16_t h) {
     const uint32_t sign = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;

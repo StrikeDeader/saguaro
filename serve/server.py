@@ -218,6 +218,7 @@ from serve.update import RESTART_EXIT, Updater, engine_stale_note  # noqa: E402
 import config_names  # noqa: E402  (tools/) the config name family: saguaro-<model>.json, the old maya- one found too
 import config_values as CV  # noqa: E402  (tools/) where a config keeps its context, answers at once, cards and files
 from serve import host_copies  # noqa: E402  (several engines of one model behind this server)
+from serve import qfn_host  # noqa: E402  (a saguaro-qfn config over the model host)
 from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 import settings_schema  # noqa: E402  (tools/) the user-settings schema and the old-form mapping (1.4 P6)
@@ -4990,7 +4991,7 @@ class Service:
         top = info.get("logprobs")
         return {"engine": getattr(self, "engine_kind", None) or "maya",
                 "logprobs": top if isinstance(top, int) else 0,
-                "images": self.vision is not None,
+                "images": self.reads_images,
                 "parallel": max(1, int(getattr(self.engine, "multi", 0) or 1)),
                 "max_context": getattr(self.engine, "max_context", None),
                 "repeatable": bool(getattr(self.engine, "repeatable", False))}
@@ -5066,6 +5067,11 @@ class Service:
         cfg = models.read(Path(self.config_path))
         level = turbo_registry.resolve(cfg, ask)
         return None if level is None else turbo_live.normalize_turbo(level)
+
+    @property
+    def reads_images(self) -> bool:
+        """Pictures are read: by the server's own reader, or by the model host's tower."""
+        return self.vision is not None or bool(getattr(self.engine, "images", False))
 
     def turbo_skip_supported(self) -> bool:
         """PLAN-p5: whether this engine applies the skip half of the live Turbo.  The engines do (GLM, DeepSeek,
@@ -7072,7 +7078,8 @@ class Service:
             # gl-pictures-141 step 2: the family's own prepare and marker swap (NemoChonk's [IMG] and
             # Glimmer's <|patch|> - each family's serve/families/ module); the rest of the step is the
             # family's.
-            prep = glimmer if getattr(self.template, "glimmer", False) else nemochonk
+            prep = (qwen4 if getattr(self.engine, "family", None) == "qfn"
+                    else glimmer if getattr(self.template, "glimmer", False) else nemochonk)
             # (glimmer-video-bounds-144 item 1: the request's cancel reaches the media step - a client that
             #  leaves during a decode stops it instead of paying it; prepare_videos checks it between its
             #  videos and inside the decode, and the branch's own check below covers the pictures)
@@ -8233,7 +8240,8 @@ class Service:
                     think_budget, soft = self.lowered_think_budget(
                         think_budget, max_new, 1, reserve_answer=bool(getattr(self.template, "qwen4", False)))
                 if host and self.host_close and self.think_budget > 0:
-                    b, s_ = self.lowered_think_budget(self.think_budget, max_new, len(self.host_close))
+                    b, s_ = self.lowered_think_budget(self.think_budget, max_new, len(self.host_close),
+                                                      reserve_answer=bool(getattr(self.template, "qwen4", False)))
                     sampling = {**(sampling or {}), "_think_budget": b, "_think_soft": s_ or b, "_think_hard": b,
                                 "_think_end": self.host_close[0], "_think_close": self.host_close,
                                 "_think_head": self.host_think}
@@ -10503,7 +10511,7 @@ def make_handler(svc: Service):
                                    "model_label": svc.model_label,   # (the model first: "GLM-5.3 · Maya-S24")
                                    "model_name_pretty": svc.model_name_pretty,   # (the two parts a page names with:
                                    "model_quant": svc.model_quant,   #  "Qwen3.8 Flash Next" + "Q8_0"; None: not said)
-                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
+                                  "images": svc.reads_images, "api_key": bool(svc.api_key), "defaults": rec,
                                   "version": SAGUARO_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
                                   "engine_stamp": eng_stamp,
                                   **({"overallocated": True} if over_alloc else {}),
@@ -10615,7 +10623,7 @@ def make_handler(svc: Service):
                              # no max_output_tokens: a client asking for the whole context as output gets a 400)
                              "context_length": svc.engine.max_context,
                              # (videos: the llama.cpp encoder's - GLM's; DeepSeek's encoder reads pictures only)
-                             "architecture": {"input_modalities": ["text"] if svc.vision is None else
+                             "architecture": {"input_modalities": ["text"] if not svc.reads_images else
                                               ["text", "image", "video"] if isinstance(svc.vision, Vision) else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
@@ -11030,7 +11038,7 @@ def make_handler(svc: Service):
             params["n_predict"] = svc.shared.get("max_tokens", -1)
             props = {"default_generation_settings": {"n_ctx": svc.engine.max_context, "params": params},
                      "total_slots": max(1, int(getattr(svc.engine, "multi", 0) or 0)), "model_alias": svc.model, "chat_template": svc.template.source,
-                     "modalities": {"vision": svc.vision is not None}, "models_autoload": False,
+                     "modalities": {"vision": svc.reads_images}, "models_autoload": False,
                      "is_sleeping": False}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
@@ -13257,6 +13265,15 @@ def main() -> int:
     stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}   # (a BOM: Notepad)
     kind = "mock" if a.engine == "mock" else engine_kind(cfg)
+    if kind == "batch" and qfn_host.wanted(cfg):        # (SAGUARO_QFN_HOST=1: this config over the shared model host)
+        from serve import qfn_engine as QE
+        try:
+            cfg = qfn_host.to_host(cfg, QE.engine_args(cfg), VAR_DIR / "qfn-host")
+        except ValueError as e:
+            ap.error(str(e))
+        kind = engine_kind(cfg)
+        print(f"[saguaro] {qfn_host.SWITCH}=1: the model host serves this config; its own way: "
+              + "; ".join(cfg.pop("host_notes")), flush=True)
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")

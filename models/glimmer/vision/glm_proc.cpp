@@ -1,6 +1,6 @@
 // models/glimmer/vision/glm_proc.cpp - the vision program's child process (gl-pictures-141 step 1).
 //
-// POSIX: fork + execvp + two pipes (the child's stderr is this process's - the program's warnings land in
+// POSIX: posix_spawnp + two pipes (the child's stderr is this process's - the program's warnings land in
 // the host's log, as QFN's reader's do in the server's).  Windows: CreateProcess + two anonymous pipes
 // (the child's stderr is inherited too).  Lines are read a byte at a time: the protocol is one line per
 // command and the program flushes after each (strata_vision.cpp's rule), so latency is the program's own.
@@ -18,12 +18,16 @@
 #include <windows.h>
 #else
 #include <poll.h>
+#include <fcntl.h>
+#include <sched.h>
+#include <spawn.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <csignal>
 #include <signal.h>
 #include <cerrno>
 #include <cstring>
+extern char** environ;
 #endif
 
 #ifndef _WIN32
@@ -229,33 +233,37 @@ bool VisionProc::start(const std::vector<std::string>& args, std::string& err, c
         if (out_pipe[1] >= 0) close(out_pipe[1]);
         return false;
     }
-    // (made before the fork: this process has other threads, one of which may hold the allocator's lock)
+    // Never fork(): Linux copies a process's pinned pages at the fork, and the host pins its expert RAM (20 GiB: 26 s).
+    for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1]}) fcntl(fd, F_SETFD, FD_CLOEXEC);
     std::vector<char*> argv, envp;
     for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
     const std::vector<std::string> settings = merged_env(environ, env);
     for (const std::string& e : settings) envp.push_back(const_cast<char*>(e.c_str()));
     envp.push_back(nullptr);
-    const pid_t pid = fork();
-    if (pid < 0) {
-        err = std::string("the program could not start (") + strerror(errno) + ")";
+    posix_spawn_file_actions_t io;
+    posix_spawn_file_actions_init(&io);
+    posix_spawn_file_actions_adddup2(&io, in_pipe[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&io, out_pipe[1], STDOUT_FILENO);
+    pid_t pid = -1;
+#if defined(__linux__)   // the program inherits this thread's CPUs, and the host's threads may be held to one core
+    cpu_set_t own, all;
+    CPU_ZERO(&all);
+    for (int c = 0; c < CPU_SETSIZE; ++c) CPU_SET(c, &all);   // (the kernel keeps the CPUs the process may use)
+    const bool held = sched_getaffinity(0, sizeof own, &own) == 0 && sched_setaffinity(0, sizeof all, &all) == 0;
+#endif
+    const int rc = posix_spawnp(&pid, args[0].c_str(), &io, nullptr, argv.data(), envp.data());
+#if defined(__linux__)
+    if (held) (void) sched_setaffinity(0, sizeof own, &own);
+#endif
+    posix_spawn_file_actions_destroy(&io);
+    if (rc != 0) {
+        err = std::string("the program could not start (") + strerror(rc) + ")";
         close(in_pipe[0]);
         close(in_pipe[1]);
         close(out_pipe[0]);
         close(out_pipe[1]);
         return false;
-    }
-    if (pid == 0) {
-        // the child: its stdin is the pipe's write end, its stdout the other's; its stderr is this process's
-        dup2(in_pipe[0], STDIN_FILENO);
-        dup2(out_pipe[1], STDOUT_FILENO);
-        close(in_pipe[0]);
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        environ = envp.data();
-        execvp(argv[0], argv.data());
-        _exit(127);
     }
 #if defined(SIGPIPE)
     // A program that already ended must not end this process with SIGPIPE when stop() writes its QUIT to

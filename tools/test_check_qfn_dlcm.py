@@ -8,7 +8,7 @@ the 1.4.0 rc1 fix) without a CUDA toolkit, a card or a compile:
   * the two arms' verdicts on a command database: a Pascal configure's Maya targets carry -dlcm=ca on every
     CUDA compile and saguaro-qfn's closure carries none of it; a sm_75+ configure's carries it nowhere; the two
     regression shapes fail (the #30 leak - a flag in saguaro-qfn's commands - and a Maya target that lost the
-    flag); a target the arch list filters out (maya-mm3 / maya-hy4 on a 61-only list) is named, not failed;
+    flag); a target the arch list filters out (mm3_engine / maya-hy4 on a 61-only list) is named, not failed;
   * the pin that keeps the check and the CMakeLists together: the tool's Maya target list is the root
     CMakeLists.txt's per-target foreach list, the per-target option is in the CMakeLists, and the global
     CMAKE_CUDA_FLAGS append - the leak's shape - is pinned out of it.
@@ -63,11 +63,11 @@ def _cmds(n_cuda: int = 2, flagged: int = 0):
 
 def _mayla_table(pascal: bool):
     """Every Maya target present; on a Pascal configure each carries the flag on all its CUDA compiles, on a
-    sm_75+ configure none carries it.  maya-mm3 / maya-hy4 are absent on the 61-only (Pascal) configure - the
+    sm_75+ configure none carries it.  mm3_engine / maya-hy4 are absent on the 61-only (Pascal) configure - the
     arch list filters them out (they need sm_70+) - and present on the sm_75+ one."""
     table = {}
     for t in CQ.MAYA_TARGETS:
-        if pascal and t in ("maya-mm3", "maya-hy4"):
+        if pascal and t in ("mm3_engine", "maya-hy4"):
             continue
         table[t] = _cmds(2, 2 if pascal else 0)
     return table
@@ -140,7 +140,7 @@ class TestVerdicts(FakeBuildDir):
         rc, lines = self.run_check("61", "", table)
         self.assertEqual(rc, 0, "\n".join(lines))
         self.assertTrue(any("PASS" in l for l in lines))
-        self.assertTrue(any("maya-mm3: absent" in l for l in lines), "the arch-filtered targets are named")
+        self.assertTrue(any("mm3_engine: absent" in l for l in lines), "the arch-filtered targets are named")
         self.assertTrue(any("maya_kernels: 2/2" in l for l in lines))
         self.assertTrue(any("qfn saguaro-qfn: no -dlcm=ca" in l for l in lines))
 

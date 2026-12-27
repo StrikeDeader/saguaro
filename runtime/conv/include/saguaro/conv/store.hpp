@@ -64,6 +64,11 @@ enum class Tier : uint8_t { device, host, file };
 const char* tier_name(Tier t);
 
 struct StoreConfig {
+    // Restore points of a state that cannot be cut at any position (fixed parts: QFN's recurrence), beside the
+    // reply-start checkpoint: one every `point_every` tokens of a read, thinned by their distance from the end
+    // (slot_grid.hpp), so an edited or compacted history goes on from the deepest one. 0: the reply start alone.
+    int64_t point_every = 0;
+    int point_buckets = 6;
     int64_t initial_cells = 4096;  // a new conversation's per-cell capacity (grown by doubling, ARCH 5.6's elastic)
     int64_t max_cells = 0;         // the context: no part grows past it (0: initial_cells)
     int resident = 4;              // conversations kept on the device tier; an idle one past it parks (LRU, or
@@ -119,6 +124,12 @@ struct StoreConfig {
     std::function<uint64_t(int dev, size_t bytes, uint64_t conv)> window_give;
 };
 
+// An earlier point of a conversation it can go on from: the fixed parts' bytes there, its tokens fed[0, pos).
+struct Point {
+    int64_t pos = 0;
+    std::vector<std::vector<uint8_t>> fixed;   // (as Record::ckpt_fixed; empty on the file tier)
+};
+
 struct Record {
     uint64_t id = 0;
     bool root = false;               // a shared opening (see above): never a conversation, only copied from
@@ -133,8 +144,12 @@ struct Record {
     std::vector<uint64_t> img_keys;
     std::vector<int32_t> ckpt_tokens;   // the reply-start checkpoint's prompt (empty: none)
     std::vector<std::vector<uint8_t>> ckpt_fixed;   // its fixed parts' bytes (spec order; empty for per-cell)
+    int32_t mark = 0;                // SeqView::mark
+    std::vector<Point> points;       // earlier ones, ascending; every one a prefix of `fed`
     Tier tier = Tier::device;
     bool busy = false;               // a row holds it
+    bool tainted = false;            // drop_unsafe() met it at work: it goes when its reply ends
+    int place = -1;                  // its in-place parts' addresses (Store::places_)
     uint64_t stamp = 0;              // the last use (LRU)
     int64_t cells = 0;               // the per-cell regions' capacity (device tier)
     std::vector<model::PartView> views;            // device tier
@@ -209,8 +224,14 @@ public:
     Record* find_root(std::span<const int32_t> prompt) const;
     // The root's state into `r`, a record at position 0. False with `err`: r is at position 0 again.
     bool mount_root(Record& r, Record& root, std::string& err);
-    // Roll the fixed parts back to the checkpoint (the caller then reads from ckpt_tokens.size()).
-    bool restore_checkpoint(Record& r, std::string& err);
+    // Roll the fixed parts back to the checkpoint - or to the earlier point at `pos`, which becomes it, the later ones
+    // gone (the caller then reads from ckpt_tokens.size()).
+    bool restore_checkpoint(Record& r, std::string& err, int64_t pos = -1);
+    // The state now, at fed.size(), kept as an earlier point (StoreConfig::point_every).
+    bool keep_point(Record& r, std::string& err);
+    // A new conversation that starts as r's first `pos` tokens (its checkpoint or a point; r on the device tier and
+    // unchanged): another chat's history stays its own. Null with `err`.
+    Record* fork(Record& r, int64_t pos, int64_t hint, std::string& err);
     // The next write at `pos` (a reuse that rolled back: a checkpoint restore, a shorter match): every windowed
     // part that slid past it brings [max(0, pos - window / 2), pos) back onto the card from its host tier, so
     // the write lands in VRAM again (QFN keeps the host copy authoritative and re-stages a page that left the
@@ -225,6 +246,7 @@ public:
     bool park(Record& r, std::string& err);   // device -> host
     // Whether r's card bytes fit in host RAM within keep_bytes (a pause in the middle of an answer).
     bool can_park(const Record& r) const;
+    uint64_t host_bytes() const;   // what the conversations hold in host RAM now, those being read in included
     // file -> host on a reader thread: the state now (asked again after service()). stopped: r is not a file.
     IoState fetch(Record& r);
     // Its file written in the background (true: under way, or the file is current; it stays on its tier).
@@ -298,14 +320,33 @@ public:
     // (at its floor, nothing on `dev` can, or the seat says nothing about the card). `conv` is the allocating
     // record's id for the give's log line (0: none).
     uint64_t give_window(int dev, uint64_t want, uint64_t conv = 0);
+    // Non-finite logits in one chat (QFN #879): nothing that may hold the poison is continued - every idle conversation
+    // and shared opening leaves memory (for its clean file, or for good), one at work when its reply ends.
+    void drop_unsafe();
+    // Called with a record's id before the memory of a chat that decodes is moved (Model::settle).
+    std::function<void(uint64_t)> before_move;
+    model::SeqView view(Record& r) const {   // the row as a call sees it
+        model::SeqView v;
+        v.conv = r.id;
+        v.pos = (int64_t) r.fed.size();
+        v.kv = kv(r);
+        v.mark = &r.mark;
+        return v;
+    }
     const model::ModelSpec& spec() const { return spec_; }
     const StoreConfig& config() const { return cfg_; }
     void touch(Record& r) { r.stamp = ++tick_; }
 
 private:
     bool alloc_views(Record& r, int64_t cells, std::string& err);
-    void* dev_alloc(int dev, size_t bytes, const Record* self, bool fixed = false);
-    void* card_take(int dev, size_t bytes);
+    using Take = std::function<void*()>;   // (empty: a new allocation)
+    void* dev_alloc(int dev, size_t bytes, const Record* self, bool fixed = false, const Take& take = {});
+    void* card_take(int dev, size_t bytes, const Take& take);
+    bool in_place(size_t i) const { return spec_.state[i].in_place && !windowed(i); }
+    // Part i of the record, `cells` positions (a fixed part: all of it), at its place; null: no memory, or (none) this
+    // seat has no such regions.
+    void* place_part(Record& r, size_t i, int64_t cells, bool& none);
+    int place_of(Record& r);
     uint64_t fixed_past(int dev, uint64_t more) const;
     // The next idle device record to park (never `self`, never busy): with recent_split on, old (turn ended
     // more than recent_s ago) before recent, least recently used inside a group, and never saving or fetching;
@@ -337,6 +378,13 @@ private:
     void release_kept(Record& r);
     bool fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err);
     size_t part_bytes(size_t i, int64_t used) const;
+    bool pinned(size_t i) const;   // StatePart::pinned
+    void* host_alloc(size_t bytes);
+    void release_region(size_t i, model::PartRegion& reg);
+    int64_t cells_for(int64_t need) const;   // the capacity a conversation of `need` positions gets
+    const std::vector<std::vector<uint8_t>>* point(const Record& r, int64_t pos) const;   // (null: none there)
+    void thin_points(Record& r, int64_t end);
+    int64_t cap() const { return cap_cells_; }   // what a region is grown to at most: the context, and the units past it
     // index_only: what load_dir / adopt ask - the header, every length and the trailer's form, no part read; else all of
     // it, and its hash over the bytes as they are read.
     bool read_file(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes,
@@ -350,6 +398,11 @@ private:
     uint64_t next_id_ = 1, tick_ = 0;
     StoreStats stats_;
     bool short_ = false;
+    struct Place { std::vector<void*> base; };   // a part each (a card's fixed ones: the first holds them all)
+    std::vector<Place> places_;
+    std::vector<char> moves_;                    // [part] opened once and refused: its regions move
+    bool placed_ = false;                        // some part grows in place: a chat grows in steps, not by doubling
+    int64_t cap_cells_ = 0, pad_ = 0;   // (pad_: the cells kept past the last position, StatePart::unit)
     std::vector<Sent> sent_;
     std::unique_ptr<SessionIo> io_;   // (with a dir; last: its threads end first)
 };

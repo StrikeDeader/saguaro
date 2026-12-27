@@ -26,6 +26,7 @@
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
 #include "ling_elastic.hpp"
+#include "ling_host_seam.hpp"
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_restore.hpp"
@@ -1498,7 +1499,58 @@ static void test_slot_restore_fake_file() {
                 FROM);
 }
 
+// 17. the model host's seat: a drive that fails leaves no slot counted without an expert; a stop ends a read of several
+//     cards at one block on all of them; the options the seat cannot serve are refused
+static void test_host_seam() {
+    using namespace ling;
+    {
+        std::vector<int> slot(8, -1), owner = {5, 6};
+        slot[5] = 0, slot[6] = 1;
+        const std::vector<int> order = {0, 1, 2, 3, 4, 7};
+        const auto bad = [](int e) { return e != 1 && e != 4; };   // (only these two can be read)
+        const int n = seam::refill(2, 7, order, slot, owner, [&](int e, int) { return !bad(e); });
+        EXPECT(n == 4 && (int) owner.size() == n, "the slots end where the experts do (%d)", n);
+        for (int sl = 0; sl < (int) owner.size(); ++sl)
+            EXPECT(owner[(size_t) sl] >= 0 && slot[(size_t) owner[(size_t) sl]] == sl, "slot %d holds its expert", sl);
+        EXPECT(slot[0] == -1 && slot[7] == -1, "an unread expert has no slot");
+        int asked = 0;
+        std::vector<int> many(100), s2(100, -1), o2;
+        std::iota(many.begin(), many.end(), 0);
+        EXPECT(seam::refill(0, 50, many, s2, o2, [&](int, int) { return ++asked, false; }) == 0 && asked == seam::kBadReads,
+               "a dead drive is asked %d times", asked);
+        slot.assign(8, -1), owner.clear();
+        EXPECT(seam::refill(0, 3, order, slot, owner, [](int, int) { return true; }) == 3 && owner == (std::vector<int>{0, 1, 2}),
+               "a good drive fills every slot in order");
+    }
+    for (const int stop_at : {-1, 0, 1, 5, 11}) {   // three cards, twelve blocks, the stop set while card 0 reads block stop_at
+        std::atomic<bool> stop{false};
+        seam::ReadFeed feed(12, &stop);
+        std::atomic<int> stands[3] = {{0}, {0}, {0}};
+        std::vector<std::thread> t;
+        for (int g = 0; g < 3; ++g)
+            t.emplace_back([&, g] {
+                for (int b = 0; b < 12; ++b) {
+                    if (g == 0 && !feed.feed(b)) break;
+                    while (g > 0 && stands[g - 1].load() <= b && !feed.over(b)) std::this_thread::yield();
+                    if (feed.over(b)) break;
+                    if (g == 0 && b == stop_at) stop = true;
+                    if (g == 2) std::this_thread::sleep_for(std::chrono::microseconds(200));   // (the last card is behind)
+                    stands[g] = b + 1;
+                }
+            });
+        for (auto& x : t) x.join();
+        const int want = stop_at < 0 ? 12 : stop_at + 1;
+        EXPECT(feed.end() == want, "stop at %d: the read ends at %d", stop_at, feed.end());
+        for (int g = 0; g < 3; ++g) EXPECT(stands[g].load() == want, "stop at %d: card %d stands at %d", stop_at, g, stands[g].load());
+    }
+    EXPECT(seam::refusal(1, false, false).empty(), "the family's own options start");
+    EXPECT(!seam::refusal(2, false, false).empty() && !seam::refusal(1, true, false).empty() && !seam::refusal(1, false, true).empty(),
+           "parallel, tensor parallel and the drafter are refused");
+    std::printf("PASS test_host_seam\n");
+}
+
 int main() {
+    test_host_seam();
     test_expert_slot_order_regression();
     test_restore_validation_and_model_keys();
     test_restore_dir_cap_eviction();

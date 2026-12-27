@@ -564,6 +564,10 @@ EXC_TEXT = [
     ("models/nemochonk/moe/moe_cpu_lane.cpp", re.compile(r"strata::|strata_kernels_cpu")),   # QFN's own CPU rows, called by their real names
     ("models/nemochonk/CMakeLists.txt", re.compile(r"strata_kernels_cpu")),   # (the QFN library those rows come from)
     ("CMakeLists.txt", re.compile(r"so strata_core's")),   # (QFN's library, in the relief fence test's comment)
+    ("models/qfn/qfn_engine.cpp", re.compile(r"strata::|STRATA_(?:VERSION|APR|ROUTE_WIN)\b")),   # the engine's own load half (main()'s, moved word for word): its namespace, its version macro, two comments
+    ("models/qfn/qfn_engine.hpp", re.compile(r"strata::")),              # ... and its state
+    ("models/qfn/qfn_host_engine.cpp", re.compile(r"strata::")),         # the engine behind the model host: CudaStep / Verifier / ExpertDispatch
+    ("tools/qfn_host_move_proof.py", re.compile(r"strata::")),           # quotes the engine's lines the proof compares
 ]
 # (the header folders' own rename, rename_folders.py: an exception for a header holds at its new place too)
 EXC_TEXT += [("include/saguaro/" + p[len("include/maya/"):], rx) for p, rx in EXC_TEXT if p.startswith("include/maya/")]

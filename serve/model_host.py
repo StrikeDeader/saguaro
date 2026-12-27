@@ -35,6 +35,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from config_values import is_model_host, seen_devices, set_flag  # noqa: E402
 from serve import logit_bias as bias_api  # noqa: E402
+from serve import turbo_live  # noqa: E402
 from serve.engine_client import EngineClient, EngineGone, _read_frame  # noqa: E402
 from serve.logprobs import LpToken, logprobs_asked, parse_lp  # noqa: E402
 
@@ -72,7 +73,7 @@ def host_args(cfg: dict) -> list[str]:
                       ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay"),
                       ("kv_window", "--kv-window"), ("prompt_cache_root", "--prompt-cache-root"),
                       ("decode_share", "--decode-share"), ("session_keep_free_gb", "--session-keep-free-gb"),
-                      ("pick", "--pick")):
+                      ("pick", "--pick"), ("kv", "--kv")):
         if cfg.get(key) is not None:
             args += [flag, str(cfg[key])]
     if int(cfg.get("copy_count") or 1) > 1:   # (one of several engines of this model here: serve/host_copies.py)
@@ -85,7 +86,7 @@ def host_args(cfg: dict) -> list[str]:
 
 
 NEW_FLAGS = {"--root-token": 1, "--prompt-cache-root": 1, "--decode-share": 1, "--session-keep-free-gb": 1, "--pick": 1,
-             "--draft-fixed": 0, "--root-doc": 0, "--vision-exe": 1}   # (flags since 1.4.1 -> how many values)
+             "--kv": 1, "--draft-fixed": 0, "--root-doc": 0, "--vision-exe": 1}   # (flags since 1.4.1 -> how many values)
 
 
 def known_args(args: list[str], env=None) -> list[str]:
@@ -283,6 +284,7 @@ class ModelHostEngine:
             self.args += ["--root-token", str(root_token)]
         self.args = known_args(self.args, env)
         self.stop_ids = [int(s) for s in stop_ids]
+        self.picture_limits = dict(cfg.get("picture_limits") or {})   # (a family whose pictures the server resizes to a limit)
         self.log_path, self.env = log_path, env
         self.Died, self.Overflow = died, overflow
         self._tls = tls if tls is not None else threading.local()
@@ -511,9 +513,14 @@ class ModelHostEngine:
         rd = (sampling or {}).get("_root_doc")   # (shared-openings-gl-142: the named document cut, if the
         if isinstance(rd, int) and not isinstance(rd, bool) and rd >= 0:   #  server's resolver named one)
             fields["sampling"]["root_doc"] = rd
-        if sampling and bias_api.engine_key(sampling.get("logit_bias")):
-            # (the host's sampler takes no bias yet: a ban the client asked for is refused, never dropped - ERR-2)
-            raise ValueError("logit_bias is not supported by the model host yet")
+        for kv in turbo_live.turbo_keys(sampling or {}).split():   # turbo_drop=<n>, turbo_skip=ssd|ram
+            k, _, v = kv.partition("=")
+            fields["sampling"][k] = int(v) if v.isdigit() else v
+        bias = bias_api.engine_key(sampling.get("logit_bias")) if sampling else ""
+        if bias:
+            if self.info.get("logit_bias") != 1:   # (an older host: refused, never dropped - ERR-2)
+                raise ValueError("logit_bias is not supported by this model host: update it (./saguaro.sh --update)")
+            fields["sampling"]["logit_bias"] = bias.partition("=")[2]
         if not self.alive():
             raise self._gone()
         with self._intake:

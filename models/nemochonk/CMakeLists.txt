@@ -59,7 +59,7 @@ endif()
 add_library(nemochonk_moe STATIC moe/moe_buffers.cpp moe/moe_cpu_lane.cpp)
 target_include_directories(nemochonk_moe PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/third_party/ggml
                                                 ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/engines/qfn/include)
-target_link_libraries(nemochonk_moe PUBLIC maya_warnings)
+target_link_libraries(nemochonk_moe PUBLIC maya_warnings saguaro_experts_tier)
 # the QFN vector rows (x86, GCC / Clang: their per-function / per-file ISA spellings).  MSVC / other
 # hosts compile none of them and the lane takes the scalar rows (moe_cpu_lane.cpp's NL_VECTOR guard).
 # iq_avx2.cpp's VNNI forms are off (SAGUARO_AVXVNNI=0: the plain, non-VNNI forms - the same bits
@@ -471,7 +471,7 @@ if(MAYA_BUILD_TESTS)
 
     # N1.2: the placement, pure - the pack's prices, exec::choose's rows mapped to the family's stages, the cut
     add_executable(nemochonk_place_test tests/place_test.cpp)
-    target_link_libraries(nemochonk_place_test PRIVATE nemochonk_ref maya_artifact maya_exec_comm maya_mem_planner maya_sample
+    target_link_libraries(nemochonk_place_test PRIVATE saguaro_experts_tier nemochonk_ref maya_artifact maya_exec_comm maya_mem_planner maya_sample
                                                     maya_warnings)
     target_include_directories(nemochonk_place_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                                             ${PROJECT_SOURCE_DIR}/third_party/ggml)
@@ -515,6 +515,14 @@ if(MAYA_BUILD_TESTS)
                            ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_THREADS=2")
       set_tests_properties(nemochonk_model_place_fake_test_split_pooled PROPERTIES
                            ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_POOL=1")
+      # the experts through runtime/experts' RAM store and read cache: the same logits, with either lane
+      foreach(_tier_arm "" "_split")
+        add_test(NAME nemochonk_model_place_fake_test_tier${_tier_arm} COMMAND nemochonk_model_place_fake_test)
+        set_tests_properties(nemochonk_model_place_fake_test_tier${_tier_arm} PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
+                             LABELS nemochonk ENVIRONMENT "SAGUARO_NC_EXPERT_TIER=1")
+      endforeach()
+      set_tests_properties(nemochonk_model_place_fake_test_tier_split PROPERTIES
+                           ENVIRONMENT "SAGUARO_NC_EXPERT_TIER=1;NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_THREADS=2")
       # nc-read-ram-142 step 4: partial streaming past a small stream cap (the same residency
       # mixes, a 160-token read; copies counted, logits bit-identical)
       add_test(NAME nemochonk_model_place_fake_test_stream_partial COMMAND nemochonk_model_place_fake_test)

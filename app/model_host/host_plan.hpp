@@ -43,7 +43,7 @@ inline constexpr uint64_t kCardMarginBytes = 256ull << 20;
 // run_main's value, a PCIe 3.0 x16 peer copy.
 inline constexpr double kPeerGbs = 10.0;
 
-// The facts for `devices` (in their order): VRAM from the memory seat's total, the NUMA node and the P2P pairs from
+// The facts for `devices` (in their order): VRAM and the compute capability from the memory seat, the NUMA node and the P2P pairs from
 // the flags when given (`numa`: one node per device; `p2p`: device-id pairs), else the seat's probe.
 inline exec::TopologyFacts topology_of(const std::vector<int>& devices, const std::vector<int>& numa,
                                        const std::vector<std::pair<int, int>>& p2p, bool p2p_given,
@@ -59,6 +59,7 @@ inline exec::TopologyFacts topology_of(const std::vector<int>& devices, const st
         memory.mem_info(devices[i], &fr, &tot);
         f.vram_bytes = tot;
         f.numa_node = i < numa.size() ? numa[i] : memory.numa_node(devices[i]);
+        memory.compute_capability(devices[i], &f.cc_major, &f.cc_minor);   // (not known: 0)
         t.devices.push_back(f);
     }
     if (p2p_given) {
@@ -125,6 +126,12 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
             d.expert_bytes += (uint64_t) dp.cache_slots * dp.cache_slot_bytes;
         }
     }
+    d.expert_ram_bytes = pl.expert_ram_bytes;
+    d.expert_ram_whole = pl.expert_ram_whole;
+    d.expert_ram_pinned = pl.expert_ram_pinned;
+    d.expert_ram_must = pl.expert_ram_must;
+    d.expert_ram_always = pl.expert_ram_always;
+    d.expert_file_bytes = pl.expert_file_bytes;
     const bool windowing = window > 0 && (ctx <= 0 || window < ctx);
     const uint64_t R = (uint64_t) std::max(1, rows);
     const uint64_t cells = (uint64_t) std::max<int64_t>(1, ctx);
@@ -140,6 +147,12 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
         if (pdev[k] < 0) {   // the host tier: per cell in the pinned total, fixed in the host's overhead
             d.kv_bytes_per_token += p.bytes_per_cell;
             d.overhead_host_bytes += p.fixed_bytes * R;
+            if (windowing && p.pinned) {   // (its card's node: the one that runs its layers; past them - a drafter - the last)
+                const model::DevicePlace* at = &pl.devices.back();
+                for (const model::DevicePlace& dp : pl.devices)
+                    if (p.layers.begin >= dp.layers.begin && p.layers.begin < dp.layers.end) at = &dp;
+                d.device_pinned_bytes_per_token[(size_t) index_of(devices, at->dev)] += p.bytes_per_cell;
+            }
             continue;
         }
         const int i = index_of(devices, pdev[k]);
@@ -388,6 +401,21 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
     return f;
 }
 
+// The bytes of the experts the cards hold with every conversation at the context (what the RAM store's grant is taken
+// against: an expert that gives way later is served from RAM too).
+inline uint64_t cards_experts(const CacheFit& f) {
+    uint64_t b = 0;
+    for (size_t i = 0; i < f.full.size(); ++i) b += (uint64_t) std::max<int64_t>(0, f.full[i]) * f.slot_bytes[i];
+    return b;
+}
+
+// The host RAM the conversations may take (parked chats and host tiers, F8): the host's room less what the experts were
+// granted, or what they hold after the load where the family says it (Model::expert_ram_held). At least 1: 0 means no limit.
+inline uint64_t chats_room(const mem::PlanResult& r, int64_t held = -1) {
+    const uint64_t experts = held >= 0 ? (uint64_t) held : r.expert_ram_asked ? r.expert_ram : 0;
+    return r.host_capacity > experts ? r.host_capacity - experts : 1;
+}
+
 inline std::string cache_lines(const CacheFit& f, const std::vector<int>& devices) {
     std::string o;
     for (size_t i = 0; i < devices.size() && i < f.slots.size(); ++i)
@@ -403,6 +431,17 @@ inline std::string cache_lines(const CacheFit& f, const std::vector<int>& device
                                     (f.width[i] > 0 ? " (" + std::to_string(f.width[i]) + " wide)" : std::string())
                               : std::string()) + "\n";
     return o;
+}
+
+// Why this family does not keep its K/V in the format asked for (empty: it does, or none was named).
+inline std::string kv_refusal(const model::ModelSpec& s, const std::string& kv) {
+    if (kv.empty() || s.info.vocab <= 0) return {};   // (a pack that did not read: bind names that)
+    std::string known;
+    for (const std::string& f : s.caps.kv_formats) {
+        if (f == kv) return {};
+        known += (known.empty() ? "" : ", ") + f;
+    }
+    return "family '" + s.info.family + "' has no K/V format '" + kv + "' (" + (known.empty() ? "it offers no choice" : known) + ")";
 }
 
 // What each card holds now against what the plan booked for it (the device seat): `base` its bytes in use before the
@@ -444,6 +483,7 @@ struct CardBudget {
     std::vector<int> devs;
     std::vector<uint64_t> state, room, given;
     std::vector<char> gave;   // a give-way since the last quiet point
+    std::vector<uint64_t> lent;   // of `given`, what the picture encoder has: no conversation's budget meanwhile
     std::vector<char> floor_said;
     std::function<uint64_t(int dev, uint64_t bytes)> give_way, take_back;   // the family's (Model::give_way/take_back)
     // SAGUARO_HOST_GIVEWAY_TABLE (ref/ELASTIC-HOST-PLAN.md 5.1): the compiled give-way table's sources.  Each
@@ -469,6 +509,7 @@ struct CardBudget {
         state = st;
         state.resize(d.size(), 0);
         room.assign(d.size(), 0);
+        lent.assign(d.size(), 0);
         given.assign(d.size(), 0);
         gave.assign(d.size(), 0);
         floor_said.assign(d.size(), 0);
@@ -519,6 +560,27 @@ struct CardBudget {
                          dev, name.c_str(), (unsigned long long) got, (double) got / (1 << 20),
                          (unsigned long long) conv, (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
         return got;
+    }
+    // The picture encoder's room: the cache gives way for it down to its floor.
+    uint64_t lend(int dev, uint64_t bytes) {
+        const int i = index(dev);
+        if (i < 0 || !give_way) return 0;
+        const size_t k = (size_t) i;
+        const uint64_t left = room[k] > given[k] ? room[k] - given[k] : 0;
+        const uint64_t want = slot[k] ? std::min((bytes + slot[k] - 1) / slot[k] * slot[k], left / slot[k] * slot[k]) : std::min(bytes, left);
+        if (want == 0) return 0;
+        const uint64_t got = give_way(dev, want);
+        given[k] += got;
+        lent[k] += got;
+        std::fprintf(stderr, "[host] card %d: mem.give owner=%s bytes=%llu (%.2f MiB) for the picture encoder\n", dev, name.c_str(),
+                     (unsigned long long) got, (double) got / (1 << 20));
+        return got;
+    }
+    void lend_back(int dev) {   // (the next quiet point gives it to the cache)
+        const int i = index(dev);
+        if (i < 0) return;
+        state[(size_t) i] += lent[(size_t) i];
+        lent[(size_t) i] = 0;
     }
     // a quiet point: the budget the conversations no longer fill back to the cache; the bytes it took
     uint64_t quiet(int dev, uint64_t used) {
@@ -762,6 +824,10 @@ inline std::string refusal(const mem::PlanResult& r, const std::vector<int>& dev
                " of pinned host memory, the pinned room is " + gib(r.host_pinned_capacity) +
                (r.host_pinned_capacity < r.host_capacity ? " (ROCm's TTM pages_limit, less its margin)" : "") +
                " - a smaller --max-context or --parallel, or a larger TTM pages_limit";
+    if (r.expert_ram_short) {   // (settle_expert_ram: the cards hold their part)
+        return "the experts off the cards need " + gib(r.expert_ram + r.expert_ram_short) + " of RAM, " + gib(r.expert_ram) +
+               " are left beside the conversations - a smaller --max-context or --parallel, a card that holds every expert, or more RAM";
+    }
     if (why.empty()) why = "the plan is short on " + r.largest_term + " by " + gib(r.shortfall);
     if (r.suggestions.max_context > 0)
         why += "; at --parallel " + std::to_string(r.g) + " a --max-context up to " +

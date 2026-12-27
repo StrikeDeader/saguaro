@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 from tools import engine_lines  # noqa: E402
 
-GENERATE_CPP = ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp"
+LOAD_CPP = ROOT / "models" / "qfn" / "qfn_engine.cpp"   # the gate went there with main()'s load half
 
 MAIN_GUARD = "if (native_dense.second_copy_default() && native_dense.second_copy_bytes() > 0) {"
 SPLIT_GUARD = "if (st.dense.second_copy_default() && st.dense.second_copy_bytes() > 0 &&"
@@ -97,7 +97,7 @@ class MainGateSourceTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.src = GENERATE_CPP.read_text(encoding="utf-8", errors="replace")
+        cls.src = LOAD_CPP.read_text(encoding="utf-8", errors="replace")
         assert cls.src.count(MAIN_GUARD) == 1, "the main gate's guard is not unique"
         cls.gate = gate_block(cls.src, MAIN_GUARD)
 
@@ -128,7 +128,7 @@ class SplitGateSourceTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.src = GENERATE_CPP.read_text(encoding="utf-8", errors="replace")
+        cls.src = LOAD_CPP.read_text(encoding="utf-8", errors="replace")
         assert cls.src.count(SPLIT_GUARD) == 1, "the layer split gate's guard is not unique"
         cls.gate = gate_block(cls.src, SPLIT_GUARD)
 
@@ -235,7 +235,7 @@ class MainGateFixtureTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.src = GENERATE_CPP.read_text(encoding="utf-8", errors="replace")
+        cls.src = LOAD_CPP.read_text(encoding="utf-8", errors="replace")
         cls.stmts = gate_block(cls.src, MAIN_GUARD)
         if "release_second_copies" not in cls.stmts:
             raise AssertionError("the extracted gate lost the release - the anchors drifted")
@@ -355,7 +355,7 @@ class SplitGateFixtureTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.src = GENERATE_CPP.read_text(encoding="utf-8", errors="replace")
+        cls.src = LOAD_CPP.read_text(encoding="utf-8", errors="replace")
         cls.stmts = gate_block(cls.src, SPLIT_GUARD)
         if "release_second_copies" not in cls.stmts:
             raise AssertionError("the extracted gate lost the release - the anchors drifted")

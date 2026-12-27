@@ -78,6 +78,9 @@ struct Glm5Model::RowSeq {
     float* res = nullptr;
     float* kin = nullptr;   // a verify window's row: its conversation's KDA input records (null: none kept)
     int kin_t = 0;          // ... the row's index in them
+    // its pinned buffers: the token's embedding, the residual on its way to the next part and the event behind that
+    float *emb_h = nullptr, *hop_h = nullptr;
+    cudaEvent_t ev_hop = nullptr;
 };
 
 }  // namespace maya::core

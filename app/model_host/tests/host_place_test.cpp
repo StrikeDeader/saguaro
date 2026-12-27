@@ -4,6 +4,7 @@
 // parts allocated on their own cards (the fake's per-card free figure), and a family that places nothing kept to one
 // card.
 #include "../host_plan.hpp"
+#include "../host_ram.hpp"
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "toy_family.hpp"
@@ -25,6 +26,7 @@
 #define TEST_GETPID() ::getpid()
 #endif
 #include <filesystem>
+#include <fstream>
 #include <cstdio>
 #include <functional>
 #include <set>
@@ -33,6 +35,7 @@
 
 namespace sm = saguaro::model;
 namespace fake = maya::gpu::fake;
+namespace exec = saguaro::exec;
 using namespace saguaro;
 
 namespace {
@@ -87,6 +90,20 @@ mem::PlanResult card_plan(const sm::ModelSpec& s, const std::vector<int>& devs, 
     return mem::plan(app::card_facts(devs, m, 64ull << 30), d, pc);
 }
 
+// the cards' compute capability reaches the family (a P40, a T4)
+void capability_cases() {
+    for (auto [major, minor] : {std::pair{6, 1}, std::pair{7, 5}}) {
+        fake::Config fc;
+        fc.device_count = 2;
+        fc.major = major, fc.minor = minor;
+        fake::configure(fc);
+        const exec::TopologyFacts t = app::topology_of({0, 1}, {}, {}, false, *mem::make_device_part_memory());
+        CHECK(t.devices.size() == 2 && t.devices[1].cc_major == major && t.devices[1].cc_minor == minor, "a %d.%d card", major, minor);
+    }
+    const exec::TopologyFacts h = app::topology_of({0}, {}, {}, false, *mem::make_host_part_memory());
+    CHECK(h.devices[0].cc_major == 0, "the host seat knows none");
+}
+
 void nemochonk_cases() {
     const std::string pack = nemochonk::ref::fixture("tiny-mx.blk.gguf");
     shape(4, 1ull << 30);
@@ -108,6 +125,24 @@ void nemochonk_cases() {
                   "nemochonk one card: part %zu unchanged", i);
         for (const sm::StatePart& p : one.state)
             CHECK(p.dev == (p.tiers == sm::Tier::host ? -1 : 0), "nemochonk one card: %s on card %d", p.name.c_str(), p.dev);
+    }
+
+    // the experts' RAM is in the report always (its own copies or the shared store); the read cache with the switch
+    if (one.placement) {
+        CHECK(one.placement->expert_ram_bytes >= (uint64_t) one.placement->devices[0].cache_slots * 4096 &&
+                  !one.placement->expert_file_bytes, "nemochonk: its own copies reported, no read cache");
+#if defined(_WIN32)
+        auto tier = [](const char* v) { _putenv_s("SAGUARO_NC_EXPERT_TIER", v); };
+#else
+        auto tier = [](const char* v) { ::setenv("SAGUARO_NC_EXPERT_TIER", v, 1); };
+#endif
+        tier("1");
+        const sm::ModelSpec on = nemochonk::model::describe(config(pack, {0}, *m));
+        tier("");
+        const sm::DevicePlace& c0 = one.placement->devices[0];
+        CHECK(on.placement && on.placement->expert_ram_bytes == one.placement->expert_ram_bytes &&
+                  on.placement->expert_file_bytes >= 4 * 4096 && on.placement->devices[0].work_bytes == c0.work_bytes,
+              "nemochonk: the shared store and read cache reported");
     }
 
     // four cards, exec::choose: four stages, the head (and MTP) on the last, each block's parts on its stage's card
@@ -286,6 +321,119 @@ void glimmer_cases() {
         CHECK(why.empty() && r.valid, "glimmer %s: the per-card plan fits (%s)", lay.c_str(), why.c_str());
         std::fprintf(stderr, "[glimmer %s] %s: %s", lay.c_str(), pl.layout.c_str(), app::card_lines(r, devs).c_str());
     }
+}
+
+// the host's book of RAM: what is free now, not what the machine has, less the reserve and what the chats were promised
+void host_ram_cases() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("host-ram-" + std::to_string(TEST_GETPID()));
+    fs::create_directories(dir / "cg/a");
+    auto put = [&](const char* name, const std::string& text) { std::ofstream(dir / name) << text; };
+    auto meminfo = [&](uint64_t total_gib, uint64_t free_gib) {
+        put("meminfo", "MemTotal: " + std::to_string(total_gib << 20) + " kB\nMemAvailable: " + std::to_string(free_gib << 20) + " kB\n");
+    };
+    maya::platform::RamProbePaths p;
+    p.meminfo = (dir / "meminfo").string();
+    p.self_cgroup = (dir / "cgroup").string();
+    p.cgroup_root = (dir / "cg").string();
+    mem::PlanResult plan;
+    plan.devices.resize(2);
+    plan.devices[0].guarantee = 6ull << 30;
+    plan.devices[1].guarantee = 4ull << 30;
+    app::HostRam r(plan, p);
+    CHECK(r.free_now() == ~0ull && r.book.expert_room() == ~0ull, "no reading: no limit");
+    meminfo(100, 50);
+    CHECK(r.free_now() == 40ull << 30 && r.book.expert_room() == 30ull << 30, "free less a tenth, less the chats' 10 GiB");
+    r.chats(7ull << 30);
+    CHECK(r.book.expert_room() == 37ull << 30, "what the chats hold is no longer kept for them");
+    meminfo(100, 11);
+    CHECK(r.book.expert_room() == 0, "the chats come first");
+#if defined(__linux__)
+    meminfo(100, 50);
+    put("cgroup", "0::/a\n");
+    put("cg/a/memory.max", std::to_string(32ull << 30) + "\n");
+    put("cg/a/memory.current", std::to_string(8ull << 30) + "\n");
+    CHECK(r.free_now() == 14ull << 30, "the cgroup's room (%llu)", (unsigned long long) r.free_now());
+#endif
+    mem::Tag t;
+    t.owner = mem::Owner::experts;
+    (void) r.book.ledger->note_alloc(mem::Where::host_pageable, mem::kNoDevice, 1, 123, t);
+    (void) r.book.ledger->note_alloc(mem::Where::host_pinned, mem::kNoDevice, 0, 7, t);
+    CHECK(r.experts() == 130, "the experts on every node, pinned or not");
+    r.family_holds(50, true);
+    r.family_holds(20, true);
+    CHECK(r.experts() == 150, "a family's own store beside it, at its last figure");
+    r.family_holds(-1, true);
+    CHECK(r.experts() == 130, "and gone when it says nothing");
+    fs::remove_all(dir);
+}
+
+// the experts' RAM store and the drive's read cache (Placement::expert_ram_bytes / expert_file_bytes): booked, granted
+// after the conversations, shown; a family that names neither plans as before
+void expert_store_cases() {
+    const uint64_t G = 1ull << 30;
+    sm::ModelSpec s;
+    s.placement.emplace();
+    sm::DevicePlace dp;
+    dp.weight_bytes = 2 * G;
+    dp.cache_slot_bytes = G;
+    dp.cache_slots = 40;
+    s.placement->devices.push_back(dp);
+    sm::StatePart kv;
+    kv.name = "kv";
+    kv.tiers = sm::Tier::vram;
+    kv.bytes_per_cell = 1 << 20;
+    s.state.push_back(kv);
+    mem::MachineFacts f;
+    f.devices.push_back(mem::DeviceFact{});
+    f.devices[0].vram_bytes = 16 * G;
+    f.ram_bytes = 64 * G;
+    mem::PlanConfig pc;
+    pc.max_context = 1024;   // one conversation: 1 GiB
+    pc.parallel = 1;
+    auto plan = [&] {
+        mem::ModelDemand d;
+        CHECK(app::card_demand(s, {0}, 1, 1, &d, 1024).empty(), "store: a demand");
+        return mem::plan(f, d, pc);
+    };
+    const mem::PlanResult none = plan();
+    CHECK(none.expert_ram_asked == 0 && none.expert_file == 0, "store: none named");
+    CHECK(mem::to_string(none).find("RAM store") == std::string::npos && mem::to_json(none).find("file_cache") == std::string::npos,
+          "store: none named, none shown");
+    s.placement->expert_ram_bytes = 10 * G;
+    s.placement->expert_file_bytes = 2 * G;
+    const mem::PlanResult r = plan();
+    CHECK(r.expert_ram == 10 * G && r.expert_vram == none.expert_vram, "store: granted whole (%llu)", (unsigned long long) r.expert_ram);
+    CHECK(r.expert_ssd == r.expert_bytes - r.expert_vram - r.expert_ram, "store: the rest on the drive");
+    CHECK(r.host_capacity == none.host_capacity - 2 * G, "store: the read cache is taken from the host");
+    CHECK(mem::to_string(r).find("experts' RAM store") != std::string::npos &&
+              mem::to_json(r).find("\"ram_asked_bytes\":10737418240,\"file_cache_bytes\":2147483648") != std::string::npos,
+          "store: shown");
+    CHECK(app::chats_room(r) == r.host_capacity - 10 * G && app::chats_room(none) == none.host_capacity,
+          "store: the parked chats get the rest");
+    // the grant against the cards' real slots: none off the cards, none taken; a whole store: all or what there is
+    mem::ModelDemand d;
+    CHECK(app::card_demand(s, {0}, 1, 1, &d, 1024).empty(), "store: a demand");
+    mem::PlanResult g = r;
+    mem::grant_expert_ram(g, d, 40 * G);
+    CHECK(g.expert_ram == 0 && g.expert_ssd == 0 && app::chats_room(g) == g.host_capacity, "store: every expert on the cards, no RAM");
+    CHECK(mem::to_string(g).find("read cache") != std::string::npos, "store: the read cache is still shown");
+    mem::grant_expert_ram(g, d, 38 * G);
+    CHECK(g.expert_ram == 2 * G && g.expert_ssd == 0, "store: two off the cards, two in RAM");
+    d.expert_ram_whole = true, d.expert_ram_bytes = 41 * G;
+    mem::grant_expert_ram(g, d, 38 * G);
+    CHECK(g.expert_ram == 41 * G && g.expert_ssd == 0 && app::chats_room(g) == g.host_capacity - 41 * G, "whole store: all of them, once");
+    d.expert_ram_pinned = true;
+    g.host_pinned_capacity = g.kv_pinned + 5 * G;
+    mem::grant_expert_ram(g, d, 38 * G);
+    CHECK(g.expert_ram == 5 * G && g.expert_ssd == 2 * G, "pinned store: within the driver's limit");
+    g.host_capacity = 3 * G;
+    mem::grant_expert_ram(g, d, 38 * G);
+    CHECK(app::chats_room(g) >= 1, "no room left is not no limit");
+    f.ram_bytes = 16 * G;   // 4 of reserve, 2 of read cache, 1 to park the conversation: 9 are left
+    const mem::PlanResult t = plan();
+    CHECK(t.valid && t.expert_ram >= 9 * G - (2 << 20) && t.expert_ram <= 9 * G, "store: what the conversations leave (%llu)",
+          (unsigned long long) t.expert_ram);
 }
 
 void toy_cases() {
@@ -1142,15 +1290,27 @@ void plan_while_serving() {
     dm->release(held, 1);
 }
 
+void kv_format_cases() {
+    sm::ModelSpec s;
+    s.info.family = "x", s.info.vocab = 1;
+    CHECK(app::kv_refusal(s, "").empty() && !app::kv_refusal(s, "q8").empty(), "kv: a family without a choice refuses a name");
+    s.caps.kv_formats = {"f16", "q8"};
+    CHECK(app::kv_refusal(s, "q8").empty() && !app::kv_refusal(s, "q4").empty(), "kv: the declared ones only");
+}
+
 int main() {
     try {
+        kv_format_cases();
         slide_in_place();
         budget_floor();
         budget_log_cases();
         park_keeps_the_host_tier();
         nemochonk_cases();
+        capability_cases();
         glimmer_cases();
         toy_cases();
+        expert_store_cases();
+        host_ram_cases();
         window_cases();
         window_grows_cases();
         window_hunt_cases();

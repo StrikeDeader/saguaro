@@ -29,7 +29,9 @@ from tools import engine_lines  # noqa: E402
 HY4_SRC = (ROOT / "src" / "hy4" / "hy4_main.cpp").read_text(encoding="utf-8")
 HY4_FLAGS = set(re.findall(r'a == "(--[a-z0-9-]+)"', HY4_SRC))
 HY4_BARE = {"--mtp", "--dfly2", "--serve", "--top", "--verbose", "--room-report"}
-QFN_SRC = (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
+# main() after its load half
+QFN_SRC = ((ROOT / "models/qfn/qfn_engine.cpp").read_text(encoding="utf-8")
+           + (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8"))
 BATCH_STATS_SRC = (ROOT / "engines" / "qfn" / "include" / "saguaro_qfn" / "obs" / "batch_stats.hpp").read_text(encoding="utf-8")
 QFN_FLAGS = set(re.findall(r'a == "(--[a-z0-9-]+)"', QFN_SRC))    # every flag saguaro-qfn's parser knows
 

@@ -248,7 +248,9 @@ class EngineSourcePins(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        # main() after its load half
+        cls.src = ((ROOT / "models/qfn/qfn_engine.cpp").read_text(encoding="utf-8")
+                   + (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8"))
         cls.hdr = (ROOT / "engines/qfn/include/saguaro_qfn/core/kv_ctx_guarantee.hpp").read_text(encoding="utf-8")
         cls.cpp_test = (ROOT / "engines/qfn/src/core/kv_ctx_guarantee_test.cpp").read_text(encoding="utf-8")
         cls.cmake = (ROOT / "engines/qfn/CMakeLists.txt").read_text(encoding="utf-8")
@@ -312,7 +314,9 @@ class PlanAtLoadPins(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.src = (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
+        # main() after its load half
+        cls.src = ((ROOT / "models/qfn/qfn_engine.cpp").read_text(encoding="utf-8")
+                   + (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8"))
         cls.glue = (ROOT / "engines" / "qfn" / "include" / "saguaro_qfn" / "core" / "load_plan.hpp").read_text(encoding="utf-8")
         cls.glue_test = (ROOT / "engines" / "qfn" / "src" / "core" / "load_plan_test.cpp").read_text(encoding="utf-8")
         cls.native_hdr = (ROOT / "engines" / "qfn" / "include" / "saguaro_qfn" / "core" / "native_dense.hpp").read_text(encoding="utf-8")

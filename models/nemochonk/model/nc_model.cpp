@@ -971,6 +971,7 @@ sm::Status NcModel::bind(const BindInput& in) {
                 NcExperts::Layer el;
                 el.block = b.index;
                 el.dev = ps.dev;
+                el.node = ps.numa;
                 el.t_up = Lm.t_up;
                 el.t_down = Lm.t_down;
                 el.n = mp.experts;
@@ -1010,6 +1011,7 @@ sm::Status NcModel::bind(const BindInput& in) {
             return sm::Status::fail("nemochonk: the block walk and the state layout disagree");
         took("dense weights");
         if (experts_) {
+            opt_.res.host = in.ram;
             experts_->build(opt_.res, cfg_.pack);
             took("experts");
             for (size_t si = 0; si < stages_.size(); ++si) stages_[si].weights += experts_->vram_bytes(stages_[si].dev);
@@ -1791,19 +1793,6 @@ NcStreamStage& stream_stage(int dev) {
     return *st[dev];
 }
 
-// the lane's worker threads: half the host's (the other half is the mixer's and the rest of the box's);
-// NEMOCHONK_LANE_THREADS (test / A-B knob, read once) names the count directly
-int lane_threads() {
-    static const int n = [] {
-        if (const char* e = std::getenv("NEMOCHONK_LANE_THREADS")) {
-            const int v = std::atoi(e);
-            if (v >= 1) return v;
-        }
-        return std::max(1, (int) std::thread::hardware_concurrency() / 2);
-    }();
-    return n;
-}
-
 // NEMOCHONK_LANE_SPLIT (nc-ram-experts-142 step 3): the lane claims row-chunks of an expert (up, barrier,
 // down) instead of whole experts - QFN's run_split (engines/qfn/include/saguaro_qfn/kernels/cpu/pool.hpp:252-256).
 // Rows are independent and each row accumulates in block order, so the numbers are bit-identical to the
@@ -1971,7 +1960,7 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
                         for (size_t ci; (ci = next_up.fetch_add(1)) < upc.size();) {
                             const Chunk& c = upc[ci];
                             if (c.e != st.cached_e) {
-                                experts_->host_rows(li, c.e, st.stage, &st.up, &st.dn);
+                                experts_->host_rows(li, c.e, st.stage, &st.up, &st.dn, &st.hold);
                                 st.cached_e = c.e;
                             }
                             const int8_t* ap[moe::lane::kMaxN];
@@ -1992,7 +1981,7 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
                         for (size_t ci; (ci = next_dn.fetch_add(1)) < dnc.size();) {
                             const Chunk& c = dnc[ci];
                             if (c.e != st.cached_e) {
-                                experts_->host_rows(li, c.e, st.stage, &st.up, &st.dn);
+                                experts_->host_rows(li, c.e, st.stage, &st.up, &st.dn, &st.hold);
                                 st.cached_e = c.e;
                             }
                             const int8_t* ap[moe::lane::kMaxN];
@@ -2015,13 +2004,14 @@ void NcModel::moe_start(int blk, const float* sh, int T, MoeJob& j) {
             auto worker = [&] {
                 try {
                     std::vector<uint8_t> stage;
+                    saguaro::experts::Batch hold;
                     const size_t nb = std::max(moe::act_blocks(L.t_up, lat), moe::act_blocks(L.t_down, fexp)) + 1;
                     std::vector<int8_t> ac((size_t) moe::lane::kMaxN * std::max(lat, fexp));
                     std::vector<float> ad((size_t) moe::lane::kMaxN * nb), a((size_t) moe::lane::kMaxN * fexp);
                     for (size_t oi; (oi = next.fetch_add(1)) < order.size();) {
                         const int e = order[oi];
                         const uint8_t *up = nullptr, *dn = nullptr;
-                        experts_->host_rows(li, e, stage, &up, &dn);
+                        experts_->host_rows(li, e, stage, &up, &dn, &hold);
                         const std::vector<int>& its = by_e[(size_t) e];
                         if (!rows) {
                             for (int i : its)
@@ -2127,6 +2117,7 @@ bool NcModel::stream_in(int li, int T, MoeJob& j, bool partial_ok) {
             dev::OnDevice on(EL.dev);
             std::vector<const uint8_t*> tab = experts_->host_tab(li);
             std::vector<uint8_t> fstage;
+            saguaro::experts::Batch hold;
             uint8_t* pin = static_cast<uint8_t*>(ss.pin);
             const int half = kPinSlots / 2;
             for (size_t q0 = 0, h = 0; q0 < n_stream; q0 += (size_t) half, h ^= 1) {
@@ -2135,7 +2126,7 @@ bool NcModel::stream_in(int li, int T, MoeJob& j, bool partial_ok) {
                 for (size_t q = 0; q < nq; ++q) {
                     const int e = order[q0 + q];
                     const uint8_t *up = nullptr, *dn = nullptr;
-                    experts_->host_rows(li, e, fstage, &up, &dn);
+                    experts_->host_rows(li, e, fstage, &up, &dn, &hold);
                     uint8_t* slot = pin + (h * (size_t) half + q) * ee;
                     std::memcpy(slot, up, EL.up_e);
                     std::memcpy(slot + EL.up_e, dn, EL.down_e);
@@ -2961,6 +2952,7 @@ NcOptions options_of(const sm::ModelConfig& cfg) {
     if (partial || dev::on_device() || (cfg.devices.size() > 1 && NcModel::ep_on()) || dev::switches().count_use) {
         o.residency = true;
         o.res.stream_cap = kStreamCap;
+        o.res.ram_bytes = cfg.expert_ram_bytes;
         for (size_t i = 0; i < cfg.stream_width.size() && i < cfg.devices.size(); ++i)
             if (cfg.stream_width[i] >= 0) o.res.stream_per_card.emplace_back(cfg.devices[i], cfg.stream_width[i]);
     }
@@ -2983,6 +2975,7 @@ void NcModel::quiet() {
     // experts are resident, so a layer may move between the on-card and the lane path - the captured graphs (when
     // capture is on) are stale and re-capture on the next step (PLAN-nc-speed-graphs step 3).
     if (experts_ && experts_->refill() > 0) graph_cache_.invalidate();
+    if (experts_) (void) experts_->take_ram();
 }
 
 // book as used: the expert cache gives way to a conversation's growth (whole 32-slot chunks, coldest first:
@@ -3062,6 +3055,8 @@ uint64_t NcModel::take_back(int dev, uint64_t bytes) {
     }
     return took;
 }
+
+int64_t NcModel::expert_ram_held() const { return experts_ && !expert_tier_on() ? (int64_t) experts_->ram_bytes() : -1; }
 
 // the give-way table's rank 5 (expert_ram_tier): the RAM tier's copies leave, coldest first (NcExperts::give_ram;
 // the experts fall to the file tier, a read re-stages them).  The RAM tier is global - no card.  step_tails() first:

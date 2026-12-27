@@ -1,11 +1,13 @@
 // runtime/sched/src/host_loop.cpp - the model host's step loop (host_loop.hpp has the design).
 #include "saguaro/sched/host_loop.hpp"
 #include "saguaro/conv/root.hpp"
+#include "saguaro/conv/slot_grid.hpp"
 #include "saguaro/sched/displace.hpp"
 
 #include "saguaro/platform/host_ram.hpp"   // (gl-pictures-141 step 5) the host's available RAM: the park's room
 
 #include <algorithm>
+#include <limits>
 #include <thread>
 #include <tuple>
 #include <cstdio>
@@ -166,6 +168,7 @@ HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& s
     vocab_ = (int) spec_.info.vocab;
     cfg_.rows = std::max(1, cfg_.rows);
     cfg_.chunk = std::max(1, cfg_.chunk);
+    if (cfg_.keep_lanes) cfg_.group_min = 1;
     drafter_ = cfg_.max_draft > 0 ? m_.drafter() : nullptr;
     if (drafter_) cfg_.max_draft = std::min(cfg_.max_draft, drafter_->max_drafts());
     else cfg_.max_draft = 0;
@@ -175,6 +178,7 @@ HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& s
     tower_ = m_.tower();
     if (tower_ && cfg_.vision_dev >= 0) tower_->set_device(cfg_.vision_dev);
     max_width_ = 1 + cfg_.max_draft;
+    store_.before_move = [this](uint64_t conv) { m_.settle(conv); };
     widths_ = DraftWidth(cfg_.rows, max_width_);
     rows_.resize((size_t) cfg_.rows);
     for (Row& r : rows_) {   // the per-position draft counters (nc-gl-draft-measure), one slot per draft width
@@ -191,7 +195,8 @@ HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& s
     m_.warm(usual);
     // the logits window: rows x (1 + max draft) x vocab, on the head's device (ARCH 3.1's planned owner "logits")
     const size_t lane_floats = (size_t) lane_rows * (size_t) max_width_ * (size_t) std::max(1, vocab_);
-    window_floats_ = (size_t) lanes * lane_floats + (size_t) std::max(1, vocab_);
+    window_floats_ = (size_t) lanes * lane_floats + (size_t) std::max(1, m_.reads_together()) * (size_t) std::max(1, vocab_);
+    reading_.reserve((size_t) std::max(1, m_.reads_together()));
     window_ = static_cast<float*>(mem_.alloc(cfg_.head_dev, window_floats_ * sizeof(float)));
     if (!window_) return;
     groups_.resize((size_t) lanes);
@@ -220,7 +225,8 @@ std::vector<model::StepShape> HostLoop::step_shapes(const HostConfig& cfg, int l
 }
 
 HostLoop::~HostLoop() {
-    if (reading_.row) m_.read_finish();
+    if (!reading_.empty()) m_.read_finish();
+    store_.before_move = {};
     if (store_.io()) store_.io()->on_change({});
     {
         std::lock_guard lk(enc_mu_);
@@ -240,6 +246,7 @@ void HostLoop::submit(Submit s) {
         std::lock_guard lk(mu_);
         s.seq = ++seq_;
         in_submit_.push_back(std::move(s));
+        if (!read_slots_.empty()) yield_.store(true);
     }
     cv_.notify_one();
 }
@@ -248,6 +255,8 @@ void HostLoop::cancel(int slot) {
     {
         std::lock_guard lk(mu_);
         in_cancel_.emplace_back(slot, ++seq_);
+        if (std::find(read_slots_.begin(), read_slots_.end(), slot) != read_slots_.end())   // (its read under way ends at the family's next piece)
+            (read_slots_.size() == 1 ? stop_ : yield_).store(true);
     }
     cv_.notify_one();
 }
@@ -269,9 +278,9 @@ void HostLoop::take_in(std::string file) {
 }
 
 void HostLoop::quit() {
-    stop_.store(true);   // (a read piece under way sees it at its end; drain() cancels every row at the next step)
     {
         std::lock_guard lk(mu_);
+        stop_.store(true);   // (a read piece under way sees it at its end; drain() cancels every row at the next step)
         quit_ = true;
     }
     cv_.notify_one();
@@ -306,6 +315,12 @@ void HostLoop::run() {
         }
         if (!worked && in_submit_.empty() && in_cancel_.empty() && in_moves_.empty() && !quit_) {
             lk.unlock();
+            const auto tower_stands = [&] { return tower_lent_ >= 0 || (tower_ && tower_->resident()); };
+            if (tower_stands() && tower_->release_idle()) {   // the encoder is gone: its room goes back at the quiet point
+                if (tower_lent_ >= 0 && cfg_.card_back) cfg_.card_back(tower_lent_);
+                tower_lent_ = -1;
+                quiet_due = true;
+            }
             if (quiet_due && !any_row()) {   // the loop went idle: the family's quiet point (Model::quiet - a cache settles)
                 quiet_due = false;
                 if (cfg_.on_quiet) cfg_.on_quiet();
@@ -313,6 +328,7 @@ void HostLoop::run() {
             }
             double due = save_due();
             if (const double h = hold_due(); h >= 0) due = due < 0 ? h : std::min(due, h);
+            if (tower_stands()) due = due < 0 ? 5 : std::min(due, 5.0);
             lk.lock();
             auto ready = [&] { return !in_submit_.empty() || !in_cancel_.empty() || !in_moves_.empty() || quit_ || io_ || pics_ready(); };
             if (due >= 0) cv_.wait_for(lk, std::chrono::duration<double>(due), ready);
@@ -347,9 +363,9 @@ bool HostLoop::step() {
         decode_due_ms_ -= ms;
     }
     for (Row& r : rows_)
-        if (r.used && r.cancel && r.lane < 0 && reading_.row != &r) finish(r, "cancel"), worked = true;
+        if (r.used && r.cancel && r.lane < 0 && !reads(&r)) finish(r, "cancel"), worked = true;
     stats_.host_us += std::max(0.0, ms_between(t0, Clock::now()) - model_ms) * 1000.0;
-    if (reading_.row && !worked) {   // (nothing decodes any more: the read alone, and news still come in)
+    if (!reading_.empty() && !worked) {   // (nothing decodes any more: the read alone, and news still come in)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         worked = true;
     }
@@ -364,23 +380,27 @@ bool HostLoop::decoding() const {
 // the steps go on (its admissions beside the slot groups), or - a model that cannot - batch_read.hpp's beside_chunk, one
 // row's, then decode steps for a share of its time (generate.cpp's SAGUARO_BATCH_DECODE_SHARE).
 void HostLoop::read_rows(double& model_ms, bool& worked) {
-    if (reading_.row) {
+    if (!reading_.empty()) {
         if (!m_.read_landed()) return;
         const auto a = Clock::now();
-        read_ended(m_.read_finish());
+        reads_ended(m_.read_finish());
         model_ms += ms_between(a, Clock::now());
         worked = true;
     }
     read_order_.clear();
     for (Row& r : rows_)
         if (r.used && r.phase == Phase::reading && !r.cancel) read_order_.push_back(&r);
-    if (decoding()) {
+    if (decoding() || m_.reads_yield()) {
         const auto now = Clock::now();
         const auto key = [&](const Row* r) {
             const bool starved = ms_between(r->t_read, now) >= cfg_.read_starve_s * 1000;
             return std::tuple(!starved, starved ? (int64_t) 0 : (int64_t) (r->req.prompt.size() - r->rec->fed.size()), r->t_read);
         };
         std::sort(read_order_.begin(), read_order_.end(), [&](const Row* a, const Row* b) { return key(a) < key(b); });
+    }
+    if (reads_beside() && m_.reads_together() > 1 && read_order_.size() > 1 && read_group(worked)) {
+        for (const int l : under_way_) groups_[(size_t) l].beside_read = true;
+        return;
     }
     for (Row* const row : read_order_) {
         Row& r = *row;
@@ -393,8 +413,9 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
         for (const int l : under_way_) groups_[(size_t) l].beside_read = true;
         const double ms = ms_between(a, Clock::now());
         model_ms += ms;
-        decode_due_ms_ = beside && !reading_.row ? cfg_.decode_share * ms : 0;
-        if (beside) return;
+        decode_due_ms_ = beside && reading_.empty() ? cfg_.decode_share * ms : 0;
+        // (the order anew after every part: else a short prompt's last tokens wait for a long read's whole call)
+        if (beside || (m_.reads_yield() && read_order_.size() > 1)) return;
     }
 }
 
@@ -404,7 +425,7 @@ int64_t HostLoop::read_chunk() const {
     if (!decoding()) return cfg_.chunk;
     if (reads_beside()) {
         const auto n = std::count_if(rows_.begin(), rows_.end(), [](const Row& r) { return r.used && r.phase == Phase::reading && !r.cancel; });
-        return n > 1 ? std::min<int64_t>(cfg_.chunk, kTurn) : cfg_.chunk;
+        return n > 1 && m_.reads_together() < 2 ? std::min<int64_t>(cfg_.chunk, kTurn) : cfg_.chunk;
     }
     const int64_t by_time = read_rate_ > 0 ? (int64_t) (read_rate_ * cfg_.beside_ms) / kPass * kPass : kFloor;
     return std::min<int64_t>(cfg_.chunk, std::max(kFloor, by_time));
@@ -586,7 +607,20 @@ bool HostLoop::open(Row& r) {
         rec->busy = true;
         mt.rec = rec;
     }
-    if (mt.from_ckpt && !store_.restore_checkpoint(*rec, err)) {
+    // a point of another chat's history that goes on past it (an agent's helper, a second chat over one opening): this
+    // chat takes a copy, as QFN's slots do; no room for one: the history gives way
+    if (mt.from_ckpt && r.req.hint && rec->hint && rec->hint != r.req.hint && store_.config().point_every > 0 &&
+        (int64_t) rec->fed.size() > mt.reuse) {
+        if (conv::Record* copy = store_.fork(*rec, mt.reuse, r.req.hint, err)) {
+            rec->busy = false;
+            rec = copy;
+            rec->busy = true;
+            mt.rec = rec;
+            mt.from_ckpt = false;
+        }
+        err.clear();
+    }
+    if (mt.from_ckpt && !store_.restore_checkpoint(*rec, err, mt.reuse)) {
         std::fprintf(stderr, "[host] slot %d: %s - read anew\n", slot, err.c_str());
         mt.reuse = 0;
     }
@@ -636,6 +670,17 @@ bool HostLoop::open(Row& r) {
         const bool held = (int64_t) rec->ckpt_tokens.size() == k &&
                           std::equal(rec->ckpt_tokens.begin(), rec->ckpt_tokens.end(), pr.begin());
         r.ckpt_at = k >= 1 && k >= r.reused && !held ? k : -1;
+        r.msg_at = -1, r.point_at = -1;
+        if (const int64_t every = store_.config().point_every; every > 0) {
+            r.msg_at = conv::message_point(pr, r.reused, k, cfg_.turn_token);
+            r.point_at = r.reused + every;
+        }
+    }
+    if (!r.req.bias.empty() && r.req.bias_row.empty()) {
+        r.req.bias_row.assign((size_t) vocab_, 0.0f);
+        for (const auto& [id, b] : r.req.bias)
+            if (id >= 0 && id < vocab_) r.req.bias_row[(size_t) id] = b <= -100.0f ? -std::numeric_limits<float>::infinity() : b;
+        r.req.params.logit_bias = r.req.bias_row.data();   // (the row keeps its request until it ends)
     }
     if (r.req.params.seed == 0 && !sample::greedy_request(r.req.params))
         r.req.params.seed = 0x9E3779B97F4A7C15ull ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
@@ -784,7 +829,7 @@ bool HostLoop::open_with_root(Row& r) {
     return false;
 }
 
-bool HostLoop::read_one(Row& r) {
+bool HostLoop::read_ready(Row& r, bool& worked) {
     // (gl-pictures-141 step 5) the place parked this row's own record to make the encode's room: it stays
     // parked while the encode runs - the read waits for the rows anyway - and goes back when it lands (pic_turn)
     if (r.pic && !r.pic->done.load() &&
@@ -801,8 +846,8 @@ bool HostLoop::read_one(Row& r) {
         if (!r.pic) pic_start(r);   // (the state serves less than its match said)
         if (!r.pic->done.load()) upto = std::max(pos, std::min(total, start));
         else {
-            if (r.pic->failed.load()) return fail(r, "the picture could not be encoded: " + r.pic->err, false), true;
-            if (!r.pic_built && !pic_build(r, total, err)) return fail(r, err, false), true;
+            if (r.pic->failed.load()) return fail(r, "the picture could not be encoded: " + r.pic->err, false), worked = true, false;
+            if (!r.pic_built && !pic_build(r, total, err)) return fail(r, err, false), worked = true, false;
         }
         if (upto == pos) return false;
     }
@@ -811,38 +856,94 @@ bool HostLoop::read_one(Row& r) {
             std::fprintf(stderr, "[host] slot %d: %s (its opening is not kept for other chats)\n", r.req.slot, err.c_str());
         r.root_at = -1;
     }
+    if (pos == r.msg_at || (r.point_at > 0 && pos >= r.point_at)) {
+        if (!store_.keep_point(*r.rec, err)) std::fprintf(stderr, "[host] slot %d: %s\n", r.req.slot, err.c_str());
+        if (pos == r.msg_at) r.msg_at = -1;
+        else r.point_at = pos + store_.config().point_every;
+    }
     if (pos == r.ckpt_at) keep_checkpoint(r);   // the read stands at it
     int64_t n = std::min<int64_t>(read_chunk(), upto - pos);
     if (r.root_at > pos) n = std::min(n, r.root_at - pos);
+    if (r.msg_at > pos) n = std::min(n, r.msg_at - pos);
     // a chunk ends at the checkpoint - unless the state at the prompt's end still serves it: then emit() takes it
     if (r.ckpt_at > pos && total - r.ckpt_at > store_.rewind()) n = std::min(n, r.ckpt_at - pos);
     if (n <= 0) return false;
     // (the decode's room past the prompt, clamped to the context: admission let the prompt in, so its read fits)
-    if (!store_.ensure_cells(*r.rec, std::min(pos + n + max_width_, store_.config().max_cells), err)) {
+    const int64_t room = m_.backs_whole_read() ? total : pos + n;
+    if (!store_.ensure_cells(*r.rec, std::min(room + max_width_, store_.config().max_cells), err)) {
         if (store_.short_of_memory()) return hold(r, err), false;
         fail(r, err, false);
-        return true;
+        worked = true;
+        return false;
     }
     r.hold.clear();
-    Reading& c = reading_;
+    Reading& c = reading_.emplace_back();
     c.row = &r, c.pos = pos, c.n = n;
-    c.view = {};
-    c.view.conv = r.rec->id;
-    c.view.pos = pos;
-    c.view.kv = store_.kv(*r.rec);
+    c.view = store_.view(*r.rec);
     c.logits = {};
-    c.logits.rows = read_cell_;
+    c.logits.rows = read_cell_ + (reading_.size() - 1) * (size_t) vocab_;
     c.logits.n_rows = 1;
     c.logits.width = 1;
     c.logits.vocab = vocab_;
-    c.logits.where = mem_.device_backed() ? sample::Where::kDevice : sample::Where::kHost;
+    c.logits.where = mem_.device_backed() && cfg_.head_dev >= 0 ? sample::Where::kDevice : sample::Where::kHost;
     c.ctx = {};
     c.ctx.logits = pos + n == total ? &c.logits : nullptr;
+    c.ctx.total = total;
+    c.ctx.yield = m_.reads_yield() ? &yield_ : nullptr;
     c.ctx.pictures = r.pic_rows;   // (the rows that take the place of the image tokens' embeddings)
-    const std::span<const int32_t> chunk(r.req.prompt.data() + pos, (size_t) n);
+    return true;
+}
+
+// From here on the stop flag is the reads': a quit, or the one chat's cancel (one may be waiting already).
+void HostLoop::reads_begin() {
+    std::lock_guard lk(mu_);
+    read_slots_.clear();
+    bool gone = false;
+    for (const Reading& c : reading_) {
+        read_slots_.push_back(c.row->req.slot);
+        gone |= std::any_of(in_cancel_.begin(), in_cancel_.end(), [&](const auto& x) { return x.first == c.row->req.slot && x.second > c.row->req.seq; });
+    }
+    yield_.store(!in_submit_.empty() || (gone && reading_.size() > 1));
+    stop_.store(quit_ || (gone && reading_.size() == 1));
+}
+
+// The first rows of the order that take text only, together; false: fewer than two are ready (each goes its usual way).
+bool HostLoop::read_group(bool& worked) {
+    reading_.clear();
+    for (Row* const r : read_order_) {
+        if ((int) reading_.size() == m_.reads_together()) break;
+        if (!r->used || r->phase != Phase::reading || r->cancel || r->hold.sits_out(now_ms())) continue;
+        if (!r->req.pictures.empty() || !r->req.img_keys.empty() || !r->rec->img_keys.empty()) continue;
+        read_ready(*r, worked);
+    }
+    // (memory for a later one may have paused or ended one before it)
+    std::erase_if(reading_, [](const Reading& c) { return !c.row->used || c.row->hold.waiting || c.row->rec->tier != conv::Tier::device; });
+    if (reading_.size() < 2) return reading_.clear(), false;
+    parts_.clear();
+    const double share = decoding() ? cfg_.decode_share : -1;
+    for (Reading& c : reading_) {
+        c.ctx.logits = c.ctx.logits ? &c.logits : nullptr;
+        c.ctx.decode_share = share;
+        parts_.push_back({c.view, std::span<const int32_t>(c.row->req.prompt.data() + c.pos, (size_t) c.n), &c.ctx, {}});
+    }
+    reads_begin();
+    worked = true;
+    if (const model::Status st = m_.read_begin(std::span(parts_)); !st.ok) reads_ended(st);
+    return true;
+}
+
+bool HostLoop::read_one(Row& r) {
+    bool worked = false;
+    reading_.clear();
+    if (!read_ready(r, worked)) return worked;
+    Reading& c = reading_.front();
+    const int64_t n = c.n;
+    const std::span<const int32_t> chunk(r.req.prompt.data() + c.pos, (size_t) n);
+    parts_.clear();
+    reads_begin();
     if (reads_beside() && decoding()) {
         c.ctx.decode_share = cfg_.decode_share;
-        if (const model::Status st = m_.read_begin(c.view, chunk, c.ctx); !st.ok) return read_ended(st);
+        if (const model::Status st = m_.read_begin(c.view, chunk, c.ctx); !st.ok) reads_ended(st);
         return true;
     }
     const auto t_read = Clock::now();
@@ -851,15 +952,30 @@ bool HostLoop::read_one(Row& r) {
         const double rate = (double) n / std::max(1e-3, ms_between(t_read, Clock::now()));
         read_rate_ = read_rate_ > 0 ? 0.5 * (read_rate_ + rate) : rate;
     }
-    return read_ended(st);
+    reads_ended(st);
+    return true;
 }
 
-bool HostLoop::read_ended(model::Status st) {
-    Row& r = *reading_.row;
-    const int64_t pos = reading_.pos, total = (int64_t) r.req.prompt.size();
-    const int64_t n = st.stopped ? std::clamp<int64_t>(st.done, 0, reading_.n) : reading_.n;
+void HostLoop::reads_ended(model::Status st) {
+    bool ended = false;   // (by the stop flag; else the read gave way and goes on)
+    {
+        std::lock_guard lk(mu_);
+        ended = stop_.load();
+        read_slots_.clear();
+        if (!quit_) stop_.store(false);
+    }
+    std::vector<Reading> over;
+    over.swap(reading_);
+    reading_.reserve(over.capacity());
+    for (size_t i = 0; i < over.size(); ++i)
+        if (over[i].row->used) read_ended(over[i], st.ok && i < parts_.size() ? parts_[i].st : st, ended);
+}
+
+bool HostLoop::read_ended(Reading& c, model::Status st, bool ended) {
+    Row& r = *c.row;
+    const int64_t pos = c.pos, total = (int64_t) r.req.prompt.size();
+    const int64_t n = st.stopped ? std::clamp<int64_t>(st.done, 0, c.n) : c.n;
     const bool last = pos + n == total;
-    reading_.row = nullptr;
     r.t_read = Clock::now();
     ++stats_.prefill_calls;
     stats_.prefill_tokens += (uint64_t) n;
@@ -871,7 +987,7 @@ bool HostLoop::read_ended(model::Status st) {
     }
     r.rec->fed.insert(r.rec->fed.end(), r.req.prompt.begin() + pos, r.req.prompt.begin() + pos + n);
     note_pictures(r, pos + n);
-    if (st.stopped) r.cancel = true;   // (the stop flag ended the read between pieces: what was read stands, as a cancel)
+    if (st.stopped && (ended || (st.done <= 0 && parts_.empty()))) r.cancel = true;   // (the stop flag ended the read between pieces: what was read stands, as a cancel)
     if (r.cancel) return true;   // (stopped meanwhile: step() ends it)
     const auto now = Clock::now();
     ev_.read_progress(r.req.slot, pos + n, total, ms_between(r.t_admit, now), pos + n - r.reused);
@@ -885,7 +1001,7 @@ bool HostLoop::read_ended(model::Status st) {
         sample::penalty_rows(r.rec->fed.data(), (int64_t) r.rec->fed.size() - 1, &r.rec->fed.back(), 1, h, hist_.data());
     }
     sample::PickRow pick;
-    pick.logits = read_cell_;
+    pick.logits = c.logits.rows;
     pick.n = 1;
     pick.logprobs = r.req.lp_top >= 0;   // (host-logprobs-142: a row whose logprobs are reported is picked here)
     if (h > 0) pick.hist = hist_.data(), pick.hist_len = h;
@@ -901,7 +1017,7 @@ bool HostLoop::read_ended(model::Status st) {
     r.t_first = Clock::now();
     sample::LogprobRow lp_row;   // (the request asked: the row before the token, as every written token's)
     if (r.req.lp_top >= 0 &&
-        !lp_row_for(r, read_cell_, h > 0 ? hist_.data() : nullptr, tok, lp_row)) {
+        !lp_row_for(r, c.logits.rows, h > 0 ? hist_.data() : nullptr, tok, lp_row)) {
         fail(r, "the first token's logprobs could not be read", true);
         if (device_lost()) end_lost("the first token's logprobs could not be read");
         return true;
@@ -1166,11 +1282,9 @@ void HostLoop::encode_loop() {
         const bool ok = cfg_.pic_cache_cap > 0
                             ? encode_cached(job, err)
                             : tower_ && run_tower(*job, job->blob, job->out, err);
-        loaded = tower_ != nullptr;
-        if (loaded && !job->parked.empty()) {   // the parked chats come back next: the encoder's memory goes first
-            tower_->release();
-            loaded = false;
-        }
+        const bool parked = !job->parked.empty();
+        if (tower_ && parked) tower_->release();   // the parked chats come back next: the encoder's memory goes first
+        loaded = tower_ && !parked && !tower_->resident();   // (a resident one goes by its own idle time: release_idle)
         if (job->abandoned.load()) {   // the row ended mid-encode: its file goes, its answer is nobody's
             std::error_code ec;
             std::filesystem::remove(std::filesystem::path(job->out), ec);
@@ -1218,7 +1332,7 @@ bool HostLoop::pic_build(Row& r, int64_t total, std::string& err) {
         }
         prev_end = start + n;
         r.pic_bufs.push_back(std::move(recs[i].rows));
-        r.pic_rows.push_back(model::PictureRows{start, n, recs[i].n_embd, r.pic_bufs.back().data()});
+        r.pic_rows.push_back(model::PictureRows{start, n, recs[i].n_embd, r.pic_bufs.back().data(), recs[i].nx, recs[i].ny});
     }
     r.pic_built = true;
     return true;
@@ -1271,12 +1385,23 @@ void HostLoop::pic_place(Row& r) {
     PicJob& job = *r.pic;
     if (!tower_ || !rec) return;   // (a picture request without a tower is refused at admission - never here)
 
+    if (tower_->resident()) {   // (it stands on the card already: no room to make)
+        job.gpu = true;
+        return;
+    }
     model::vision::PlaceFacts facts;
     facts.loan = tower_->peak_bytes();
-    const int dev = cfg_.vision_dev;
+    const int dev = tower_->device() >= 0 ? tower_->device() : cfg_.vision_dev;
     if (dev >= 0 && mem_.device_backed()) {
         size_t free_b = 0, total_b = 0;
         mem_.mem_info(dev, &free_b, &total_b);
+        if (free_b < facts.loan && facts.loan > 0 && cfg_.card_lend && tower_lent_ < 0) {
+            const uint64_t got = cfg_.card_lend(dev, facts.loan - free_b);
+            if (got > 0) {
+                tower_lent_ = dev;
+                mem_.mem_info(dev, &free_b, &total_b);
+            }
+        }
         facts.free_vram = free_b;
     }
     if (const auto ram = maya::platform::host_ram_available_bytes()) facts.host_ram = *ram;
@@ -1285,7 +1410,7 @@ void HostLoop::pic_place(Row& r) {
     // asking one's own.  The asking one's bytes are counted here and parked last, only if the idle ones
     // fall short (less disruption to the read that is waiting on them).
     std::vector<conv::Record*> idle;
-    const bool own = reading_.row != &r;   // (its text before the picture is being read: its state stays)
+    const bool own = !reads(&r);   // (its text before the picture is being read: its state stays)
     uint64_t parkable = own ? store_.device_bytes(*rec, dev) : 0;
     for (conv::Record* p : store_.records()) {
         if (p == rec || p->tier != conv::Tier::device || p->busy) continue;
@@ -1395,7 +1520,37 @@ bool HostLoop::decode_turn() {
     return worked;
 }
 
+// keep_lanes: every lane steps its own chats; a new chat joins the lane with the fewest, and a lane two ahead of another
+// hands one over between its steps.
+bool HostLoop::start_homes() {
+    std::vector<int> n(groups_.size(), 0);
+    for (Row& r : rows_) {
+        if (!r.used || r.phase != Phase::decoding || r.cancel) r.home = -1;
+        if (r.home >= 0) ++n[(size_t) r.home];
+    }
+    const auto least = [&] { return (int) (std::min_element(n.begin(), n.end()) - n.begin()); };
+    for (Row& r : rows_)
+        if (r.used && r.phase == Phase::decoding && !r.cancel && r.home < 0) ++n[(size_t) (r.home = least())];
+    for (Row& r : rows_)
+        if (const int to = least(); r.home >= 0 && r.lane < 0 && n[(size_t) r.home] > n[(size_t) to] + 1)
+            --n[(size_t) r.home], ++n[(size_t) (r.home = to)];
+    std::vector<std::pair<uint64_t, int>> next;   // the lane that waited longest first
+    std::vector<std::vector<Row*>> ready(groups_.size());
+    for (Row& r : rows_)
+        if (r.home >= 0 && r.lane < 0 && !r.hold.sits_out(now_ms())) ready[(size_t) r.home].push_back(&r);
+    for (int l = 0; l < (int) groups_.size(); ++l) {
+        if (ready[(size_t) l].empty() || std::find(under_way_.begin(), under_way_.end(), l) != under_way_.end()) continue;
+        uint64_t turn = UINT64_MAX;
+        for (const Row* r : ready[(size_t) l]) turn = std::min(turn, r->turn);
+        next.emplace_back(turn, l);
+    }
+    std::sort(next.begin(), next.end());
+    for (const auto& [turn, l] : next) begin_group(l, std::move(ready[(size_t) l]));
+    return !next.empty();
+}
+
 bool HostLoop::start_groups() {
+    if (cfg_.keep_lanes) return start_homes();
     bool worked = false;
     for (;;) {
         std::vector<Row*> ready;
@@ -1449,7 +1604,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     const int R = (int) live.size();
     g.t0 = Clock::now();
     g.draft_ms = 0;
-    g.beside_read = reading_.row != nullptr;
+    g.beside_read = !reading_.empty();
     g.alone = R == 1 && under_way_.empty();
     // the drafts (DRAFT-1: every row's proposals, then ONE verify step over all rows - SCHED-1)
     std::vector<int>&nd = g.nd, &want = g.want;
@@ -1481,9 +1636,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
             const int left = std::min(left_of(r), most);
             if (left <= 0) continue;
             model::spec::DraftReq q;
-            q.row.conv = r.rec->id;
-            q.row.pos = (int64_t) r.rec->fed.size();
-            q.row.kv = store_.kv(*r.rec);
+            q.row = store_.view(*r.rec);
             q.anchor = r.pending;
             q.max_drafts = left;
             reqs.push_back(q);
@@ -1537,9 +1690,10 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     tokens.assign((size_t) R * (size_t) W, 0);
     for (int i = 0; i < R; ++i) {
         Row& r = *live[(size_t) i];
-        views[(size_t) i].conv = r.rec->id;
-        views[(size_t) i].pos = (int64_t) r.rec->fed.size();
-        views[(size_t) i].kv = store_.kv(*r.rec);
+        views[(size_t) i] = store_.view(*r.rec);
+        views[(size_t) i].turbo_drop = r.req.turbo_drop;
+        views[(size_t) i].turbo_skip = r.req.turbo_skip;
+        views[(size_t) i].turbo = r.req.turbo_drop != 0 || r.req.turbo_skip != 0;
         int32_t* row = tokens.data() + (size_t) i * (size_t) W;
         row[0] = r.pending;
         for (int c = 1; c < W; ++c)
@@ -1552,7 +1706,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     g.out.logits.n_rows = R;
     g.out.logits.width = W;
     g.out.logits.vocab = vocab_;
-    g.out.logits.where = mem_.device_backed() ? sample::Where::kDevice : sample::Where::kHost;
+    g.out.logits.where = mem_.device_backed() && cfg_.head_dev >= 0 ? sample::Where::kDevice : sample::Where::kHost;
     g.width = W;
     g.t_model = Clock::now();
     const model::Status st = m_.begin(lane, s, g.out);
@@ -1579,6 +1733,7 @@ void HostLoop::finish_group(int lane) {
     for (size_t i = 0; i < g.rows.size(); ++i) {
         Row* r = g.rows[i];
         r->lane = -1;
+        if (st.ok && std::find(g.out.bad.begin(), g.out.bad.end(), (int) i) != g.out.bad.end()) continue;   // (ended below)
         if (!r->cancel || !st.ok) live.push_back(r), at.push_back((int) i);
     }
     const int R = (int) g.rows.size(), W = g.width, L = (int) live.size();
@@ -1630,12 +1785,34 @@ void HostLoop::finish_group(int lane) {
             k.hist_len = h;
         }
     }
+    // what each row keeps: a chat stopped meanwhile its first cell - the user has that token
+    std::vector<int> kept((size_t) R, 1);
     if (!pick_rows(picks)) {
+        (void) m_.keep(lane, kept);
         for (Row* r : live) fail(*r, "the step's logits could not be read", true);
         if (device_lost()) end_lost("the step's logits could not be read");
         return;
     }
     times.pick_ms += ms_between(t_pick, Clock::now());
+    for (int i = 0; i < L; ++i) {   // (as emit() will end it)
+        const Row& r = *live[(size_t) i];
+        const int32_t* out = picks[(size_t) i].out;
+        const int a = sample::accepted_prefix(picks[(size_t) i]);
+        int n = 1;
+        while (n <= a && std::find(r.req.stop.begin(), r.req.stop.end(), out[n - 1]) == r.req.stop.end() && r.produced + n < r.req.max_new &&
+               (int64_t) r.rec->fed.size() + n + 1 < store_.config().max_cells)
+            ++n;
+        kept[(size_t) at[(size_t) i]] = n;
+    }
+    for (size_t i = 0; i < g.rows.size(); ++i)
+        if (g.rows[i]->cancel && std::find(at.begin(), at.end(), (int) i) == at.end()) g.rows[i]->rec->fed.push_back(g.tokens[i * (size_t) W]);
+    if (const model::Status ks = m_.keep(lane, kept); !ks.ok) {
+        for (Row* r : g.rows) fail(*r, "decode: " + ks.message, true);
+        if (device_lost()) end_lost("decode: " + ks.message);
+        return;
+    }
+    for (const int i : g.out.bad) fail(*g.rows[(size_t) i], "non-finite logits: none of this step's tokens is sent", true);
+    if (!g.out.bad.empty()) store_.drop_unsafe();
     for (int i = 0; i < L; ++i) {
         Row& r = *live[(size_t) i];
         const size_t p = (size_t) at[(size_t) i];
@@ -1722,7 +1899,7 @@ void HostLoop::end_lost(const std::string& msg) {
     std::fprintf(stderr, "[host] the device does not answer after a failed step (%s) - the session ends\n", msg.c_str());
     ev_.lost("the device failed: " + msg);
     under_way_.clear();
-    if (reading_.row) m_.read_finish(), reading_.row = nullptr;
+    if (!reading_.empty()) m_.read_finish(), reading_.clear();
     for (Row& r : rows_) {
         r.lane = -1;
         if (r.used) fail(r, "the device failed: " + msg, false);
@@ -1761,10 +1938,12 @@ void HostLoop::finish(Row& r, const char* why) {
     const double ms = r.t_first.time_since_epoch().count() ? ms_between(r.t_first, Clock::now()) : 0.0;
     if (r.phase == Phase::opening && r.match.rec) r.match.rec->busy = false;   // (untouched: nothing to save)
     if (r.rec) {
+        m_.settle(r.rec->id);   // (its last step's writes: from here on the store may copy or free it)
         r.rec->busy = false;
         r.rec->dirty = true;
         r.rec->idle_at = Clock::now();
         store_.touch(*r.rec);
+        if (r.rec->tainted) store_.drop(*r.rec), r.rec = nullptr;
     }
     r.used = false;
     ++stats_.finished;
@@ -1802,6 +1981,7 @@ void HostLoop::fail(Row& r, const std::string& msg, bool drop_conv) {
     r.rec = nullptr;
     if (r.phase == Phase::opening && r.match.rec) r.match.rec->busy = false;
     if (rec) {
+        m_.settle(rec->id);
         rec->busy = false;
         rec->dirty = true;
         rec->idle_at = Clock::now();

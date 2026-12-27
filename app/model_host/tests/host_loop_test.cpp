@@ -30,6 +30,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -740,8 +741,12 @@ void cases(bool device) {
     }
     // steps under way at once: every chat's tokens as alone, joins, a stop and a read beside them, a step that fails
     for (const int lanes : {2, 3})
-        for (const bool slow : {false, true}) {
-            auto rig = [&](int rows) { return std::make_unique<Rig>(device, rows, 3, 8, 64, "", 7, -1, toy::kContext, nullptr, 2048, nullptr, lanes); };
+        for (const int how : {0, 1, 2, 3}) {   // 2: a chat keeps its lane
+            const bool slow = how & 1;
+            auto rig = [&](int rows) {
+                return std::make_unique<Rig>(device, rows, 3, 8, 64, "", 7, -1, toy::kContext, nullptr, 2048,
+                                             [&](conv::StoreConfig&, sched::HostConfig& hc) { hc.keep_lanes = (how & 2) != 0; }, lanes);
+            };
             auto of = [&](Rig& r) -> LanedModel& { return static_cast<LanedModel&>(*r.model); };
             auto a = rig(5);
             of(*a).slow = slow;
@@ -1639,6 +1644,48 @@ struct PieceModel final : sm::Model {
     sm::vision::Tower* tower() override { return m->tower(); }
 };
 
+// Where the loop says a call's logits window lies: the memory it was allocated in, not the seat's (a family whose head
+// writes to host memory, Placement::logits_dev -1, runs on a device build too).
+struct WhereModel final : sm::Model {
+    std::unique_ptr<sm::Model> m = toy::make(sm::ModelConfig{});
+    std::set<saguaro::sample::Where> read, step;
+    sm::Status bind(const BindInput& in) override { return m->bind(in); }
+    sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
+        if (x.logits) read.insert(x.logits->where);
+        return m->prefill(r, c, x);
+    }
+    sm::Status decode(const sm::Step& s, sm::StepOut& o) override { return step.insert(o.logits.where), m->decode(s, o); }
+    sm::spec::ModelDrafter* drafter() override { return m->drafter(); }
+};
+
+void window_where_case(bool device, bool host_window) {
+    g_seat = device ? "device seat, the logits window's memory" : "host seat, the logits window's memory";
+    auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+    const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+    WhereModel model;
+    model.bind({});
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = toy::kContext;
+    sc.resident = 4, sc.keep = 64;
+    for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+    conv::Store store(spec, *mem, sc);
+    Rec ev;
+    sched::HostConfig hc;
+    hc.rows = 1, hc.max_draft = 0, hc.chunk = 16, hc.stuck_ms = 60, hc.retry_ms = 5;
+    const bool on_card = mem->device_backed() && !host_window;
+    hc.head_dev = on_card ? 0 : -1;
+    sched::HostLoop loop(model, spec, store, *mem, hc, ev);
+    sched::Submit sub;
+    sub.slot = 0, sub.prompt = prompt_of(1, 40), sub.max_new = 5, sub.params.greedy = true;
+    loop.submit(std::move(sub));
+    for (int i = 0; i < 100000 && !loop.idle(); ++i)
+        if (!loop.step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    using saguaro::sample::Where;
+    const std::set<Where> want{on_card ? Where::kDevice : Where::kHost};
+    CHECK(ev.s[0].finish == "length" && model.read == want && model.step == want);
+}
+
 void quit_between_pieces_case(bool device) {
     g_seat = device ? "device seat, quit between read pieces" : "host seat, quit between read pieces";
     auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
@@ -1683,6 +1730,49 @@ void quit_between_pieces_case(bool device) {
         if (!loop2->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
     CHECK(ev2.s[0].finish == "length");
     CHECK(ev2.s[0].reused == 7);   // the one piece the stop kept
+}
+
+// A chat cancelled inside a read call ends it at the family's next piece; what it read stands, and the next chat's read
+// runs to its end.
+void cancel_between_pieces_case(bool device) {
+    g_seat = device ? "device seat, cancel between read pieces" : "host seat, cancel between read pieces";
+    auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+    const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+    PieceModel model(toy::make(sm::ModelConfig{}));
+    model.bind({});
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = toy::kContext;
+    sc.resident = 4, sc.keep = 64;
+    for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+    conv::Store store(spec, *mem, sc);
+    Rec ev;
+    sched::HostConfig hc;
+    hc.rows = 1, hc.max_draft = 0, hc.chunk = 28, hc.stuck_ms = 60, hc.retry_ms = 5;
+    hc.head_dev = mem->device_backed() ? 0 : -1;
+    sched::HostLoop loop(model, spec, store, *mem, hc, ev);
+    auto ask = [&](int slot, int seed) {
+        sched::Submit s;
+        s.slot = slot, s.prompt = prompt_of(seed, 40), s.max_new = 5, s.params.greedy = true;
+        loop.submit(std::move(s));
+    };
+    std::thread t([&] { loop.run(); });
+    ask(0, 1);
+    for (int i = 0; i < 5000 && !model.entered.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(model.entered.load());
+    loop.cancel(3);   // (another slot's: nothing stops)
+    CHECK(!model.stop_flag->load());
+    loop.cancel(0);
+    CHECK(model.stop_flag->load());
+    ask(1, 2);
+    ask(2, 1);   // (the first chat's prompt again)
+    model.release.store(true);
+    for (int i = 0; i < 5000 && !loop.idle(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    loop.quit();
+    t.join();
+    CHECK(ev.s[0].finish == "cancel" && ev.s[0].toks.empty());
+    CHECK(ev.s[1].finish == "length" && ev.s[1].toks.size() == 5);
+    CHECK(ev.s[2].finish == "length" && ev.s[2].reused == 7);   // (the one piece the cancel kept)
 }
 
 // ---- logprobs (host-logprobs-142): every written token's row -------------------------------------------------
@@ -2204,8 +2294,11 @@ int main() {
     quit_cases(true);
     quit_between_pieces_case(false);
     quit_between_pieces_case(true);
+    cancel_between_pieces_case(false);
+    cancel_between_pieces_case(true);
     quit_beside_read_case(false);
     quit_beside_read_case(true);
+    for (const bool d : {false, true}) window_where_case(d, false), window_where_case(d, true);
     cases(false);
     cases(true);
     beside_cases(false);

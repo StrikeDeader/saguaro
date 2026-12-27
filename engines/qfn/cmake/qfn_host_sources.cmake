@@ -130,8 +130,22 @@ set(SAGUARO_QFN_SRC_EXEC src/exec/stage_serve.cpp)
 
 # The strata program (OUTPUT_NAME saguaro-qfn on every backend): generate.cpp and the evictables' glue, the
 # layer split's search and the platform lock library's one source.
+# qfn-host-u1a-143 (unit 1a): the load entry - main()'s argv/settings/env resolution moved verbatim into
+# QfnEngine::load() (models/qfn/qfn_engine.hpp); generate.cpp keeps the seat (the load() call + the
+# LoadState rebinds).  Both backends compile it: generate.cpp's main() calls load() on every backend.
 set(SAGUARO_QFN_SRC_PROGRAM
   src/program/generate.cpp
+  ../../models/qfn/qfn_engine.cpp
+  ../../models/qfn/qfn_prompt.cpp
+  ../../models/qfn/qfn_state.cpp
+  ../../models/qfn/qfn_read.cpp
+  ../../models/qfn/qfn_step.cpp     # the host's decode step over the stages
+  ../../models/qfn/qfn_turbo.cpp
+  ../../models/qfn/qfn_tier.cpp      # the adaptive expert tier, the resident RAM copy, the elastic K/V
+  ../../models/qfn/qfn_resident.cpp
+  ../../models/qfn/qfn_kv_room.cpp
+  ../../models/qfn/qfn_split.cpp    # the layer split's windows, shared with the model host
+  src/program/load_helpers.cpp      # the helpers generate.cpp and the load share
   src/program/evict_experts.cpp
   src/program/evict_conversations.cpp
   src/program/evict_ple_cache.cpp   # p3-grow-path: the glue's Broker walks evict_registry()'s two evictables

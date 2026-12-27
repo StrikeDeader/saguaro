@@ -14,6 +14,7 @@
 
 #include "gpu_fake.hpp"
 #include "saguaro/mem/evictable.hpp"
+#include "saguaro/mem/host_book.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -469,6 +470,87 @@ int main() {
             for (int d = 0; d < 4; ++d) cards += m->experts()->resident(d) > 0;
             CHECK(cards >= 2, "the caches on their blocks' cards (%d cards)", cards);
             delete m;
+        }
+
+        // ---- the shared RAM store against the host's book (SAGUARO_NC_EXPERT_TIER=1; else this family's own copies):
+        // its bytes are in the ledger, it takes no more than is free, and what it gave comes back after the calm
+        if (expert_tier_on()) {
+            namespace sx = saguaro::experts;
+            namespace smem = saguaro::mem;
+            struct Notes final : smem::Backend {
+                smem::BackendError alloc_device(int, size_t, void**) override { return smem::BackendError::unsupported; }
+                smem::BackendError free_device(void*) override { return smem::BackendError::unsupported; }
+                smem::BackendError alloc_host(size_t, bool, void**) override { return smem::BackendError::unsupported; }
+                smem::BackendError free_host(void*) override { return smem::BackendError::unsupported; }
+                smem::BackendError register_host(void*, size_t) override { return smem::BackendError::unsupported; }
+                smem::BackendError unregister_host(void*) override { return smem::BackendError::unsupported; }
+                smem::BackendError mem_get_info(int, size_t*, size_t*) override { return smem::BackendError::unsupported; }
+                const char* name() const override { return "notes"; }
+            } notes;
+            smem::Ledger books(notes);
+            std::atomic<uint64_t> free_ram{1ull << 40};
+            smem::HostBook book{&books, [&] { return free_ram.load(); }, {}};
+            sm::Model::BindInput bi;
+            bi.ram = &book;
+            NcOptions o;
+            o.residency = true;
+            o.res.vram_experts = 8;
+            o.res.ram_pace.calm = std::chrono::milliseconds(60);
+            uint64_t whole = 0, cache = 0;
+            {
+                NcModel m(cfg, o);
+                CHECK(m.bind(bi).ok, "host book: bind");
+                NcExperts& X = *m.experts();
+                whole = X.ram_bytes();
+                cache = X.tier()->files().bytes();
+                auto noted = [&] { return smem::host_bytes(books, smem::Owner::experts); };
+                CHECK(whole > 0 && noted() == whole, "the store's bytes are in the ledger (%llu of %llu)",
+                      (unsigned long long) noted(), (unsigned long long) whole);
+                CHECK(smem::host_bytes(books, smem::Owner::pinned_staging) == X.tier()->files().bytes(), "and the read cache's");
+                const uint64_t gave = m.give_ram(whole / 2);
+                CHECK(gave >= whole / 2 && noted() == whole - gave && X.ram_bytes() == whole - gave, "a give-way leaves the ledger");
+                m.quiet();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                CHECK(X.ram_bytes() == whole - gave, "nothing comes back before the calm");
+                for (int i = 0; i < 500 && X.ram_bytes() < whole; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                CHECK(X.ram_bytes() == whole && noted() == whole, "a quiet point brings back what was given");
+                CHECK(same(script(m, tok, "after the RAM came back"), ref), "the same logits");
+            }
+            CHECK(smem::host_bytes(books, smem::Owner::experts) == 0, "the ledger is empty again");
+            {   // room for the read cache and half the store, less than the margin: nothing of it is loaded, all runs from the drive
+                free_ram = cache + whole / 2;
+                NcModel m(cfg, o);
+                CHECK(m.bind(bi).ok && m.experts()->tier(), "little RAM: bind");
+                CHECK(m.experts()->ram_bytes() == 0, "little RAM: %zu of %llu bytes loaded", m.experts()->ram_bytes(),
+                      (unsigned long long) whole);
+                CHECK(same(script(m, tok, "little RAM for the store"), ref), "little RAM: the same logits");
+            }
+            {   // none: no store and no read cache, the pack's own rows
+                free_ram = 0;
+                NcModel m(cfg, o);
+                CHECK(m.bind(bi).ok && !m.experts()->tier(), "no RAM: bind");
+                CHECK(same(script(m, tok, "no RAM for the store"), ref), "no RAM: the same logits");
+            }
+            free_ram = 1ull << 40;
+            if (expert_file_slots() <= 8) {   // (NEMOCHONK_LANE_THREADS=2: few enough slots to hold them all)
+                o.res.ram_experts = 0;
+                NcModel m(cfg, o);
+                CHECK(m.bind(bi).ok, "every slot of the lane's in use: bind");
+                NcExperts& X = *m.experts();
+                std::vector<sx::Batch> held((size_t) (2 * (lane_threads() + 1)));
+                std::string err;
+                for (size_t i = 0; i < held.size(); ++i) {
+                    const int32_t id = (int32_t) (X.layer(1).n - 1 - i);
+                    CHECK(X.tier()->acquire(1, &id, 1, held[i], err), "hold: %s", err.c_str());
+                }
+                const int32_t hot[3] = {11, 12, 13};
+                for (int i = 0; i < 9; ++i) X.note_use(2, hot, 3);
+                const auto s0 = X.tier()->stats();
+                const int swaps = X.refill();
+                const auto s1 = X.tier()->stats();
+                CHECK(swaps == 3 && s1.reads + s1.cache_hits == s0.reads + s0.cache_hits + 3,
+                      "a card's refill has a slot of its own (%d swaps, %llu reads)", swaps, (unsigned long long) (s1.reads - s0.reads));
+            }
         }
 
         // ---- nc-read-ram-142 step 4: partial streaming past a small stream cap - a 160-token read

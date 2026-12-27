@@ -55,9 +55,7 @@ struct Geometry {
     std::string family = "glm";
     std::string architecture = "glm5-next";
     std::string name;                    // the pack's name (the folder's)
-    int64_t trained_context = 0;         // the GGUF carries no context key; the engine's context is the
-                                         // request's / --max-context's (generate.cpp:94's 4096 is the CLI's
-                                         // default, not the model's) - 0 until a later unit names it
+    int64_t trained_context = 0;         // context_length (0: the file names none)
     int64_t vocab = 0;                   // vocab_size
     int layers = 0;                      // the trunk (trunk_block_count, else block_count - nextn)
     int nextn = 0;                       // nextn_predict_layers (the MTP block inside block_count)
@@ -71,6 +69,7 @@ struct Geometry {
     int d_conv = 0;                      // ssm.conv_kernel
     int idx_key = 0;                     // attention.indexer.key_length (the pooled keys' row width)
     int idx_kpool = 0;                   // attention.indexer.kpool (a pool row per completed group of this many)
+    int q_lora = 1536, idx_heads = 32, idx_select_tail = 1;   // (these and n_ff_dense size buffers only; the engine's defaults)
     int idx_top_k = 0;                   // attention.indexer.top_k (the contract: top_k % kpool == 0)
     int hc = 0;                          // hyper_connection.count (the residual pair's streams; the engine pins 4)
     std::vector<int> head_kv;            // attention.head_count_kv per layer; 0 marks a KDA (recurrent) layer
@@ -88,6 +87,7 @@ struct Geometry {
     int n_experts = 0;                   // expert_count
     int experts_per_token = 0;           // expert_used_count
     int n_ff_exp = 0;                    // expert_feed_forward_length
+    int n_ff_dense = 12288;              // feed_forward_length
     int n_shared = 0;                    // expert_shared_count
     int dense_layers = 0;                // leading_dense_block_count (the leading dense layers)
     int64_t expert_bytes = 0;            // one routed expert's bytes (the engine sizes them per layer)
@@ -321,6 +321,7 @@ inline bool fill_geometry(const std::map<std::string, maya::MetaValue>& meta,
     bool found = false;
     double v = 0;
     auto need = [&](const std::string& key, int& dst, const char* what) -> bool {
+        found = false;
         v = gguf_num(meta, p + key, 0, found);
         if (!found) { err = std::string("glm: the pack's GGUF lacks ") + p + key + " (" + what + ")"; return false; }
         dst = (int) v;
@@ -340,11 +341,15 @@ inline bool fill_geometry(const std::map<std::string, maya::MetaValue>& meta,
     if (!need("expert_feed_forward_length", g.n_ff_exp, "the expert width")) return false;
     if (!need("leading_dense_block_count", g.dense_layers, "the dense lead")) return false;
 
+    bool has_ctx = false;   // (a file that names none leaves 0)
+    g.trained_context = (int64_t) gguf_num(meta, p + "context_length", 0, has_ctx);
+    found = false;
     g.vocab = (int) gguf_num(meta, p + "vocab_size", 0, found);
     if (!found) { err = "glm: the pack's GGUF lacks " + p + "vocab_size"; return false; }
 
     // the trunk vs the NextN/MTP block: some converters emit an explicit trunk_block_count, others count
     // the MTP layer inside block_count (glm_model.cu:538-544)
+    found = false;
     const int block_count = (int) gguf_num(meta, p + "block_count", 0, found);
     if (!found) { err = "glm: the pack's GGUF lacks " + p + "block_count"; return false; }
     g.nextn = (int) gguf_num(meta, p + "nextn_predict_layers", 0, found);
@@ -372,6 +377,10 @@ inline bool fill_geometry(const std::map<std::string, maya::MetaValue>& meta,
     // nope-MLA's qk_nope == v_head, the pinned hc == 4
     g.qk_nope = (int) gguf_num(meta, p + "attention.key_length_mla", 256, found);
     g.v_head = (int) gguf_num(meta, p + "attention.value_length_mla", 256, found);
+    g.q_lora = (int) gguf_num(meta, p + "attention.q_lora_rank", g.q_lora, found);
+    g.idx_heads = (int) gguf_num(meta, p + "attention.indexer.head_count", g.idx_heads, found);
+    g.idx_select_tail = (int) gguf_num(meta, p + "attention.indexer.kpool_select_tail", g.idx_select_tail, found);
+    g.n_ff_dense = (int) gguf_num(meta, p + "feed_forward_length", g.n_ff_dense, found);
     if (g.idx_kpool <= 1 || g.idx_top_k % g.idx_kpool != 0) {
         err = "glm: the k-pool indexer requires kpool > 1 and top_k % kpool == 0";
         return false;

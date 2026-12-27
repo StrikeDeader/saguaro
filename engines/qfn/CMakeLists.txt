@@ -39,6 +39,7 @@ endif()
 # Ledger, it does not allocate through it (P3's DeviceArena does); the Metal build already compiles the
 # backend for its own target (cmake/backend_metal.cmake).
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/mem/include)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/exec/include)
 # MU-5 (1.4 P3 item 17): the macOS memory samplers' one copy - runtime/mem/platform/mac/mac_memory.hpp, included as
 # "platform/mac/mac_memory.hpp" by the engine's host sources (conversation_memory, expert_source, host_telemetry,
 # generate.cpp; stubs answering false / 0 off macOS) and by the platform lock library's source compiled here
@@ -1571,6 +1572,19 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     target_link_libraries(strata_pattn_capture PRIVATE $<TARGET_PROPERTY:strata,LINK_LIBRARIES>)
     target_link_options(strata_pattn_capture PRIVATE
       "-Wl,--wrap=_ZN6strata7kernels15qsa_pattn_batchEPKfRKNS0_12QsaAttnPoolsEPKiS7_lRKNS0_9QsaShapesEPfmSB_lPv")
+  endif()
+  # the engine for the model host (SAGUARO_QFN_HOST): the program's sources without main(), as a library
+  if(SAGUARO_QFN_HOST)
+    set(_qfn_host_sources ${SAGUARO_QFN_SRC_PROGRAM})
+    list(REMOVE_ITEM _qfn_host_sources src/program/generate.cpp)
+    add_library(saguaro_qfn_host STATIC EXCLUDE_FROM_ALL ../../models/qfn/qfn_host_engine.cpp ../../models/qfn/qfn_draft.cpp
+      ../../models/qfn/qfn_shared_experts.cpp ../../models/qfn/qfn_expert_host.cpp ${_qfn_host_sources})
+    # (built into the host: QfnEngine::load_args' parse gives 2 to its caller instead of ending the process)
+    target_compile_definitions(saguaro_qfn_host PRIVATE SAGUARO_QFN_HOST_ENGINE=1)
+    get_target_property(_qfn_program_dirs strata INCLUDE_DIRECTORIES)
+    target_include_directories(saguaro_qfn_host PRIVATE ${_qfn_program_dirs})
+    get_target_property(_qfn_program_libs strata LINK_LIBRARIES)
+    target_link_libraries(saguaro_qfn_host PUBLIC ${_qfn_program_libs} ${_strata_gpu_runtime_target} saguaro_experts_tier)
   endif()
   if(WIN32 AND SAGUARO_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first

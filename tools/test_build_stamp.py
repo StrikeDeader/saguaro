@@ -727,8 +727,25 @@ class StampCoversTheTree(unittest.TestCase):
                 found.add((target, fam))
                 self.assertIn(f"models/{fam}", BS.ENGINE_STAMP_INPUTS[target], target)
                 self.assertIn(f"models/{fam}", SU.ENGINE_SOURCES, target)
-        self.assertLessEqual({("maya", "glm"), ("maya-ds4", "ds4"), ("saguaro-model", "qfn"),
+        self.assertLessEqual({("maya-ds4", "ds4"), ("saguaro-model", "qfn"),
                               ("saguaro-model", "nemochonk"), ("saguaro-model", "glimmer")}, found)   # (the reading works)
+
+    def test_the_ported_families_are_the_same_everywhere(self):
+        """A family on the model host is a name in the CMake list, a row in families.hpp, a name in HOST_FAMILIES and a
+        folder in the setup's list; every switch is off by default."""
+        import re
+        import setup as SU
+        top = (self.REPO / "CMakeLists.txt").read_text(encoding="utf-8")
+        names = re.search(r"set\(SAGUARO_HOST_FAMILIES ([\w ]+)\)", top).group(1).split()
+        self.assertEqual(names, list(BS.HOST_FAMILIES))
+        rows = (self.REPO / "app" / "model_host" / "families.hpp").read_text(encoding="utf-8")
+        self.assertEqual(names, [f.lower() for f in re.findall(r'#if defined\(SAGUARO_HOST_(\w+)\)\n    \{"', rows)])
+        self.assertEqual(names, re.findall(r'\n    \{"(\w+)", &model::', rows))
+        for f in names:
+            self.assertIn(f"add_subdirectory(models/{f})", top)
+            self.assertIn("models/" + f, BS.ENGINE_STAMP_INPUTS["saguaro-model"])
+            self.assertIn("models/" + f, SU.ENGINE_SOURCES)
+        self.assertRegex(top, r'option\(SAGUARO_HOST_\$\{_F\} "[^"]*" OFF\)')
 
     def test_every_folder_qfns_cmake_reaches_outside_its_own_is_in_the_list(self):
         import re

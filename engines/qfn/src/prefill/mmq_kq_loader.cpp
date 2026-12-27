@@ -67,12 +67,22 @@ void* open_path(const std::string& path) {
 #endif
 }
 
+// Beside the program, else in qfn/ below it (the model host's build folder).
+void* open_own(const char* name, std::string& path) {
+    path = own_folder() + name;
+    if (void* h = open_path(path)) return h;
+    const std::string below = own_folder() + "qfn/" + name;
+    void* h = open_path(below);
+    if (h != nullptr) path = below;
+    return h;
+}
+
 // SAGUARO_MMQ_DIRECT=1: the pointer-table instances for these types, started on every GPU now (before the expert
 // cache is sized, like saguaro_kq's); without them the resident K-quant experts keep the gather.  =2 (the gathering
 // reference) opens it too, so both arms size the same cache and only the arithmetic path differs.
 void open_tab(Lib& L, int n_dev) {
-    const std::string path = own_folder() + STRATA_KQ_TAB_LIB_NAME;
-    void* h = open_path(path);
+    std::string path;
+    void* h = open_own(STRATA_KQ_TAB_LIB_NAME, path);
     if (h == nullptr) {
         std::fprintf(stderr, "saguaro: SAGUARO_MMQ_DIRECT=1: %s not found next to the engine - the K-quant experts are "
                              "gathered as before\n", STRATA_KQ_TAB_LIB_NAME);
@@ -108,8 +118,8 @@ void open_tab(Lib& L, int n_dev) {
 
 Lib open_lib() {
     Lib L;
-    const std::string path = own_folder() + STRATA_KQ_LIB_NAME;
-    void* h = open_path(path);
+    std::string path;
+    void* h = open_own(STRATA_KQ_LIB_NAME, path);
     if (h == nullptr) {
         std::fprintf(stderr, "saguaro: K-quant prompt kernels (SAGUARO_MMQ_KQ, on by default): %s not found next to the engine - "
                              "these experts take the FP16 prompt path\n", STRATA_KQ_LIB_NAME);

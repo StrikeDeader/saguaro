@@ -13,7 +13,10 @@
 #pragma once
 
 #include "nemochonk/model/nc_dev.hpp"
+#include "saguaro/experts/ram_refill.hpp"
+#include "saguaro/experts/tiered_source.hpp"
 #include "saguaro/mem/evictable.hpp"
+#include "saguaro/mem/host_book.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -32,6 +35,9 @@ struct ResidencyOpts {
     std::vector<std::pair<int, int64_t>> vram_per_card;
     int64_t stream_cap = -1;     // a read's streamed experts a layer at most (-1: any; past it the CPU lane)
     std::vector<std::pair<int, int64_t>> stream_per_card;   // (card, cap): the host's sized stage, over stream_cap
+    int64_t ram_bytes = -1;      // the RAM store's bytes at most, under SAGUARO_NC_EXPERT_TIER (-1: any)
+    const saguaro::mem::HostBook* host = nullptr;   // the host's ledger and free RAM (null: neither), for that store
+    saguaro::experts::RefillPace ram_pace;   // how what the store gave back is read in again
     int refill_swaps = 64;       // refill()'s bound a call
     std::string profile;         // the warm profile: read at build(), written by save_profile()
 };
@@ -48,6 +54,7 @@ public:
     // one MoE block's routed experts: its card, the two tensors' types, the bytes an expert, the file offsets
     struct Layer {
         int block = -1, dev = 0;
+        int node = -1;   // the card's NUMA node
         uint32_t t_up = 0, t_down = 0;
         size_t n = 0, up_e = 0, down_e = 0;
         uint64_t off_up = 0, off_down = 0;   // the tensors' byte offsets in the pack
@@ -96,7 +103,9 @@ public:
     // the host mirror of the layer's tables (up | down, n entries each; what up_tab / down_tab hold on the card)
     const std::vector<const uint8_t*>& host_tab(int li) const { return tab_h_[(size_t) li]; }
     // the expert's host bytes for the lane: the RAM tier's copy, else a file read into `stage` (up then down)
-    void host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down);
+    // Under SAGUARO_NC_EXPERT_TIER they stay where the store has them while `hold` holds them (null: copied to `stage`).
+    void host_rows(int li, int e, std::vector<uint8_t>& stage, const uint8_t** up, const uint8_t** down,
+                   saguaro::experts::Batch* hold = nullptr);
     void note_use(int li, const int32_t* ids, size_t n);
     void note_stream(size_t n, bool partial) {   // stream_in's copy count, from moe_start's thread
         st_.stream_copies += n;
@@ -114,6 +123,10 @@ public:
     int64_t cacheable(int dev) const;   // the card's experts the cache could hold (its cache layers')
     int64_t live_slots(int dev) const;  // the card's slots in allocated chunks (filled or free)
     size_t give_ram(size_t want);
+    // at a quiet point: what give_ram took from the shared store is read in again beside the steps, as far as the RAM is
+    // free (true: under way); the family's own copies stay given
+    bool take_ram();
+    saguaro::experts::TieredSource* tier() { return tier_.get(); }   // (null: the family's own copies)
     std::vector<saguaro::mem::Evictable*> evictables();
 
     // part 0: every pick; 1: the steps' alone (counted while in_step is set); 2: the reads'
@@ -146,6 +159,7 @@ private:
     // layers the pair lost back on as a set, only when their by-number split fits the two pools' slots
     void ep_off_layer(int li);
     bool ep_on_per_layer(int dev);
+    void open_tier(const std::vector<saguaro::experts::RamStore::Pair>& ranked);
     void read_ep_share();   // NEMOCHONK_EP_SHARE, parsed once at the first EP use (a no-EP build never reads it)
     void fill_free(Pool& P);   // the pool's free slots: the hottest misses of the layers it serves, no eviction
     double heat(int li, int e) const { return use_[(size_t) li][(size_t) e]; }
@@ -153,6 +167,9 @@ private:
     std::vector<Layer> L_;
     std::vector<std::vector<int>> slot_of_;                   // (layer, expert) -> the card pool's slot, -1 none
     std::vector<std::vector<std::vector<uint8_t>>> ram_;      // (layer, expert) -> the RAM copy (empty none)
+    std::unique_ptr<saguaro::experts::HostMem> tier_mem_;     // SAGUARO_NC_EXPERT_TIER: the shared store, ram_ stays empty
+    std::unique_ptr<saguaro::experts::TieredSource> tier_;
+    std::unique_ptr<saguaro::experts::RamRefill> ram_refill_;
     std::vector<std::vector<double>> use_;                    // the warm profile's counts
     std::vector<std::vector<double>> step_use_;               // the picks of steps among them (empty until one)
     std::vector<std::unique_ptr<Pool>> pools_;
