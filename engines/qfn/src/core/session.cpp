@@ -77,6 +77,12 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0) + extra_g;
     uint64_t n = 0;
+    if (slot == 3) {   // ... held elsewhere: the per-session arrays only
+        qsa_set_state_external(true);
+        n = (uint64_t) q_n * (qsa_state_bytes(g, max_cells, false) + SESSION_STATE_ALIGN);
+        qsa_set_state_external(false);
+        return align_up(n, SESSION_STATE_ALIGN) + 4096;
+    }
     if (slot > 0) {   // a batch slot: its sequence state only (session_init)
         n += (uint64_t) gdn_n * gdn_state_floats(g) * 4 + SESSION_STATE_ALIGN;
         if (g.n_qsa_layers() > 0)
@@ -125,7 +131,11 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     if (slot > 0) {
         if (g.n_qsa_layers() > 0 && share_rope == nullptr) return 0;
         // a batch slot: the windows use the stage session's scratch and RoPE table, the slot's sequence state only
-        s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+        struct External {
+            explicit External(bool on) { qsa_set_state_external(on); }
+            ~External() { qsa_set_state_external(false); }
+        } external(slot == 3);
+        s.gdn_state = slot == 3 ? nullptr : (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
         const uint64_t one = qsa_state_bytes(g, max_cells, false, 0, slot == 2);
         s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * one : 0);
         // the array carries the range's ordinals plus the loop adapter's extra-pass QSA states (qsa_alloc above)
@@ -135,7 +145,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
             if (qsa_state_init(g, max_cells, (uint8_t*) s.qsa_state_arena + (uint64_t) j * one,
                                s.qsa_states[s.qsa_ord0 + j], share_rope, 0, slot == 2) == 0)
                 return 0;
-        s.ple_hist = (float*) take(ple_hist_bytes());
+        s.ple_hist = slot == 3 ? nullptr : (float*) take(ple_hist_bytes());
         s.slot_cells = 0;
         for (int64_t j = 0; s.slot_cells == 0 && j < s.qsa_alloc; ++j)
             if (s.qsa_states[s.qsa_ord0 + j].slot_elastic < 0) s.slot_cells = -1;

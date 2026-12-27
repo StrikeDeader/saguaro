@@ -64,6 +64,11 @@ enum class Tier : uint8_t { device, host, file };
 const char* tier_name(Tier t);
 
 struct StoreConfig {
+    // Restore points of a state that cannot be cut at any position (fixed parts: QFN's recurrence), beside the
+    // reply-start checkpoint: one every `point_every` tokens of a read, thinned by their distance from the end
+    // (slot_grid.hpp), so an edited or compacted history goes on from the deepest one. 0: the reply start alone.
+    int64_t point_every = 0;
+    int point_buckets = 6;
     int64_t initial_cells = 4096;  // a new conversation's per-cell capacity (grown by doubling, ARCH 5.6's elastic)
     int64_t max_cells = 0;         // the context: no part grows past it (0: initial_cells)
     int resident = 4;              // conversations kept on the device tier; an idle one past it parks (LRU, or
@@ -119,6 +124,12 @@ struct StoreConfig {
     std::function<uint64_t(int dev, size_t bytes, uint64_t conv)> window_give;
 };
 
+// An earlier point of a conversation it can go on from: the fixed parts' bytes there, its tokens fed[0, pos).
+struct Point {
+    int64_t pos = 0;
+    std::vector<std::vector<uint8_t>> fixed;   // (as Record::ckpt_fixed; empty on the file tier)
+};
+
 struct Record {
     uint64_t id = 0;
     bool root = false;               // a shared opening (see above): never a conversation, only copied from
@@ -133,6 +144,7 @@ struct Record {
     std::vector<uint64_t> img_keys;
     std::vector<int32_t> ckpt_tokens;   // the reply-start checkpoint's prompt (empty: none)
     std::vector<std::vector<uint8_t>> ckpt_fixed;   // its fixed parts' bytes (spec order; empty for per-cell)
+    std::vector<Point> points;       // earlier ones, ascending; every one a prefix of `fed`
     Tier tier = Tier::device;
     bool busy = false;               // a row holds it
     uint64_t stamp = 0;              // the last use (LRU)
@@ -209,8 +221,14 @@ public:
     Record* find_root(std::span<const int32_t> prompt) const;
     // The root's state into `r`, a record at position 0. False with `err`: r is at position 0 again.
     bool mount_root(Record& r, Record& root, std::string& err);
-    // Roll the fixed parts back to the checkpoint (the caller then reads from ckpt_tokens.size()).
-    bool restore_checkpoint(Record& r, std::string& err);
+    // Roll the fixed parts back to the checkpoint - or to the earlier point at `pos`, which becomes it, the later ones
+    // gone (the caller then reads from ckpt_tokens.size()).
+    bool restore_checkpoint(Record& r, std::string& err, int64_t pos = -1);
+    // The state now, at fed.size(), kept as an earlier point (StoreConfig::point_every).
+    bool keep_point(Record& r, std::string& err);
+    // A new conversation that starts as r's first `pos` tokens (its checkpoint or a point; r on the device tier and
+    // unchanged): another chat's history stays its own. Null with `err`.
+    Record* fork(Record& r, int64_t pos, int64_t hint, std::string& err);
     // The next write at `pos` (a reuse that rolled back: a checkpoint restore, a shorter match): every windowed
     // part that slid past it brings [max(0, pos - window / 2), pos) back onto the card from its host tier, so
     // the write lands in VRAM again (QFN keeps the host copy authoritative and re-stages a page that left the
@@ -337,7 +355,13 @@ private:
     void release_kept(Record& r);
     bool fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err);
     size_t part_bytes(size_t i, int64_t used) const;
-    int64_t cap() const { return cap_cells_; }   // what a region is grown to at most: the context, and a unit past it
+    bool pinned(size_t i) const;   // StatePart::pinned
+    void* host_alloc(size_t bytes);
+    void release_region(size_t i, model::PartRegion& reg);
+    int64_t cells_for(int64_t need) const;   // the capacity a conversation of `need` positions gets
+    const std::vector<std::vector<uint8_t>>* point(const Record& r, int64_t pos) const;   // (null: none there)
+    void thin_points(Record& r, int64_t end);
+    int64_t cap() const { return cap_cells_; }   // what a region is grown to at most: the context, and the units past it
     bool read_file(const std::string& path, Record& r, bool header_only, std::vector<std::vector<uint8_t>>* bytes,
                    std::string& err) const;
     void forget(Record& r);
@@ -349,7 +373,7 @@ private:
     uint64_t next_id_ = 1, tick_ = 0;
     StoreStats stats_;
     bool short_ = false;
-    int64_t cap_cells_ = 0, unit_ = 1;   // (unit_: the parts' largest StatePart::unit)
+    int64_t cap_cells_ = 0, pad_ = 0;   // (pad_: the cells kept past the last position, StatePart::unit)
     std::vector<Sent> sent_;
     std::unique_ptr<SessionIo> io_;   // (with a dir; last: its threads end first)
 };
