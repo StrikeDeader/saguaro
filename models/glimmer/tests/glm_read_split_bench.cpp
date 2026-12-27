@@ -129,7 +129,8 @@ int main(int argc, char** argv) try {
     int bad = 0;
     const auto rate = [](int64_t pos0, int64_t m, double us) { return (double) m * ((double) pos0 + (double) (m + 1) / 2) * kHeads * kHd * 2 / us * 1e-6; };
     std::printf("%8s %5s %12s %12s %7s %8s %8s  %s\n", "keys", "rows", "old us", "split us", "ratio", "old T/s", "split", "rms off the exact softmax, old / split");
-    for (const int64_t keys : {int64_t(4096), int64_t(32768), int64_t(131072), int64_t(380000)})
+    // 379999, not 380000: a last tile of 31 keys, so the partial tile is exercised on a card, not only on the host.
+    for (const int64_t keys : {int64_t(4096), int64_t(32768), int64_t(131072), int64_t(379999)})
         for (const int64_t m : {int64_t(22), kPass}) {
             const int64_t pos0 = keys - m;
             const int n = keys < 40000 ? 20 : 5;
@@ -137,12 +138,14 @@ int main(int argc, char** argv) try {
             double t[2] = {1e30, 1e30};
             for (int i = 0; i < 3; ++i)
                 for (int s = 0; s < 2; ++s) t[s] = std::min(t[s], b.us(s != 0, pos0, m, n));
-            const std::vector<double> want = b.exact(pos0, m - 1);
-            const double e0 = off(b.answer(false, pos0, m), want, m - 1), e1 = off(b.answer(true, pos0, m), want, m - 1);
-            const bool fine = e1 < 5e-3 && e1 < 2.0 * e0 + 2e-4;
+            // first and last rows: the last sees every tile, the first sees one fewer position than the pass.
+            const std::vector<float> a0 = b.answer(false, pos0, m), a1 = b.answer(true, pos0, m);
+            const double e0 = off(a0, b.exact(pos0, m - 1), m - 1), e1 = off(a1, b.exact(pos0, m - 1), m - 1);
+            const double f0 = off(a0, b.exact(pos0, 0), 0), f1 = off(a1, b.exact(pos0, 0), 0);
+            const bool fine = e1 < 5e-3 && e1 < 2.0 * e0 + 2e-4 && f1 < 5e-3 && f1 < 2.0 * f0 + 2e-4;
             bad += !fine;
-            std::printf("%8lld %5lld %12.0f %12.0f %7.2f %8.2f %8.2f  %.1e / %.1e%s\n", (long long) keys, (long long) m, t[0], t[1], t[0] / t[1],
-                        rate(pos0, m, t[0]), rate(pos0, m, t[1]), e0, e1, fine ? "" : "  TOO FAR OFF");
+            std::printf("%8lld %5lld %12.0f %12.0f %7.2f %8.2f %8.2f  %.1e / %.1e (first row %.1e / %.1e)%s\n", (long long) keys, (long long) m, t[0], t[1], t[0] / t[1],
+                        rate(pos0, m, t[0]), rate(pos0, m, t[1]), e0, e1, f0, f1, fine ? "" : "  TOO FAR OFF");
             std::fflush(stdout);
         }
     // the old kernel at twice the blocks: how much of its time is an idle card
