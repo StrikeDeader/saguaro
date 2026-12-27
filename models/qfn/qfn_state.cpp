@@ -236,6 +236,17 @@ bool StateBinding::init(const strata::core::ModelGeometry& g, std::span<const St
     return true;
 }
 
+bool StateBinding::fit_window(const RowState& row, int64_t end, int& dev) {
+    constexpr int64_t kStep = 4096;
+    for (size_t k = 0; k < row.stages.size(); ++k) {
+        const OnDevice on(dev = p_->stages[k].dev);
+        const SessionState& ss = *row.stages[k];
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+            if (!strata::core::qsa_window_back(ss.qsa_states[ss.qsa_ord0 + j], (end + 64 + kStep - 1) / kStep * kStep)) return false;
+    }
+    return true;
+}
+
 int StateBinding::seats() const { return p_ ? (int) p_->seats.size() : 0; }
 SessionState& StateBinding::session(size_t stage, int seat) const { return *p_->seats[(size_t) seat].ses[stage]; }
 uint64_t StateBinding::device_bytes(size_t stage) const { return p_->bytes[stage]; }
