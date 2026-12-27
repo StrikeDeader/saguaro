@@ -1,0 +1,81 @@
+// models/qfn/qfn_state.hpp - a host row's state parts (SeqView::kv) as the sessions QFN's kernels work on: one
+// SessionState a seat and stage.
+//
+// The parts belong to the host's conversation store: it allocates, grows, parks, saves and checkpoints them.  A seat is
+// the engine's side of one conversation in use - QFN's batch slot without its memory: it owns the small per-session
+// arrays (counts, positions) and takes the RoPE table and the scratch from its stage's own session; everything else in
+// its SessionStates points into the parts.
+//
+//   init()   once at bind(): every seat's sessions exist from here on, at addresses that never change, so a Verifier
+//            may be set up over session(stage, seat) before any conversation is there.
+//   bind()   at the start of every call that touches a row (prefill, decode, draft): finds or takes the conversation's
+//            seat and points its sessions at the row's parts.  It costs a few compares when nothing moved.
+//   stand()  after the row's state was moved on: where it stands now and the tokens that led there.
+//
+// On the host's loop thread alone.  Work under way on one conversation (a read beside steps) does not keep another from
+// being bound; the conversation itself is not bound again before its work ended, and its seat is not given away.
+#pragma once
+
+#include "saguaro/model/model.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace strata::core {
+struct ModelGeometry;
+struct SessionState;
+}  // namespace strata::core
+
+namespace saguaro::model::qfn {
+
+// One stage of the layer split; `own` is its own session (GpuStage::ss; the first stage's: LoadState::ss).
+struct StateStage {
+    int dev = 0;
+    int64_t layer_begin = 0, layer_end = 0;
+    const strata::core::SessionState* own = nullptr;
+};
+
+// A bound row.  Valid until the next bind() of the same conversation.
+struct RowState {
+    int seat = -1;                                            // 0 .. seats - 1: the batch windows' slot
+    std::span<strata::core::SessionState* const> stages;      // in stage order
+    // Moves when any device address in `stages` did: what was built over the older ones (pointer tables in device
+    // memory, captured graphs) is built again.  Never the same for two conversations on one seat.
+    uint64_t version = 0;
+};
+
+class StateBinding {
+public:
+    StateBinding();
+    ~StateBinding();
+    StateBinding(const StateBinding&) = delete;
+    StateBinding& operator=(const StateBinding&) = delete;
+
+    // `seats`: the most conversations with work under way at once (the parallel rows, one more for a read beside them).
+    bool init(const strata::core::ModelGeometry& g, std::span<const StateStage> stages, int seats, int64_t max_cells,
+              std::string& err);
+    int seats() const;
+    strata::core::SessionState& session(size_t stage, int seat) const;
+    uint64_t device_bytes(size_t stage) const;                // what init() took on the stage's card
+
+    // The row's state must stand at row.pos (0: it is cleared here).  Another position is an error with words: a
+    // position inside the last decode window is the step's to settle before it binds.
+    bool bind(const SeqView& row, RowState& out, std::string& err);
+
+    // The state of the bound row now stands at `pos`; `tail`: the tokens before it (the last two count, fewer only when
+    // the conversation is that short).  Kept in the parts, so a parked, saved or restored conversation has them.
+    void stand(const RowState& row, int64_t pos, std::span<const int32_t> tail);
+    int64_t standing(const RowState& row) const;
+
+    // Work on the seat begins and ends: a busy seat is never given to another conversation.
+    void busy(const RowState& row, bool on);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+}  // namespace saguaro::model::qfn
