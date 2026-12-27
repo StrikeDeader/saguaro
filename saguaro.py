@@ -4554,18 +4554,26 @@ def vision_stamp_current(vmeta: dict, src: str, meta: dict, pc: dict, qfn: bool 
 
 def refresh_vision(cfg: dict, moved_aside: bool = False, build_missing: bool = False, at_start: bool = False) -> bool:
     """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
-    build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
-    was never built here, is left alone - the setup builds those (a start passes build_missing=True and builds
-    it).  False when the reader is stale or missing and its build did not compile, or its llama.cpp source is
-    gone: do_update then fails the run naming the config, as it does for the engine's build (docs/SETUP.md
-    promises a failed build exits non-zero); True otherwise - nothing to do, already current, or compiled.
+    build-vision-qfn, vision-glimmer in build-vision-glimmer, a Glimmer config's top-level "vision_exe"): compiled
+    again when it is installed and stale.  A config without pictures, or a reader that was never built here, is left
+    alone - the setup builds those (a start passes build_missing=True and builds it).  False when the reader is
+    stale or missing and its build did not compile, or its llama.cpp source is gone: do_update then fails the run
+    naming the config, as it does for the engine's build (docs/SETUP.md promises a failed build exits non-zero);
+    True otherwise - nothing to do, already current, or compiled.
     moved_aside: the reader's file was moved aside by do_update because a process ran it (Windows' file-in-use
     rule) - it is missing from its place, but it IS installed, so the check and the rebuild still run.
     at_start: this is a start, not --update - a build that really happens says so with say_building_soon()."""
     vis = cfg.get("vision")
-    if not isinstance(vis, dict) or not vis.get("exe"):
+    if isinstance(vis, dict) and vis.get("exe"):
+        vexe = Path(str(vis["exe"]))
+        kind = "qfn" if vexe.name.startswith("vision-qfn") else "glm"
+    elif cfg.get("vision_exe") and str(cfg["vision_exe"]).rsplit("/", 1)[-1].rsplit("\\", 1)[-1].startswith("vision-glimmer"):
+        # (gl-pictures-141: a Glimmer config names its reader as top-level "vision_exe" + "mmproj", not a
+        #  "vision" dict - without this branch --update saw no reader there and never rebuilt it)
+        vexe = Path(str(cfg["vision_exe"]))
+        kind = "glimmer"
+    else:
         return True
-    vexe = Path(str(vis["exe"]))
     if not vexe.exists() and not moved_aside and not build_missing:
         return True
     meta = read_json(STAMP)
@@ -4577,10 +4585,9 @@ def refresh_vision(cfg: dict, moved_aside: bool = False, build_missing: bool = F
         pc["rocm"] = meta.get("rocm") or "/opt/rocm"          #  as the engine's HIP rebuild passes it: on Windows
         if WIN and meta.get("lib_dirs"):                      #  compile_vision's HIP path asks hip_toolchain, which
             pc["rocm_bin"] = meta["lib_dirs"][0]              #  reads pc["rocm"] - without it, a KeyError (#345))
-    qfn = vexe.name.startswith("vision-qfn")
-    src = S.source_hash(QFN_VISION_SRC if qfn else ("tools/vision",))
-    vmeta = read_json(QFN_VSTAMP if qfn else VSTAMP)
-    if vision_stamp_current(vmeta, src, meta, pc, qfn=qfn) and (vexe.exists() or moved_aside):
+    src = S.source_hash({"qfn": QFN_VISION_SRC, "glimmer": GLIMMER_VISION_SRC}.get(kind, ("tools/vision",)))
+    vmeta = read_json({"qfn": QFN_VSTAMP, "glimmer": GLIMMER_VSTAMP}.get(kind, VSTAMP))
+    if vision_stamp_current(vmeta, src, meta, pc, qfn=kind != "glm") and (vexe.exists() or moved_aside):
         return True
     llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
     if not (llama / "ggml" / "CMakeLists.txt").exists():
@@ -4590,7 +4597,8 @@ def refresh_vision(cfg: dict, moved_aside: bool = False, build_missing: bool = F
     if at_start:
         say_building_soon("picture reader")
     say("  The picture reader's source changed since it was compiled (an update): compiling what changed ...")
-    built = compile_vision_qfn(pc, meta, llama, src) if qfn else compile_vision(pc, meta, llama, src)
+    built = {"qfn": compile_vision_qfn, "glimmer": compile_vision_glimmer}.get(kind, compile_vision)(
+        pc, meta, llama, src)
     if not built:
         warn("the picture reader did not compile (the reason is above): the model reads text only - "
              f"{ME} --setup --rebuild tries again")
@@ -5729,8 +5737,17 @@ def do_update(a) -> int:
             for lib in engine_runtimes(old):
                 lib_stage.append((lib, stage_update_prev(lib, stage)))
         vis = cfg.get("vision")
-        vexe = Path(str(vis["exe"])).resolve() if isinstance(vis, dict) and vis.get("exe") else None
-        reader_records = files_before(*([QFN_VSTAMP if vexe.name.startswith("vision-qfn") else VSTAMP] if vexe else []))
+        if isinstance(vis, dict) and vis.get("exe"):
+            vexe = Path(str(vis["exe"])).resolve()
+        elif cfg.get("vision_exe") and Path(str(cfg["vision_exe"])).name.startswith("vision-glimmer"):
+            # (gl-pictures-141: a Glimmer config names its reader as top-level "vision_exe" - its backup and
+            #  stamp go with the engine's, as a "vision" reader's do, so a failed rebuild leaves it in place)
+            vexe = Path(str(cfg["vision_exe"])).resolve()
+        else:
+            vexe = None
+        reader_records = files_before(*(
+            [GLIMMER_VSTAMP if vexe.name.startswith("vision-glimmer")
+             else QFN_VSTAMP if vexe.name.startswith("vision-qfn") else VSTAMP] if vexe else []))
         vold, vaside = vexe, None
         vbackup = None
         if vexe is not None and vexe.is_file():                # (the reader from before, kept as the engine's: a
@@ -13425,42 +13442,49 @@ def compile_vision_glimmer(pc, meta, llama: Path, src: str) -> bool:
     cmake = pick_cmake()
     if cmake is None:
         return False
-    hip = pc.get("backend") == "hip"
-    conf = [cmake] + ninja_defs(GLIMMER_VBUILD)   # (BLD-1: Ninja everywhere)
-    archs = meta.get("archs") or pc.get("archs") or []
-    conf += ["-S", str(ROOT / "tools" / "glimmer" / "vision"), "-B", str(GLIMMER_VBUILD),
-             "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSAGUARO_PORTABLE=OFF"]
-    env = vcvars = bindir = None
-    if hip:
-        conf += ["-DSAGUARO_VISION_HIP=ON", "-DSAGUARO_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
-        if WIN:                                        # (ROCm's clang for the host code too, in VS's environment,
-                                                       #  as the engine and the other readers)
-            root, clang, bindir, env = hip_toolchain(pc)
-            conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
-                     f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}"]
-            vcvars = S.find_vcvars(cuda=False)
+    aside = migrate_reader_folder(GLIMMER_VBUILD)   # (another generator's folder: moved aside, built fresh - BLD-1)
+    try:
+        hip = pc.get("backend") == "hip"
+        conf = [cmake] + ninja_defs(GLIMMER_VBUILD)   # (BLD-1: Ninja everywhere)
+        archs = meta.get("archs") or pc.get("archs") or []
+        conf += ["-S", str(ROOT / "tools" / "glimmer" / "vision"), "-B", str(GLIMMER_VBUILD),
+                 "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSAGUARO_PORTABLE=OFF"]
+        env = vcvars = bindir = None
+        if hip:
+            conf += ["-DSAGUARO_VISION_HIP=ON", "-DSAGUARO_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
+            if WIN:                                        # (ROCm's clang for the host code too, in VS's environment,
+                                                           #  as the engine and the other readers)
+                root, clang, bindir, env = hip_toolchain(pc)
+                conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
+                         f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}"]
+                vcvars = S.find_vcvars(cuda=False)
+            else:
+                conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")   # (ggml-hip's objects: the engine's build says the same)
+            if S.ARM and S.arm_cpu_arch():
+                conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
         else:
-            conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")   # (ggml-hip's objects: the engine's build says the same)
-        if S.ARM and S.arm_cpu_arch():
-            conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
-    else:
-        conf += ["-DSAGUARO_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
-                 f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
-                 *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
-                 *host_compiler_defs(meta.get("host_compiler"))]
-        if WIN and (clang_cl := find_clang_cl()) is not None:
-            # (the engine's compiler on Windows: the reader's C++ goes to clang-cl too - as the other readers'
-            #  do; without clang-cl the line is as before and cl takes it)
-            conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
-        if S.ARM and S.arm_cpu_arch():
-            conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
-    jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
-    say("  Compiling Glimmer's picture reader (llama.cpp's image library with " +
-        ("HIP" if hip else "CUDA") + " kernels: a few minutes, once) ...")
-    if cmake_steps(conf, [cmake, "--build", str(GLIMMER_VBUILD), "--target", "glimmer-vision", "-j", str(jobs)],
-                   env, "build-vision-glimmer.bat", vcvars=vcvars,
-                   nvcc=None if hip else meta.get("nvcc") or pc["nvcc"]):
-        return False
+            conf += ["-DSAGUARO_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
+                     f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
+                     *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
+                     *host_compiler_defs(meta.get("host_compiler"))]
+            if WIN and (clang_cl := find_clang_cl()) is not None:
+                # (the engine's compiler on Windows: the reader's C++ goes to clang-cl too - as the other readers'
+                #  do; without clang-cl the line is as before and cl takes it)
+                conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
+            if S.ARM and S.arm_cpu_arch():
+                conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+        jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+        say("  Compiling Glimmer's picture reader (llama.cpp's image library with " +
+            ("HIP" if hip else "CUDA") + " kernels: a few minutes, once) ...")
+        if cmake_steps(conf, [cmake, "--build", str(GLIMMER_VBUILD), "--target", "glimmer-vision", "-j", str(jobs)],
+                       env, "build-vision-glimmer.bat", vcvars=vcvars,
+                       nvcc=None if hip else meta.get("nvcc") or pc["nvcc"]):
+            finish_reader_migration(GLIMMER_VBUILD, aside, False)
+            return False
+    except BaseException:
+        finish_reader_migration(GLIMMER_VBUILD, aside, False)   # (a fail() between the move and the ending: the folder from before goes back)
+        raise
+    finish_reader_migration(GLIMMER_VBUILD, aside, True)
     vexe = glimmer_vision_exe()
     if bindir is not None and vexe.exists():
         copy_hip_dlls(bindir, vexe.parent)

@@ -233,6 +233,7 @@ FLAG_PINS = {
         "--preview": X(ACTION),
         "--preview-pc": X(ACTION),
         "--port": K("port"),
+        "--quant": X(INSTALL),
         "--qwen4-quant": X(INSTALL),
         "--ram-budget-gib": K("ram_budget_gib"),
         "--rebuild": X(ACTION),
@@ -457,6 +458,7 @@ KEY_PINS = {
         "thinking_budget": K("thinking_budget"),
         "tokenizer": K("tokenizer"),
         "vision": K("vision"),
+        "vision_exe": X(VISION_EXE),         #  (gl-pictures-141: Glimmer's tower drives the external vision program)
         "vocab_size": N(TOK_META),
         "vram_elastic": K("vram_elastic"),
     },
