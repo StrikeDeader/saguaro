@@ -347,7 +347,9 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
     if (busy_) return Status::fail("qfn: a read is under way");
     // short ones at once through the windows, the others in the next call
     auto small = [&](const Model::ReadPart& p) { return short_left(std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size())); };
-    lane_ = std::any_of(parts.begin(), parts.end(), small);
+    int64_t few = 0;   // (many short ones: one chunk of the prompt path is quicker than their windows)
+    for (const Model::ReadPart& p : parts) few += small(p) ? std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size()) : 0;
+    lane_ = few > 0 && (parts.size() == 1 || short_left(few));
     runs_.clear();
     shared_.clear();
     std::string err;
