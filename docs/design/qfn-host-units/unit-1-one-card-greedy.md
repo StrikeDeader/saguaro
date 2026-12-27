@@ -1,0 +1,93 @@
+# Unit 1 — One card, greedy, no draft (first goal)
+
+Parent: `docs/design/QFN-ON-HOST.md` §3 Unit 1, §4. Base: `saguaro/q1-merge-142b`.
+Role: coder. CPU only in this unit's hands — build GPU code, run CPU-only tests;
+the card gates are the manager's (below). No GPU test binary, no engine run, no
+`nvidia-smi` load. HIP: compile only the files this unit changes, `-fsyntax-only`
+via `tools/hip_syntax_check.py`'s `compile_commands.json` entry (configure once
+with the brief's toolchain command; do not run its full sweep). CUDA: build only
+the touched targets with `-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.1/bin/nvcc`,
+at most 6 jobs.
+
+## Goal
+
+Qwen4-35B-A3B on ONE card, everything in VRAM, greedy answers identical to
+today's engine. `QfnModel::bind()` stops refusing; `decode()` serves greedy
+decode through `CudaStep`. `serve/qfn_engine.py`'s `LegacyDriver` path is
+untouched and still the default.
+
+## Split (required: the load half is ~7,266 lines, not one unit)
+
+`main()`'s load half (`engines/qfn/src/program/generate.cpp:1868-~9134`, the P8
+serve banner at :9134 is the boundary — the serve loop does not move) becomes
+`QfnEngine::load()` in new `models/qfn/qfn_engine.{hpp,cpp}`, in five sequential
+sub-units, each ≤ ~2,000 lines by span, each building and passing its CPU proof
+alone, today's path still the default:
+
+| Sub-unit | Span | Moved |
+|---|---|---|
+| 1a | `:1868-~3700` (~1,832) | argv/settings/env resolution into the `load()` entry skeleton |
+| 1b | `~3700-~5179` (~1,479) | geometry → `WeightTable::load` (PLE :4442, dense :4784-5179, head before cache :6408) |
+| 1c | `:5179-6478` (~1,299) | session carve + stage sessions |
+| 1d | `:6478-~7900` (~1,422) | CPU pool (:6478), R4 slot storage (:7210) |
+| 1e | `~7900-9134` (~1,234) | expert fill (:7912), hit path (:8426), graph capture (:8549) → `CudaStep::window_init` / `Verifier` bind (`step_cuda.hpp`'s `Bind`) |
+
+`main()` keeps argv/settings parsing and calls `QfnEngine::load()`; fill points
+stay where they are (the M1/M2 read-once-static lesson: moving a fill point
+changes when a knob is read). 1a-1d are extraction only: `bind()`/`decode()`
+keep refusing. Only 1e sizes the spec's weights
+(`models/qfn/qfn_spec.hpp:262-281` are 0 bytes today) from the loaded table,
+records the plan/exec facts `qfn_model.cpp:32-33` already keeps, and fills in
+`bind()`/`decode()` (next section). No sub-unit may grow past ~2,000 moved
+lines; split further before starting, and name the new split here.
+
+## What changes (behaviour — 1e only, behind a switch, OFF until measured)
+
+- `QfnModel::bind()`/`decode()` fill in behind their refusals' names
+  (`qfn_model.cpp:40-71`); `prefill()` stays refused until Unit 2.
+- `CudaStep`'s seat methods this unit needs (`window_run`,
+  `window_copy_logits`) stop returning the seat report; every `Status` is
+  checked at the call site (Glimmer's pattern, `glm_model.cpp:2842-2850`).
+- One new switch, e.g. `SAGUARO_QFN_HOST=1`, selects the host path; OFF keeps
+  `saguaro-qfn --serve` + `LegacyDriver` as the default. One log line at load
+  says it is on.
+
+## Explicitly not this unit
+
+No prefill pipe (Unit 2 — the card test uses short prompts through the shape
+today's serve path gives; say so in the report, do not claim a pipe). No draft
+(MTP Unit 4), no RAM/SSD tier (Unit 3), no split/batch (Unit 5), no pictures
+(Unit 6), no Metal (Unit 7). No `SessionState` ↔ `PartView` binding beyond what
+greedy decode + save/restore need — and that binding is gated by G4 below
+(design §5 risk 1).
+
+## CPU proof (this unit's hands)
+
+- Each sub-unit: `ctest -R 'qfn_(spec|store)_test'` green (existing) and
+  `check_non_linux` rc 0; 1a-1d add no behaviour test (extraction only).
+- 1e: new CPU test — `bind()` refuses by name on a pack whose geometry will
+  not read; sizes weights from a fixture GGUF header; `decode()` before
+  `bind()` refuses "not bound".
+- `check_non_linux` rc 0 (stub proxy only — the Linux-checkable evidence).
+- HIP syntax check on changed `.cu`/`.cpp` files only; CUDA build of touched
+  targets only, rc 0.
+
+## Card test owed (manager — after 1e only; 1a-1d owe none)
+
+- **G1** greedy-identical vs `LegacyDriver` (`serve/qfn_engine.py` driving
+  `saguaro-qfn --serve`) on **short prompts only**. One card, all weights
+  in VRAM. This unit has no prefill pipe (`prefill()` stays refused until
+  Unit 2), so 32K/120K are not Unit 1 gates — they are Unit 2's G1.
+- **G4** save → restart → restore: the reply continues from the restored
+  state. Hard gate — G1 alone does not flip the switch.
+- **G3** decode tok/s for one chat within today's band on 1x P40 (sm_61) and
+  1x RX 9070 XT (gfx1201, HIP).
+- Report: hit rate, VRAM booked vs the plan, and the load line with the new
+  switch's log line visible.
+
+## Files
+
+New: `models/qfn/qfn_engine.{hpp,cpp}`, `models/qfn/tests/qfn_engine_test.cpp`.
+Changed: `models/qfn/qfn_model.{hpp,cpp}`, `engines/qfn/src/program/generate.cpp`
+(load seat only), `engines/qfn/src/core/step_cuda.cpp` (seat methods only),
+`models/qfn/CMakeLists.txt`. Commit per piece; `git add` named paths only.
