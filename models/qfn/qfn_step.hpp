@@ -1,0 +1,128 @@
+// models/qfn/qfn_step.hpp - the host's decode step on QFN's batch windows: 1 to 16 chats over one stage or several.
+//
+// A step's rows are packed into windows of at most kVerifyMaxT cells, a row's cells together.  A stage runs one window
+// at a time; a window goes from stage to stage while the next one follows it (generate.cpp's pump, with the host's lanes
+// for its slot groups).  A lone chat takes the same path.  Drafted steps commit the kept prefix alone, at keep().
+//
+// On the host's loop thread, but for the doorbells: the stages' threads (StageServing) or, beside a read, one of ours.
+#pragma once
+
+#include "qfn_split.hpp"
+#include "qfn_state.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace saguaro::model::qfn {
+
+class StepPipe {
+public:
+    struct Setup {
+        std::vector<strata::core::Verifier*> stages;   // initialized with kVerifyMaxT rows and `handoff_rows`
+        StateBinding* state = nullptr;                 // its seats: init_slots() is done here
+        // the engine's hold() and stand(): a row bound with its RoPE level settled for `total` cells; moved on
+        std::function<bool(const SeqView&, int64_t total, RowState&, std::string&)> hold;
+        std::function<void(const RowState&, int64_t pos, std::span<const int32_t> tail)> stand;
+        Drive* drive = nullptr;
+        SplitDrive* split = nullptr;                   // null: one stage
+        StageServing* serving = nullptr;               // its threads serve the windows' doorbells (null, empty: this one)
+        int64_t vocab = 0, residual = 0;               // floats a row: the logits; the last layer's output (hc x n_embd)
+        int handoff_rows = 0;
+        int chats = 1;                                 // the most conversations decoding at once
+    };
+    StepPipe() = default;
+    ~StepPipe();
+    StepPipe(const StepPipe&) = delete;
+    StepPipe& operator=(const StepPipe&) = delete;
+
+    bool init(const Setup& s, std::string& err);
+    int lanes() const { return (int) s_.stages.size(); }
+    bool reserve(const StepShape& largest, std::string& err);
+
+    // Model::begin / landed / finish / keep / settle (model.hpp).
+    bool begin(int lane, const Step& step, StepOut& out, std::string& err);
+    bool landed(int lane);
+    bool finish(int lane, std::string& err);
+    bool keep(int lane, std::span<const int> cells, std::string& err);
+    bool settle(uint64_t conv, std::string& err);
+
+    // Serves what runs and starts what can start; anything that keeps the loop's thread for long calls it now and then.
+    bool turn() { return pump(false); }
+    bool drain();                                      // until no window runs; false: a window failed
+    bool idle() const { return windows_.empty(); }
+    // A read on another thread: the doorbells get a thread of their own meanwhile (nothing with StageServing).
+    void read_beside(bool on);
+
+    // The last layer's output of the row's cells in its last step, [cell][residual floats] on the last stage's card: what
+    // the MTP drafter reads.  Complete once the step landed, valid until the seat's next one lands.
+    const float* residuals(int seat) const { return res_ + (size_t) seat * strata::kernels::kVerifyMaxT * (size_t) s_.residual; }
+
+    // Around the windows (the adaptive expert tier): `quiet_launch` before a window that starts with none under way,
+    // `ran` after each, `quiet` when the last one has ended.
+    std::function<bool(std::string&)> quiet_launch;
+    std::function<void()> ran, quiet;
+
+private:
+    static constexpr int kRows = strata::kernels::kVerifyMaxT;
+    struct Window {
+        int lane = 0, hbase = 0, S = 0;
+        int rows[kRows] = {};                          // the seat of each cell
+        int32_t tok[kRows] = {};
+        int64_t pos[kRows] = {};
+        size_t cell[kRows] = {};                       // its place in the step's logits
+        int stage = 0;                                 // the stage it runs on or waits for
+        bool on = false, drafts = false;
+    };
+    struct LaneRow {
+        RowState state;
+        int64_t pos = 0;
+        int hbase = 0;
+        const int32_t* tok = nullptr;
+    };
+    struct Lane {
+        std::vector<LaneRow> rows;                     // the step's order
+        std::vector<int> hbases;
+        int width = 1, left = 0;                       // left: windows still under way
+        StepOut* out = nullptr;
+        std::string err;
+        bool open = false;                             // begun, not kept yet
+    };
+    struct Seat {
+        uint64_t version = 0, conv = 0;
+        int hbase = -1;                                // of its last commit, while that may still run (-1: none)
+    };
+    int per_window(int width) const { return std::max(1, kRows / std::max(1, width)); }
+    strata::core::Verifier& stage(int k) { return *s_.stages[(size_t) k]; }
+    bool pump(bool wait);
+    bool launch(Window& w);
+    bool land(Window& w, std::string& err);
+    bool commit_ran(int hbase);
+    void wreck(const std::string& why);
+
+    Setup s_;
+    strata::core::PoolMultiFn pool_ = nullptr;
+    void* pool_user_ = nullptr;
+    std::deque<std::unique_ptr<Window>> windows_;      // in the order they began
+    std::vector<Window*> on_;                          // a stage's window
+    std::vector<Lane> lanes_;
+    std::vector<Seat> seats_;
+    int lane_windows_ = 1;
+    float* res_ = nullptr;
+    cudaStream_t copy_ = nullptr;
+    bool told_quiet_ = true;
+
+    std::thread bell_;
+    std::atomic<bool> bell_on_{false}, bell_waiting_{false};
+    std::mutex bell_mu_;
+    std::condition_variable bell_cv_;
+};
+
+}  // namespace saguaro::model::qfn

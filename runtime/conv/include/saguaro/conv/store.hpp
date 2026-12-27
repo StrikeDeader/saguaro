@@ -316,6 +316,8 @@ public:
     // (at its floor, nothing on `dev` can, or the seat says nothing about the card). `conv` is the allocating
     // record's id for the give's log line (0: none).
     uint64_t give_window(int dev, uint64_t want, uint64_t conv = 0);
+    // Called with a record's id before the memory of a chat that decodes is moved (Model::settle).
+    std::function<void(uint64_t)> before_move;
     const model::ModelSpec& spec() const { return spec_; }
     const StoreConfig& config() const { return cfg_; }
     void touch(Record& r) { r.stamp = ++tick_; }

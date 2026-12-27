@@ -706,6 +706,7 @@ bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
               std::to_string(cfg_.max_cells);
         return false;
     }
+    if (before_move) before_move(r.id);
     claim(r);
     need += pad_;
     const int64_t cells = cells_for(need);
