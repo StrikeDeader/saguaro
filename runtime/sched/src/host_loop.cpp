@@ -294,7 +294,7 @@ void HostLoop::quit() {
 
 bool HostLoop::idle() const {
     std::lock_guard lk(mu_);
-    if (!in_submit_.empty() || !in_cancel_.empty() || !queue_.empty()) return false;
+    if (!in_submit_.empty() || taking_ || !in_cancel_.empty() || !queue_.empty()) return false;
     for (const Row& r : rows_)
         if (r.used) return false;
     return true;
@@ -487,6 +487,7 @@ void HostLoop::drain() {
     bool quitting;
     {
         std::lock_guard lk(mu_);
+        taking_ = !in_submit_.empty();
         subs.swap(in_submit_);
         cancels.swap(in_cancel_);
         moves.swap(in_moves_);
@@ -514,6 +515,7 @@ void HostLoop::drain() {
             news_.store(false, std::memory_order_release);
         }
     }
+    if (std::lock_guard lk(mu_); taking_) taking_ = false;
     // a bstop ends the slot's request that arrived BEFORE it: a late bstop for a finished request must not end the
     // next request the same handle carries (the wire reuses a handle once its bdone is out)
     for (auto [slot, seq] : cancels) {

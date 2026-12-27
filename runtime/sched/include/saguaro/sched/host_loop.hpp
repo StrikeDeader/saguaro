@@ -455,6 +455,7 @@ private:
     static bool goes_before(size_t left, size_t lone) { return left * 2 <= lone; }
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;
+    bool taking_ = false;       // drain() has taken requests that are not in queue_ yet (idle() asks from other threads)
     struct Move {
         int64_t id = 0;
         std::vector<int32_t> tokens;   // out
