@@ -367,7 +367,7 @@ bool Store::host_reserve(Record& r, size_t i, int64_t cells, std::string& err) {
     const model::StatePart& p = spec_.state[i];
     int64_t nc = std::max<int64_t>(h.cells, std::max<int64_t>(1, cfg_.host_step_cells));
     while (nc < cells) nc *= 2;
-    nc = std::min(nc, cfg_.max_cells);
+    nc = std::max(std::min(nc, cfg_.max_cells), cells);   // (never less than asked)
     const size_t bytes = (size_t) nc * p.bytes_per_cell;
     void* b = mem_.alloc_pinned(bytes);
     model::PartRegion fresh{b, bytes, nc, -1};
@@ -539,7 +539,8 @@ bool Store::move_record_window(Record& r, int64_t window, std::string& err) {
             v.split -= pull;
             recount(r);
         } else {   // the shrink: the oldest cells out to the host tier, the VRAM back
-            const int64_t mv = c - want;
+            // (a window near the context's end reaches past it: those cells are no positions, they are not moved)
+            const int64_t mv = std::clamp<int64_t>(cfg_.max_cells - want - v.split, 0, c - want);
             const int64_t ns = v.split + mv;
             if (!host_reserve(r, i, ns, err)) return false;
             if (!copy_cells(mem_, p, v.host, v.split, reg, 0, mv)) {

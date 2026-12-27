@@ -748,11 +748,11 @@ void window_hunt_resize_cases() {
     s.info.family = "window-hunt-test";
     s.state = {sm::StatePart{"kv", sm::Tier::both, 8, 0, {}, {}, 0, 2}};
     std::string err;
-    {   // resize from window_cells 0 (all VRAM): the regions shrink to the new cap
+    for (const int64_t from : {0, 1 << 20}) {   // resize from no cap or a cap of the whole context (all VRAM): the regions shrink
         conv::StoreConfig sc0;
         sc0.initial_cells = 16;
         sc0.max_cells = 1 << 20;
-        sc0.window_cells = 0;
+        sc0.window_cells = from;
         sc0.host_step_cells = 64;
         sc0.part_dev = {0};
         sc0.window_floor = 8;

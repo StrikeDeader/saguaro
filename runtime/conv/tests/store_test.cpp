@@ -435,6 +435,97 @@ int main() {
         }
     }
 
+    // all of it together: chats of two windowed parts, the window from full (no cap, or a cap of the whole context) to
+    // small and back, parked chats, saves and restores in between; every position's bytes at every step
+    for (const int64_t full : {(int64_t) 0, (int64_t) 1024, (int64_t) 4096}) {
+        const fs::path d = root / ("window-cycle-" + std::to_string(full));
+        fs::create_directories(d);
+        model::ModelSpec ws;
+        ws.info.family = "window-cycle";
+        ws.state = {model::StatePart{"kv", model::Tier::both, 8, 0, {}, {}, 0, 2},
+                    model::StatePart{"kv2", model::Tier::both, 4, 0, {}, {}, 0, 1}};
+        constexpr int64_t kUsed = 1004;
+        const auto config = [&](int64_t window) {
+            conv::StoreConfig c = cfg(d, 10, 10);
+            c.initial_cells = 16, c.max_cells = 1024, c.window_cells = window, c.window_floor = 8, c.host_step_cells = 32;
+            c.part_dev = {0, 0};
+            return c;
+        };
+        // the records' bytes, told apart by their first token
+        const auto each = [&](const conv::Record& r, int64_t who, bool write) {
+            int bad = 0;
+            for (size_t k = 0; k < ws.state.size(); ++k) {
+                const model::PartView& v = r.views[k];
+                const int64_t runs = ws.state[k].blocks;
+                const size_t rb = (size_t) ws.state[k].bytes_per_cell / (size_t) runs;
+                if (v.split + v.vram.cells < kUsed) return -1;
+                for (int64_t p = 0; p < kUsed; ++p)
+                    for (int64_t b = 0; b < runs; ++b) {
+                        uint8_t* at = p < v.split ? static_cast<uint8_t*>(v.host.base) + (size_t) (b * v.host.cells + p) * rb
+                                                  : static_cast<uint8_t*>(v.vram.base) + (size_t) (b * v.vram.cells + p - v.split) * rb;
+                        for (size_t i = 0; i < rb; ++i) {
+                            const uint8_t want = (uint8_t) ((p * 2654435761u + (uint64_t) (who * 977 + (int64_t) k * 131 + b * 59) + i * 3) >> (i % 3));
+                            if (write) at[i] = want;
+                            else bad += at[i] != want;
+                        }
+                    }
+            }
+            return bad;
+        };
+        const auto same = [&](conv::Store& st, const char* when, int64_t cap) {
+            for (conv::Record* r : st.records()) {
+                if (r->tier != conv::Tier::device) continue;
+                const int bad = each(*r, r->fed[0], false);
+                CHECK(bad == 0, "window cycle from %lld, %s: chat %d has %d wrong bytes", (long long) full, when, r->fed[0], bad);
+                if (cap) CHECK(r->views[0].vram.cells <= cap && r->views[1].vram.cells <= cap,
+                               "window cycle from %lld, %s: chat %d keeps %lld / %lld cells", (long long) full, when, r->fed[0],
+                               (long long) r->views[0].vram.cells, (long long) r->views[1].vram.cells);
+            }
+        };
+        std::string err;
+        conv::Store st(ws, mem, config(full));
+        conv::Record* r[3] = {};
+        for (int i = 0; i < 3; ++i) {
+            r[i] = st.create(i + 1, err);
+            CHECK(r[i] && st.ensure_cells(*r[i], kUsed, err), "window cycle: chat %d (%s)", i + 1, err.c_str());
+            if (!r[i]) return 1;
+            r[i]->fed.assign((size_t) kUsed, i + 1);
+            CHECK(each(*r[i], i + 1, true) == 0, "window cycle: chat %d written", i + 1);
+        }
+        CHECK(st.park(*r[2], err), "window cycle: park (%s)", err.c_str());
+        CHECK(st.resize_window(64, err), "window cycle: to 64 (%s)", err.c_str());
+        same(st, "at 64", 64);
+        const conv::Store::WindowFacts f = st.window_facts(0);
+        CHECK(f.records == 2 && f.cell_bytes == 12, "window cycle: %lld chats, %llu bytes a position (both parts, one chat)",
+              (long long) f.records, (unsigned long long) f.cell_bytes);
+        for (conv::Record* x : r) CHECK(st.save(*x, err), "window cycle: save (%s)", err.c_str());
+        CHECK(st.park(*r[1], err) && st.make_resident(*r[2], err), "window cycle: one goes, one comes (%s)", err.c_str());
+        same(st, "the parked chat back at 64", 64);
+        CHECK(st.resize_window(8, err), "window cycle: to 8 (%s)", err.c_str());
+        CHECK(st.make_resident(*r[1], err), "window cycle: back at 8 (%s)", err.c_str());
+        same(st, "at 8", 8);
+        for (const int64_t window : {(int64_t) 8, (int64_t) 64, full}) {   // the files, in an engine started anew
+            conv::Store anew(ws, mem, config(window));
+            CHECK(anew.load_dir() == 3, "window cycle: three files at the start");
+            for (conv::Record* x : anew.records()) CHECK(anew.make_resident(*x, err), "window cycle: from the file (%s)", err.c_str());
+            CHECK(anew.records().size() == 3, "window cycle: three chats from the files");
+            same(anew, "from the file", window);
+            CHECK(anew.resize_window(1023, err), "window cycle: the restored grow (%s)", err.c_str());
+            same(anew, "from the file, grown", 0);
+            CHECK(anew.resize_window(16, err), "window cycle: the restored shrink (%s)", err.c_str());
+            same(anew, "from the file, shrunk", 16);
+        }
+        CHECK(st.park(*r[0], err), "window cycle: park at 8 (%s)", err.c_str());
+        CHECK(st.resize_window(1023, err), "window cycle: back to full (%s)", err.c_str());
+        CHECK(st.make_resident(*r[0], err), "window cycle: the last one back (%s)", err.c_str());
+        same(st, "full again", 0);
+        for (conv::Record* x : r)
+            for (const model::PartView& v : x->views)
+                CHECK(x->tier == conv::Tier::device && (v.split == 0 || v.vram.cells == 1023),
+                      "window cycle: chat %d is on the card as far as the widest window goes (%lld, split %lld)", x->fed[0],
+                      (long long) v.vram.cells, (long long) v.split);
+    }
+
     // durability (hunt-restart-143): a saved file is whole or refused - a flipped payload byte, a cut
     // tail, and (compat) a pre-trailer file, plus the picture keys a cut drops
     {
