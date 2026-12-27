@@ -180,6 +180,26 @@ int main() {
                                     : "spawned, down phase throws: error reaches the caller");
         check(up.complete(), "down phase throws: the up phase completed");
     }
+    // ---- a thread that cannot start: the others do all of the work, nobody waits at the barrier for it
+    for (int bad = 1; bad < 4; ++bad) {
+        Claim up, down;
+        std::mutex emu;
+        std::exception_ptr werr;
+        watched(
+            [&] {
+                nemochonk::moe::split_dispatch(
+                    4, nullptr, emu, werr, 32, 32,
+                    [&](SplitWorkerState&, std::vector<int8_t>&, std::vector<float>&) { up.run(); },
+                    [&](SplitWorkerState&, std::vector<int8_t>&, std::vector<float>&) {
+                        check(up.complete(), "a failed start: the up phase is over before the down phase");
+                        down.run();
+                    },
+                    nullptr, [&](int w) { return w == bad; });
+            },
+            "spawned, a thread that cannot start");
+        check(!werr && up.complete() && down.complete(), "a failed start: all chunks done, no error");
+        check(up.calls.load() == bad && down.calls.load() == bad, "a failed start: the threads before it and the caller ran");
+    }
     // ---- one worker, spawned and pooled
     {
         Claim up, down;
