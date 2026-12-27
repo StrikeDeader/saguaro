@@ -33,18 +33,32 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
   pixels and the encoder file) instead of being encoded again. A new picture or a new encoder file still encodes.
 - NemoChonk: a speed switch this card or build cannot run is now turned off at load with a log line naming it.
   Before, it could stay named on while falling back. Defaults are unchanged.
-- Under the hood only: the NUMA test pins its thread to the node under test; the release gate gains `--only` / `--skip-steps` and removes a hold only when its run created it; the DS4 elastic-pool test pins reservation and tail addresses; the long-context check's needle wording and fresh-server retries are corrected; NemoChonk's speed paths gain an inventory, a card tool and settle tests; and two reviews (the draft-width / stage-2 work and the shared-expert split) record fixes still to make before those speed changes can ship.
-- **The setup offers every published file as a tree.** Each model's files are now a tree: the curated picks - the
-  recommendation for your PC first and marked, each with one plain reason - and under them one branch per quant maker
-  (unsloth, ISTA-DASLab, the model's own maker, Maya and the others), each opening to all of its files, smallest to
-  largest, with the size, the publisher's own score where there is one and the fit in a word (all on the cards / part
-  in RAM / does not fit). `--preview --all-text` prints every family's tree menu text for your PC; `--quant` names
-  any file directly (`--model deepseek --quant ISTA-DASLab:IQ2_XXS`); `--yes` takes the recommendation. A file that
-  runs only on the slow path says so; one the engine cannot run here is listed as "not supported yet", never hidden
-  and not offered; one too large gets the usual warning and an answer, not a refusal. A file the setup does not yet
-  pack end to end downloads with its matching mmproj / MTP / table (resumable, sha256- and disk-checked) and the
-  setup says plainly that its pack / config wiring is an open item. The recommended file per hardware is unchanged.
-  docs/MODELS.md lists every published file ("Every published file", generated from the catalogs).
+- **The setup shows every published file of a model.** Its picks for your PC come first; below them is one group per
+  maker with all of its files, their size and whether they fit. `--quant` names any file directly, for example
+  `--quant ISTA-DASLab:IQ2_XXS`. What the setup recommends is unchanged.
+- **Muse Glimmer can be set up on the Mac**, text only for now.
+- Muse Glimmer and NemoChonk: the Models page lists them as working and can switch to them, and the context slider and
+  the engine settings reach the engine. In 1.4.2 the page called both broken and saved settings nobody read.
+- The first start after an update no longer compiles an engine that is already up to date. When a start does have to
+  compile, it says so first.
+- The setup and the update stop when a new engine crashes while it checks your config. Before, a crash counted as "fits".
+- Pictures on Muse Glimmer: fixed a crash when a chat ended while its memory was parked for a picture; the picture
+  reader now uses the same card the plan booked, reads one picture at a time and frees the card's memory afterwards.
+- Qwen: a chat with pictures answers its next question without reading or encoding the old pictures again (#45, #46,
+  #47, #55, thanks to StrikeDeader).
+- Qwen: a reply your client sends back in another spelling is recognised every turn, and one you edited stays edited
+  (#50, thanks to StrikeDeader).
+- Qwen: a new chat of the same agent starts from the system prompt of a saved chat instead of reading it again (#48,
+  thanks to StrikeDeader). Each saved chat takes about 118 MB more on disk.
+- Qwen: less work between two turns of an agent: a chat still in memory is not read from its file again, its save waits
+  until the chat has rested for 3 seconds, and turns close together no longer copy the whole chat (#49, #51, #54, thanks
+  to StrikeDeader).
+- Qwen: a lone chat drafts only the tokens its next step can use (#56, thanks to StrikeDeader).
+- Tesla P40, Qwen4: the new setting `sm61_pattn_scores` reads prompts with whole-number math. It can change answers
+  slightly and is off by default (#53, thanks to Bg983HjPD992).
+- Mac, Qwen: a long prompt and the answers beside it now take turns, so the answers go on. The long prompt takes up to
+  twice as long meanwhile.
+- Every model has a page of its own, linked from the README and [docs/MODELS.md](docs/MODELS.md).
 
 ### Saguaro 1.4.2 (2026-12-26)
 
