@@ -869,7 +869,10 @@ void disk_cases(bool device) {
         for (int i = 0; i < 5; ++i) r.loop->step();
         CHECK(r.ev.s[1].finish.empty() && (x->save != nullptr || !x->dirty) == (how == 0));
         r.run();
-        for (int i = 0; i < 5; ++i) r.loop->step();
+        std::thread t([&] { r.loop->run(); });   // (at rest the loop's own thread begins it)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        r.loop->quit();
+        t.join();
         r.store->save_all(/*under_way_only=*/true);
         CHECK(x->dirty == (how == 2));
         std::filesystem::remove_all(d, ec);
