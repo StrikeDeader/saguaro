@@ -10,7 +10,8 @@ to a server: each engine is its own child on a pipe, so no port is opened.  Sess
 expert profile are in --work.  Each set of cards has --minutes; at the end of them it stops and says so.
 
 Steps, each set (starts in the order old, new, new, old):
-  cli       --version, --help, --plan, --graph-only: the same exit code and the same text (first set only)
+  cli       --version, --help, --plan: the same exit code and the same text (every set); --graph-only too,
+            first set only (it loads, so the pair set's --layer-split auto config is not loaded twice for it)
   load      the load's log without times, rates, addresses and paths: the same lines in the same order, first and second
             start.  A number that differs fails, unless the old build's own two starts differ there too
   greedy    a short and a 32K prompt: the same token ids
@@ -30,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -179,16 +181,41 @@ CHILDREN: list[subprocess.Popen] = []
 
 
 def stop_child(p: subprocess.Popen) -> None:
-    for end, wait in ((p.terminate, 30), (p.kill, 30)):
+    # (every child is started in its own session, so the signal goes to the whole group - a helper the
+    #  engine started dies with it, not orphaned on the card when this script is stopped)
+    for sig, wait in ((signal.SIGTERM, 30), (signal.SIGKILL, 30)):
         if p.poll() is not None:
             break
-        end()
+        try:
+            if os.getpgid(p.pid) == p.pid:
+                os.killpg(p.pid, sig)
+            elif sig == signal.SIGTERM:
+                p.terminate()
+            else:
+                p.kill()
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
         try:
             p.wait(wait)
         except subprocess.TimeoutExpired:
             pass
     if p in CHILDREN:
         CHILDREN.remove(p)
+
+
+def _proto_int(f: list[str], idx: int, line: str) -> int:
+    """An engine line's field as an int, or a clean FAIL instead of a traceback."""
+    try:
+        return int(f[idx])
+    except (IndexError, ValueError):
+        raise RuntimeError(f"the engine spoke out of protocol: {line!r}") from None
+
+
+def _proto_text(f: list[str], idx: int, line: str) -> str:
+    try:
+        return f[idx]
+    except IndexError:
+        raise RuntimeError(f"the engine spoke out of protocol: {line!r}") from None
 
 
 class Engine:
@@ -199,7 +226,7 @@ class Engine:
         self.log = open(log, "wb")
         self.p = subprocess.Popen([exe, "--serve", *cfg["args"], "--settings-file", str(cfg_path)], cwd=cfg.get("cwd"),
                                   env=child_env(cfg), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
-                                  text=True, bufsize=1)
+                                  text=True, bufsize=1, start_new_session=True)
         CHILDREN.append(self.p)
         self.q: queue.Queue = queue.Queue()
 
@@ -242,18 +269,18 @@ class Engine:
                 t, line = self.line()
                 f = line.split() or [""]
                 if f[0] == "T":                          # an admission's first token, before its BADM
-                    ids[self.reading].append(int(f[1]))
+                    ids[self.reading].append(_proto_int(f, 1, line))
                 elif f[0] == "BT":
-                    ids[int(f[1])].append(int(f[2]))
-                    at[int(f[1])].append(t)
-                    self.admitted = max(self.admitted, int(f[1]))    # (a read into the slot itself says no BADM)
+                    ids[_proto_int(f, 1, line)].append(_proto_int(f, 2, line))
+                    at[_proto_int(f, 1, line)].append(t)
+                    self.admitted = max(self.admitted, _proto_int(f, 1, line))    # (a read into the slot itself says no BADM)
                 elif f[0] == "BDONE":
-                    done.add(int(f[1]))
+                    done.add(_proto_int(f, 1, line))
                 elif f[0] == "BADM":
-                    self.admitted = int(f[1])
-                    if f[2] != "1":
-                        done.add(int(f[1]))
-                elif f[0] == "BRE" or (f[0] in ("BQ", "BRA") and f[2] == "0"):
+                    self.admitted = _proto_int(f, 1, line)
+                    if _proto_text(f, 2, line) != "1":
+                        done.add(_proto_int(f, 1, line))
+                elif f[0] == "BRE" or (f[0] in ("BQ", "BRA") and _proto_text(f, 2, line) == "0"):
                     raise RuntimeError(f"the engine refused a request: {line}")
         for b, p in enumerate(prompts):
             self.reading, self.admitted = b, -1
@@ -328,8 +355,8 @@ def paths_of(exe: str, *folders: Path) -> dict[str, str]:
     return {str(p): "<exe>", str(p.parent): "<build>", **{str(f): f"<folder{i}>" for i, f in enumerate(folders)}}
 
 
-def step_cli(rep: Report, exes: dict, cfgs: dict, work: Path, end: float) -> None:
-    for name in ("--version", "--help", "--plan", "--graph-only"):
+def step_cli(rep: Report, exes: dict, cfgs: dict, work: Path, end: float, graph_only: bool = True) -> None:
+    for name in (("--version", "--help", "--plan", "--graph-only") if graph_only else ("--version", "--help", "--plan")):
         got = {}
         for arm, exe in exes.items():
             cfg, path = cfgs[arm]
@@ -339,7 +366,8 @@ def step_cli(rep: Report, exes: dict, cfgs: dict, work: Path, end: float) -> Non
             if left <= 0:
                 raise OutOfTime()
             p = subprocess.Popen([exe, *args], cwd=cfg.get("cwd"), env=child_env(cfg), stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace",
+                                 start_new_session=True)
             CHILDREN.append(p)
             try:
                 out, err = p.communicate(timeout=left)
@@ -354,7 +382,7 @@ def step_cli(rep: Report, exes: dict, cfgs: dict, work: Path, end: float) -> Non
         verdict, lines = compare_logs(o, n)
         if rc_o != rc_n:
             verdict = "FAIL"
-        rep.add(f"cli {name}", verdict, f"exit code {rc_o} / {rc_n}, {len(o)} lines", lines)
+        rep.add(f"{work.name} cli {name}", verdict, f"exit code {rc_o} / {rc_n}, {len(o)} lines", lines)
 
 
 def step_host(rep: Report, exe: str, cfg: dict, cfg_path: Path, model: Path, prompt: list[int], want: list[int], work: Path,
@@ -366,7 +394,7 @@ def step_host(rep: Report, exe: str, cfg: dict, cfg_path: Path, model: Path, pro
     with open(log, "wb") as err:
         p = subprocess.Popen([exe, "--serve", "--pack", str(model), "--devices", "0", "--parallel", "1", "--max-context",
                               str(HOST_CONTEXT), "--draft", "0"], env=env, cwd=cfg.get("cwd"), stdin=subprocess.PIPE,
-                             stdout=subprocess.PIPE, stderr=err)
+                              stdout=subprocess.PIPE, stderr=err, start_new_session=True)
         CHILDREN.append(p)
         import threading
         watch = threading.Timer(max(1.0, end - time.monotonic()), p.kill)   # (the frame reader has no timeout)
@@ -412,8 +440,7 @@ def run_set(rep: Report, name: str, cards: list[int], a, cfg0: dict, model: Path
         cfg = test_config(cfg0, cards, d / "expert-profile.bin", d / "sessions")
         (d / "model.json").write_text(json.dumps(cfg, indent=1))
         cfgs[arm] = (cfg, d / "model.json")
-    if first:
-        step_cli(rep, exes, cfgs, work, end)
+    step_cli(rep, exes, cfgs, work, end, graph_only=first)
     ids: dict = {arm: {} for arm in exes}
     logs: dict = {arm: [] for arm in exes}
     speed: dict = {arm: {1: [], 2: []} for arm in exes}
