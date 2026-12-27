@@ -2671,7 +2671,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 **The n-gram table's RAM cost per model (`--ple-io`).** The table is the pack's second GGUF shard
 (`-00002-of-00002`): 160,003,584 rows on Qwen4-35B-A3B, 320,001,536 on Qwen3.8-Flash-Next - 11.5 GB for Qwen4's
 UD-IQ1_M..UD-Q4_K_XL ladder, 15.4 GB for the Q5 quants, 21.8 GB for UD-Q6_K_XL / UD-Q8_K_XL
-([MODELS.md](MODELS.md#qwen4-saguaro-qfn)), 28.8 GB for Flash-Next's IQ4_NL table (the repo's `engram/` folder holds
+([Qwen4-35B-A3B](models/qwen4-35b-a3b.md)), 28.8 GB for Flash-Next's IQ4_NL table (the repo's `engram/` folder holds
 the same tables at other precisions - Qwen4's BF16 41 GB, Q8_0 21.8 GB - to swap in by hand). What each mode costs
 in RAM:
 
@@ -2805,7 +2805,7 @@ Qwen3.8-Flash-Next: its kernels are compiled for both models' sizes and the engi
 command-line options, the same `SAGUARO_*` tuning keys - every row of the
 [Qwen3.8-Flash-Next](#qwen38-flash-next-saguaro-qfn) section above applies as it is, and the setup writes QFN's
 args and layout tuning into the config's `"args"` / `"env"`. The model, the quant ladder and where each one fits
-are in [MODELS.md](MODELS.md#qwen4-saguaro-qfn). On a Mac the same model runs on QFN's Metal engine, also
+are in [Qwen4-35B-A3B](models/qwen4-35b-a3b.md). On a Mac the same model runs on QFN's Metal engine, also
 `saguaro-qfn` ([METAL.md](METAL.md#qwen4)).
 
 The runtime path is gone: the q36 driver (`engines/qfn/src/qwen35`, built as `strata-q36`) was removed in 1.3.0,

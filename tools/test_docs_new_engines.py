@@ -45,13 +45,20 @@ class Docs(unittest.TestCase):
             self.assertIn(f"about {read} tok/s", ik2)
             self.assertIn(f"{n}x Tesla T4", ik2)
         # the README quotes no speeds since the redesign: they are on docs/SPEEDS.md, whose ~ cells are the
-        # model pages' figures, and the CHANGELOG and the Models page still quote the same ones
+        # model pages' figures, and the CHANGELOG and the model pages still quote the same ones
         speeds = PAGES["docs/SPEEDS.md"]
         for n in (HY4F.MEASURED["maya-s"][0], IK2F.MEASURED[1][0], IK2F.MEASURED_AMD["offload"][0]):
             self.assertRegex(speeds, rf"(about |~){n}\b")
-        for text in (PAGES["CHANGELOG.md"], PAGES["docs/MODELS.md"]):
-            for n in (HY4F.MEASURED["maya-s"][0], IK2F.MEASURED[1][0], IK2F.MEASURED[2][0]):
-                self.assertRegex(text, rf"(about |~){n}\b")
+        for n in (HY4F.MEASURED["maya-s"][0], IK2F.MEASURED[1][0], IK2F.MEASURED[2][0]):
+            self.assertRegex(PAGES["CHANGELOG.md"], rf"(about |~){n}\b")
+        # Not a straight repoint: the old check also asserted these figures in docs/MODELS.md
+        # and the Inkling two-card figure on its page. The MODELS.md check is dropped because
+        # MODELS.md no longer carries speeds (its sections are now links to the model pages);
+        # the Inkling two-card figure is not on its page, so SPEEDS.md carries it (checked above).
+        hy4_page = (ROOT / "docs" / "models" / "hy4-flash.md").read_text(encoding="utf-8")
+        self.assertRegex(hy4_page, rf"about {HY4F.MEASURED['maya-s'][0]}\b")
+        ik2_page = (ROOT / "docs" / "models" / "inkling-2-mini.md").read_text(encoding="utf-8")
+        self.assertRegex(ik2_page, rf"~{IK2F.MEASURED[1][0]}\b")   # (one T4; the two-card figure on the page is SPEEDS.md's)
         self.assertIn("](docs/SPEEDS.md)", PAGES["README.md"])
 
     def test_layout_flags_are_the_setups(self):

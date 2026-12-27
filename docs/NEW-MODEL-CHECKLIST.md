@@ -81,6 +81,11 @@ chats while real 100K-250K agent contexts got 35-150 tok/s and minutes-long stal
   the model it serves (mortar went back to Qwen3.8 twice); the switch logs who asked.
 - [ ] docs/SETTINGS.md lists every switch the engine reads (`tools/test_settings_doc.py`), docs/MODELS.md, SPEEDS.md
   (measured rows only), README "Tested on" (only after a real run).
+- [ ] **The model has its page before its release**: `docs/models/<model>.md`, in the shared shape (What it is,
+  The licence, The files, Where the experts live, Context, Several cards, Thinking and sampling, Not
+  supported yet), linked from README's top list and "Tested on" table and from docs/MODELS.md's short
+  paragraph. `tools/test_model_pages.py` and `tools/test_models_doc.py` pass: every offered quant and the
+  context menu are on the page, and every relative link and anchor in it resolves.
 
 ## 7. Rolling it out
 
@@ -88,3 +93,14 @@ chats while real 100K-250K agent contexts got 35-150 tok/s and minutes-long stal
 - [ ] Do not reload a live model while agents are busy: each reload drops every conversation's VRAM state and the
   agents come back together with 100K+ contexts (minutes of re-reads); batch config changes for a quiet moment.
 - [ ] Hosts move one at a time (mortar, Paul, the Mac, then mangonel), with the old profile kept for a quick way back.
+
+## 8. Moving a model to another engine
+
+- [ ] The model's page is updated: the engine named on it, the files and quants it now reads, the cards and
+  backends it runs on, and anything that stops working or starts working on the new engine.
+- [ ] docs/MODELS.md's comparison-table row (engine, quants, needs) and the short paragraph under the
+  model's heading match the page.
+- [ ] SPEEDS.md is re-measured on the new engine: rows are replaced, not appended beside the old engine's
+  figures, and the notes say which engine each figure is from.
+- [ ] README "Tested on" is re-verified on the new engine before a cell is kept or added.
+- [ ] `tools/test_model_pages.py` and `tools/test_models_doc.py` pass.

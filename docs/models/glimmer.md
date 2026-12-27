@@ -4,28 +4,27 @@
 text parameters, no experts, with a context of up to 1M tokens. It runs on Saguaro's model host,
 the program `saguaro-model`.
 
-- **Reads pictures and video.** The setup's default pack includes the model's picture file - its 1.66 GB vision
+- **Pictures and text:** reads pictures and video. The setup's default pack includes the model's picture file - its 1.66 GB vision
   tower, streamed per encode and never resident - and builds the picture reader, so the model host serves pictures
   and video. Each picture takes at most 4,096 tokens; a video is read as frames, 2 a second and at most 600 of them
   (five minutes), each frame 256 tokens. On a card with no room beside the model, other chats' memory is parked for
   the encode and given back, or the picture is read on the CPU. The other published packs stay text only - no picture
   file - and the host refuses an mmproj that has no reader with it.
-- **NVIDIA, AMD and the Mac.** On an M2 Max with 32 GB (INT4 Q4_K and its drafter) it wrote code at 44 and prose at 19
+- **Machines:** NVIDIA, AMD and the Mac. On an M2 Max with 32 GB (INT4 Q4_K and its drafter) it wrote code at 44 and prose at 19
   tokens/s on 500-660-token prompts (54 on one short code answer), read prompts at 109-112 tokens/s, and used 17.4 of
   17.8 GB of GPU memory. A Mac with less memory gets a warning and a question. Pictures are not offered on a Mac yet.
-- **Speed** with the default file and sampling, in tokens/s for one, two and four chats together (200 tokens each,
+- **Speed:** with the default file and sampling, in tokens/s for one, two and four chats together (200 tokens each,
   after the prompt reads): 4x Tesla T4 42, 73 and 80; RX 9070 XT 40, 76 and 78; Tesla P40 27, 40 and 54. All
   figures: [SPEEDS.md](../SPEEDS.md).
-- **An extra model.** It is no PC's default. Pick Muse Glimmer in the setup's model list, or run
+- **The default file** is INT4 Q4_K. It is no PC's default. Pick Muse Glimmer in the setup's model list, or run
   `./saguaro.sh --setup --model glimmer`.
 
 Back to [the models](../MODELS.md) and the [README](../../README.md).
 
 ## What it is
 
-52 layers: 39 look at the newest 2,048 tokens only, and 13 look at the whole conversation. Dense means that every
-weight is read for every token. There are no experts to move to RAM, so the model is fastest when all of it is on the
-cards.
+52 layers: 39 look at the newest 2,048 tokens only, and 13 look at the whole conversation. Dense means
+that every weight is read for every token.
 
 ## The licence
 
@@ -52,9 +51,16 @@ file that is too big gives a warning and asks you to confirm.
 
 The drafter (DFlash-2) comes with every file. NVFP4 files do not load.
 
+## Where the experts live
+
+There are no experts. Every weight is read for every token, so there is nothing to move to RAM: the
+model is fastest when all of it is on the cards, and on one card too small for the whole model part of
+the work runs on the CPU, which is slower.
+
 ## Context
 
-Up to 1,048,576 tokens (1M). The K/V (the memory of the conversation) is INT4, the format the model was trained with:
+The menu runs from 32768 to 1048576 tokens (1M). The K/V (the memory of the conversation) is INT4, the format
+the model was trained with:
 
 | | Per token | 128K | 256K | 1M |
 | --- | ---: | ---: | ---: | ---: |
@@ -65,8 +71,7 @@ The other 39 layers use a fixed 82 MB for each conversation.
 ## Several cards
 
 The model can run on one card, or share its layers over several. On pairs of cards each layer can also be split
-between the two cards of a pair. On one card too small for the whole model, part of the work runs on the CPU, which
-is slower.
+between the two cards of a pair.
 
 `"copies"` in the model's config starts one engine for each group of cards, all behind one server. With
 `"copies": [[0, 1], [2, 3]]` each pair of cards holds the whole model. A chat goes to the copy that can answer it
@@ -98,7 +103,7 @@ only their questions. No card test has run yet.
 
 ## Thinking and sampling
 
-- **Reasoning effort:** low, medium, high or xhigh. The default is **xhigh**. The model has no "off": asking for no
+- **Thinking:** low, medium, high or xhigh. The default is **xhigh**. The model has no "off": asking for no
   thinking gives low.
 - **Long thinking counts against the token limit.** With a small `max_tokens` the thinking can use all of it, and the
   answer comes back empty with the finish reason `length`. In our tests a simple look-up took 1,000 to 3,000 tokens of
@@ -114,4 +119,3 @@ only their questions. No card test has run yet.
 - Pictures and video on a Mac.
 - Turbo.
 - `logit_bias`: a request that sets it is refused with a message.
-- `logprobs`: a request that asks for them gets the answer without them, and no error.

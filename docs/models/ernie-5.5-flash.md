@@ -4,17 +4,18 @@
 mixture-of-experts model of about 300 B parameters: 512 routed experts a layer, 10 picked a token. It runs on
 Saguaro's DeepSeek engine, `saguaro-ds4`, in Project Maya's GGUF quants.
 
-- **Text only.** The model has no vision tower in its GGUFs; the setup says so at the image step.
-- **NVIDIA, Linux.** From Pascal (compute capability 6.1 - a Tesla P40 measured) and newer. One GPU a layer; a
+- **Pictures and text:** text only. The model has no vision tower in its GGUFs; the setup says so at the image step.
+- **Machines:** NVIDIA, Linux. From Pascal (compute capability 6.1 - a Tesla P40 measured) and newer. One GPU a layer; a
   config naming several cards splits the layers over them (no tensor parallel). The engine compiles for AMD too, but
   the ERNIE path itself has not run on an AMD GPU yet; an AMD card beside the NVIDIA one can read the most-routed
   experts as an opt-in (measured on an RX 6700).
-- **One request at a time.** Conversations are kept: a displaced one parks, and its next turn reads only the tokens
+- **Several cards:** one GPU a layer, one request at a time. Conversations are kept: a displaced one parks, and its next turn reads only the tokens
   it has not read.
-- **Speed** on a community machine's Tesla P40 (Maya-M, 131072 context): 11.5 tokens/s writing, prompts 76 / 63 at
-  2K / 8K; the layer split over two P40s writes 12.9 with the reads unchanged. All figures:
-  [BENCHMARKS.md](../BENCHMARKS.md).
-- **The files are not downloadable from the setup yet.** Put the Maya GGUF shards of the size you want in a folder
+- **Speed:** on a community machine's Tesla P40 (Maya-M, 131072 context): 11.5 tokens/s writing, prompts 76 / 63 at
+  2K / 8K; the layer split over two P40s writes 12.9 with the reads unchanged. On an RTX 5070 12 GB with
+  128 GB of RAM at 128K (Maya-S): decode ~18-20 tokens/s (~20.4-21.5 with an RX 6700 beside it) and prompts
+  ~280-350 tokens/s. All figures: [BENCHMARKS.md](../BENCHMARKS.md).
+- **The default file:** there is no fixed default - the setup recommends the largest of the three sizes this PC's VRAM and RAM hold. The files are not downloadable from the setup yet. Put the Maya GGUF shards of the size you want in a folder
   and run `./saguaro.sh --setup --model ERNIE-5.5-Flash --model-dir <that folder>`; the setup packs them and writes
   the run config. Once the files are pinned in its tables it downloads them, as for the other models.
 
@@ -71,7 +72,7 @@ stays 1.
 
 ## Thinking and sampling
 
-- **Reasoning effort:** low, medium, high, or none - rendered by Baidu's own encoder, as for the other models.
+- **Thinking:** low, medium, high, or none - rendered by Baidu's own encoder, as for the other models.
 - **Sampling defaults** (Baidu's `generation_config.json`): temperature 1.0, top_p 0.95. Without them the server
   samples with top_p 1.0, and the long tail sends answers off course.
 - **Drafting:** the prompt-lookup drafter runs by default - it proposes the tokens that followed an earlier repeat of
@@ -87,3 +88,4 @@ stays 1.
   already have.
 
 What the engine's ERNIE path is and what it measured: [ERNIE55.md](../ERNIE55.md).
+

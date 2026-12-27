@@ -9,7 +9,7 @@ token. It runs on an engine of its own, `saguaro-hy4`, and is made for four card
   There is no Mac engine.
 - **Pictures and text:** it reads pictures, with the vision tower running in the engine and taking no
   VRAM of its own.
-- **Speed:** about 32 writing / about 590 reading tokens/s on 4x Tesla T4 (Maya-S), 19.3 / 377 on an RX
+- **Speed:** writing / reading in tokens/s: about 32 / about 590 on 4x Tesla T4 (Maya-S), 19.3 / 377 on an RX
   9070 XT (Maya-S). All figures: [SPEEDS.md](../SPEEDS.md).
 - **The default file** is Maya-S, recommended where your memory holds it. Pick it with
   `./setup.sh --model hy4-flash-maya-s`.
@@ -19,9 +19,8 @@ Back to [the models](../MODELS.md) and the [README](../../README.md).
 ## What it is
 
 512 experts a layer, 16 of them for each token. Everything that is not a routed expert - attention, the
-head, the cache - fits in about 10 GB of VRAM, whatever context you pick; the experts fill the rest, and
-the ones that do not fit run on the CPU. The n-gram table (63.4 GB) stays on the SSD: the engine reads its
-rows page by page while the model answers, so keep the files on an NVMe SSD. One conversation at a time.
+head, the cache - fits in about 10 GB of VRAM, whatever context you pick; the experts fill the rest.
+One conversation at a time.
 
 The install on four cards, the clock lock for Tesla T4s, and the measurements are in
 [HY4-FLASH.md](../HY4-FLASH.md); the settings live in [SETTINGS.md](../SETTINGS.md).
@@ -47,7 +46,15 @@ second size links to it and downloads nothing twice) and the vision tower (0.8 G
 Maya-S is the size measured on the project's hardware; the others install the same way and have not been
 run there yet. On four equal 16 GB NVIDIA cards the setup writes the layout measured on 4x Tesla T4; any
 other set of cards gets the engine's own choices at a 32K context. On one or two cards it starts, with
-most of its experts on the CPU, and that is not measured.
+most of its experts on the CPU, and that is not measured. On AMD the setup offers every size and runs them
+(an RX 9070 XT has loaded Maya-S and answered), but keeps Hy4-Flash a choice rather than the recommendation
+it is on four equal NVIDIA cards until `HY4_AMD_RECOMMENDED` flips.
+
+## Where the experts live
+
+The experts fill the rest of the cards' memory, and the ones that do not fit run on the CPU. The n-gram
+table (63.4 GB) stays on the SSD: the engine reads its rows page by page while the model answers, so
+keep the files on an NVMe SSD.
 
 ## Context
 
@@ -74,3 +81,4 @@ waits for the first.
 - Saved conversations: off unless you name a folder in the config.
 - Windows with a graphics card, and the Mac.
 - Maya-XS, Maya-M and Maya-L on the project's hardware: installable, not yet run there.
+

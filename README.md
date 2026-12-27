@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  GLM-5.3-Flash · DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash · Qwen3.8-Flash-Next · Qwen4-35B-A3B · Hy4-Flash · Inkling 2 Mini · <a href="docs/models/nemochonk.md">NemoChonk Nano</a> · <a href="docs/models/glimmer.md">Muse Glimmer 1.5 30B</a><br>
+  <a href="docs/models/glm-5.3-flash.md">GLM-5.3-Flash</a> · <a href="docs/models/deepseek-v4.1-flash.md">DeepSeek-V4.1-Flash</a> · <a href="docs/models/minimax-m3.1-flash.md">MiniMax-M3.1-Flash</a> · <a href="docs/models/qwen3.8-flash-next.md">Qwen3.8-Flash-Next</a> · <a href="docs/models/qwen4-35b-a3b.md">Qwen4-35B-A3B</a> · <a href="docs/models/hy4-flash.md">Hy4-Flash</a> · <a href="docs/models/inkling-2-mini.md">Inkling 2 Mini</a> · <a href="docs/models/ling-3.2-air.md">Ling-3.2-air</a> · <a href="docs/models/ernie-5.5-flash.md">ERNIE-5.5-Flash</a> · <a href="docs/models/nemochonk.md">NemoChonk Nano</a> · <a href="docs/models/glimmer.md">Muse Glimmer 1.5 30B</a><br>
   One gaming GPU or a multi-card server: what doesn't fit on the cards runs from RAM and SSD. Your AI, fully local.
 </p>
 
@@ -39,16 +39,16 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat` ([Windows guid
 
 | | 4x Tesla T4 | RX 9070 XT | Tesla P40 | Apple M2 Max |
 | :-- | :-: | :-: | :-: | :-: |
-| Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓ |
-| Inkling 2 Mini | ✓ | ✓ | ✓ | ✓ |
-| GLM-5.3-Flash | ✓ | ✓ | | ✓ |
-| DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash | ✓ | ✓ | | |
-| Hy4-Flash | ✓ | ✓ | | |
-| Ling-3.2-air | ✓ | ✓ | ✓ | |
-| ERNIE-5.5-Flash | | ✓ | | |
-| Qwen4-35B-A3B | ✓ | ✓ | ✓ | ✓ |
-| NemoChonk Nano | ✓ | | | |
-| Muse Glimmer 1.5 30B | ✓ | ✓ | ✓ | ✓ |
+| <a href="docs/models/qwen3.8-flash-next.md">Qwen3.8-Flash-Next</a> | ✓ | ✓ | ✓ | ✓ |
+| <a href="docs/models/inkling-2-mini.md">Inkling 2 Mini</a> | ✓ | ✓ | ✓ | ✓ |
+| <a href="docs/models/glm-5.3-flash.md">GLM-5.3-Flash</a> | ✓ | ✓ | | ✓ |
+| <a href="docs/models/deepseek-v4.1-flash.md">DeepSeek-V4.1-Flash</a> · <a href="docs/models/minimax-m3.1-flash.md">MiniMax-M3.1-Flash</a> | ✓ | ✓ | | |
+| <a href="docs/models/hy4-flash.md">Hy4-Flash</a> | ✓ | ✓ | | |
+| <a href="docs/models/ling-3.2-air.md">Ling-3.2-air</a> | ✓ | ✓ | ✓ | |
+| <a href="docs/models/ernie-5.5-flash.md">ERNIE-5.5-Flash</a> | | ✓ | | |
+| <a href="docs/models/qwen4-35b-a3b.md">Qwen4-35B-A3B</a> | ✓ | ✓ | ✓ | ✓ |
+| <a href="docs/models/nemochonk.md">NemoChonk Nano</a> | ✓ | | | |
+| <a href="docs/models/glimmer.md">Muse Glimmer 1.5 30B</a> | ✓ | ✓ | ✓ | ✓ |
 
 <sub>Our test machines, run before every release; an empty cell means not verified yet, not that it won't run - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
 see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md). Have one of these machines and a new release: [here is what to test and send](docs/TESTING.md).</sub>

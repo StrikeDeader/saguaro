@@ -3100,7 +3100,7 @@ Based on Project Maya v1.1.78.
   prints its `STAT` line while answering on its own; the new `promo=` fills the Promoted tile.
 - **Docs:** `docs/SETTINGS.md` has the QFN section - its environment variables, the Turing (sm_75) tuning switches,
   the engine arguments and the config keys; its install is in [docs/SETUP.md](docs/SETUP.md#what-the-first-run-does),
-  its files and measurements in [docs/MODELS.md](docs/MODELS.md#qwen38-flash-next-saguaro-qfn) and
+  its files and measurements in [docs/models/qwen3.8-flash-next.md](docs/models/qwen3.8-flash-next.md) and
   [docs/AMD_SAGUARO.md](docs/AMD_SAGUARO.md#qwen38-flash-next-on-the-saguaro-qfn-engine).
 
 ### Upstream Project Maya v1.1.75 taken in (2026-11-23)

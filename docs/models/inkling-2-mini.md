@@ -5,15 +5,15 @@ mixture-of-experts model: 26 B text parameters, 24 layers of which 12 run three 
 reads pictures. It runs on Saguaro's own `saguaro-ik2` engine, and it is the model for a PC with **one or two 16 GB
 cards**.
 
-- **Reads pictures.** The setup downloads the model's vision tower (0.6 GB); the image encoder starts when a picture
+- **Pictures and text:** it reads pictures. The setup downloads the model's vision tower (0.6 GB); the image encoder starts when a picture
   arrives and keeps no VRAM between pictures. `--no-vision` leaves it out. On the Mac, text only.
-- **NVIDIA, AMD and the Mac.** NVIDIA cards from 8 GB (V100 / Tesla T4 / RTX 20 and newer; Pascal - a Tesla P40,
+- **Machines:** NVIDIA cards from 8 GB (V100 / Tesla T4 / RTX 20 and newer; Pascal - a Tesla P40,
   GTX 10 - on its own scalar kernels), one or two of them. AMD on one RDNA 3 / 3.5 / 4 GPU of 12 GB or more (checked
   on an RX 9070 XT). A Mac with 32 GB or more runs it on its own Metal engine
   ([METAL.md](../METAL.md#inkling)). Windows builds, not yet run with a graphics card.
-- **Speed** with the default file, writing / reading in tokens/s: 1x Tesla T4 ~40 / ~840; 2x Tesla T4 72.3 / 1456;
+- **Speed:** with the default file, writing / reading in tokens/s: 1x Tesla T4 ~40 / ~840; 2x Tesla T4 72.3 / 1456;
   RX 9070 XT ~71 / ~1670; Apple M2 Max 35.9 / 442 with drafting. All figures: [SPEEDS.md](../SPEEDS.md).
-- **The setup's pick** on one or two NVIDIA cards under 24 GB, or one 12-23 GB AMD card, where no
+- **The default file** is unsloth's UD-Q4_K_XL. The setup's pick, on one or two NVIDIA cards under 24 GB, or one 12-23 GB AMD card, where no
   Qwen3.8-Flash-Next quant runs. Pick Inkling 2 Mini in the setup's model list, or run
   `./saguaro.sh --setup --model inkling-2-mini`.
 
@@ -71,7 +71,7 @@ RAM and come back without their prompt read again.
 
 ## Thinking and sampling
 
-- **Reasoning effort:** Off, Low, Medium, High or Max. The default is **High**; the model has no switch of its own -
+- **Thinking:** Off, Low, Medium, High or Max. The default is **High**; the model has no switch of its own -
   Off opens the answer's text at once.
 - **Sampling defaults** (the author's): temperature 1.0, top_p 1.0, no top-k, no penalties.
 - **Drafting** with the model's own drafter is on by default where it was measured to pay - one Tesla T4, and an AMD
@@ -87,3 +87,4 @@ RAM and come back without their prompt read again.
 
 The install, the settings and the limits: [INKLING2-MINI.md](../INKLING2-MINI.md). The engine itself:
 [INKLING2.md](../INKLING2.md).
+
