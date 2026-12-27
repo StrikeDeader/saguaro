@@ -122,7 +122,7 @@ bool ReadPath::start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx
     if (!hold(row, row.pos + n, std::max(ctx.total, row.pos + n), seat_, err)) return false;
     // the fast lane: a short part goes through the decode windows; so does a prompt's last token, for its logits
     pipe_n_ = ctx.logits != nullptr ? n - 1 : n;
-    if (ctx.pictures.empty() && n + ahead_ <= std::max<int64_t>(1, o.short_read)) pipe_n_ = 0;
+    if (ctx.pictures.empty() && short_left(n + ahead_)) pipe_n_ = 0;
     if (pipe_n_ == 0) return true;
 
     if (!lend(pipe_n_ + ahead_, row_.pos + pipe_n_ + ahead_, seat_, err)) return false;
@@ -244,7 +244,10 @@ Status ReadPath::end(bool ok, std::string err) {
         return Status::fail("qfn: " + err);
     }
     if (!cut) {
-        const Status s = tail(seat_, row_, chunk_, *ctx_, read_n_, ahead_);
+        runs_.clear();
+        if (read_n_ < n) add_run(seat_, row_, chunk_, *ctx_, read_n_, ahead_);
+        run_rows();
+        const Status s = runs_.empty() ? Status{} : ran(runs_[0], read_n_);
         if (!s.ok) plan_conv_ = 0;
         return s;
     }
@@ -254,26 +257,39 @@ Status ReadPath::end(bool ok, std::string err) {
     return s;
 }
 
-// The chunk's tokens from `from` on through the windows.
-Status ReadPath::tail(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead) {
-    const int64_t n = (int64_t) chunk.size();
-    std::string err;
-    int64_t at = from;
-    while (at < n) {
-        if (at > from && halted()) break;
-        const int w = (int) std::min<int64_t>(max_window, n - at);
-        const bool last = at + w == n && ctx.logits != nullptr;
+void ReadPath::add_run(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead) {
+    RowRun& r = runs_.emplace_back();
+    r.row = seat;
+    r.conv = row.conv;
+    r.tokens = chunk.data() + from;
+    r.n = (int64_t) chunk.size() - from;
+    r.pos = row.pos + from;
+    if (ctx.logits != nullptr) r.dst = const_cast<float*>(ctx.logits->rows), r.on_device = ctx.logits->where != sample::Where::kHost;
+    r.landed = [this, seat, row, chunk, from, ahead](int64_t i, int w, std::string& err) {
+        const int64_t at = from + i, n = (int64_t) chunk.size();
         const std::span<const int32_t> part = chunk.subspan((size_t) at, (size_t) w);
-        float* dst = last ? const_cast<float*>(ctx.logits->rows) : nullptr;
-        if (!window(seat, part.data(), w, row.pos + at, dst, last && ctx.logits->where != sample::Where::kHost, err)) return Status::fail("qfn: " + err);
         if (on_rows && window_rows &&
             !on_rows(seat, row, window_rows(seat.seat), part, row.pos + at, at + w < n ? chunk[(size_t) (at + w)] : -1, row.pos + n + ahead, nullptr, err))
-            return Status::fail("qfn: " + err);
+            return false;
         stand(seat, row.pos + at + w, part);
-        at += w;
+        return true;
+    };
+}
+
+void ReadPath::run_rows() {
+    std::string err;
+    if (runs_.empty()) return;
+    if (!rows_begin(runs_, nullptr, err)) {
+        for (RowRun& r : runs_) r.err = err;
+        return;
     }
+    while (!rows_landed()) strata::exec::spin_pause();
+}
+
+Status ReadPath::ran(const RowRun& r, int64_t from) {
+    if (!r.err.empty()) return Status::fail("qfn: " + r.err);
     Status s;
-    if (at < n) s.stopped = true, s.done = at;
+    if (r.done < r.n) s.stopped = true, s.done = from + r.done;
     return s;
 }
 
@@ -303,15 +319,14 @@ Status ReadPath::read(const SeqView& row, std::span<const int32_t> chunk, ReadCt
 Status ReadPath::begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx) {
     if (busy_) return Status::fail("qfn: a read is under way");
     std::string err;
+    if (ctx.pictures.empty() && short_left(std::max(ctx.total - row.pos, (int64_t) chunk.size()))) {
+        one_ = Model::ReadPart{row, chunk, &ctx, {}};
+        return begin(std::span<Model::ReadPart>(&one_, 1));
+    }
     if (!start(row, chunk, ctx, true, err)) return refuse(err);
     busy_ = true;
     done_.store(false);
     thr_err_.clear();
-    if (pipe_n_ == 0) {   // the fast lane: finish() runs its windows between the steps
-        ok_ = true;
-        done_.store(true);
-        return {};
-    }
     thr_ = std::thread([this] {
         own_cpus();
         try {
@@ -330,7 +345,10 @@ int ReadPath::together() const { return std::max(1, strata::prefill::Prefill::ba
 
 Status ReadPath::begin(std::span<Model::ReadPart> parts) {
     if (busy_) return Status::fail("qfn: a read is under way");
-    const int64_t fast = std::max<int64_t>(1, st_.options->short_read);
+    // short ones at once through the windows, the others in the next call
+    auto small = [&](const Model::ReadPart& p) { return short_left(std::max(p.ctx->total - p.row.pos, (int64_t) p.chunk.size())); };
+    lane_ = std::any_of(parts.begin(), parts.end(), small);
+    runs_.clear();
     shared_.clear();
     std::string err;
     int64_t tokens = 0;
@@ -341,11 +359,24 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
         const int64_t n = (int64_t) p.chunk.size();
         s.ahead = std::max<int64_t>(0, p.ctx->total - (p.row.pos + n));
         s.pipe_n = p.ctx->logits != nullptr ? n - 1 : n;
-        if (n + s.ahead <= fast) s.pipe_n = 0;
+        if (lane_) {
+            s.pipe_n = 0;
+            s.skip = !small(p);
+            if (s.skip) continue;
+        }
         tokens += s.pipe_n > 0 ? s.pipe_n + s.ahead : 0;
         ok = ok && p.ctx->pictures.empty() && hold(p.row, p.row.pos + n, std::max(p.ctx->total, p.row.pos + n), s.seat, err);
     }
     share_ = parts[0].ctx->decode_share;
+    if (ok && lane_) {
+        for (Shared& s : shared_)
+            if (!s.skip) add_run(s.seat, s.part->row, s.part->chunk, *s.part->ctx, 0, s.ahead), busy(s.seat, true);
+        busy_ = true;
+        if (!rows_begin(runs_, stop, err))
+            for (RowRun& r : runs_) r.err = err;
+        return {};
+    }
+    lane_ = false;
     // the loan: a shared chunk's slots, the K/V staging of the row that reaches furthest first
     std::vector<Shared*> far;
     for (Shared& s : shared_)
@@ -445,7 +476,27 @@ void ReadPath::run_shared() {
 }
 
 Status ReadPath::end_shared() {
+    if (lane_) {
+        while (!rows_landed()) strata::exec::spin_pause();
+        size_t i = 0;
+        for (Shared& s : shared_) {
+            s.part->st = {};
+            if (s.skip) {
+                s.part->st.stopped = true;
+                continue;
+            }
+            busy(s.seat, false);
+            s.part->st = ran(runs_[i++], 0);
+        }
+        const Status one = one_.ctx != nullptr ? one_.st : Status{};
+        one_ = {};
+        runs_.clear();
+        shared_.clear();
+        lane_ = busy_ = false;
+        return one;
+    }
     bool more = false;
+    runs_.clear();
     for (Shared& s : shared_) {
         const int64_t got = s.done.load();
         if (s.pipe_n > 0) {
@@ -462,8 +513,12 @@ Status ReadPath::end_shared() {
         Status& st = s.part->st = {};
         if (s.failed || !back) st = Status::fail("qfn: " + (s.failed ? s.err : e));
         else if (got < s.pipe_n) st.stopped = true, st.done = got;
-        else st = tail(s.seat, s.part->row, s.part->chunk, *s.part->ctx, got, s.ahead);
+        else if (got < (int64_t) s.part->chunk.size()) add_run(s.seat, s.part->row, s.part->chunk, *s.part->ctx, got, s.ahead), s.skip = true;
     }
+    run_rows();
+    size_t i = 0;
+    for (Shared& s : shared_)
+        if (s.skip) s.part->st = ran(runs_[i++], s.done.load());
     shared_.clear();
     busy_ = false;
     plan_conv_ = 0;

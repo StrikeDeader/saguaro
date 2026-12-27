@@ -110,7 +110,7 @@ struct Fake final : q::HostEngine {
         return !log.fail_load;
     }
     int64_t vocab() const override { return log.vocab; }
-    int max_window() const override { return 4; }
+    int max_window() const { return 4; }
     int lanes() const override { return log.lanes; }
     bool bind_state(std::span<const sm::StatePart>, int seats, std::string&) override { log.seats = seats; return true; }
     bool hold(const sm::SeqView& row, int64_t, int64_t, q::RowState&, std::string& err) override {
@@ -119,7 +119,7 @@ struct Fake final : q::HostEngine {
         held = row.conv;
         return true;
     }
-    bool row_window(const q::RowState&, const int32_t* t, int n, int64_t pos, float* dst, bool on_device, std::string& err) override {
+    bool row_window(const q::RowState&, const int32_t* t, int n, int64_t pos, float* dst, bool on_device, std::string& err) {
         check(!on_device, "a host window is asked for as one");
         if (log.fail_window) { err = "pool"; return false; }
         auto& f = log.fed[held];

@@ -164,10 +164,6 @@ public:
     bool finish(int lane, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.finish(lane, err); }
     bool keep(int lane, std::span<const int> cells, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.keep(lane, cells, err); }
     bool settle(uint64_t conv, std::string& err) override { const strata::core::OnDevice on_main(main_); return pipe_.settle(conv, err) && (!drafts_ || drafts_->idle(err)); }
-    bool row_window(const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& err) override {
-        const strata::core::OnDevice on_main(main_);
-        return pipe_.row_window(row, tokens, n, pos, dst, on_device, err);
-    }
     // Every window under way on every stage has landed; the lanes keep their results.  (A failed one is its step's to tell.)
     bool land_steps(std::string&) {
         (void) pipe_.drain();
@@ -310,7 +306,6 @@ public:
         const LoadState& st = const_cast<QfnEngine&>(engine_).state();
         return st.stages.empty() ? std::vector<int64_t>{} : std::vector<int64_t>(st.split_at.begin(), st.split_at.end());
     }
-    int max_window() const override { return kWindowRows; }
 
     ~Engine() override {
         (void) cudaSetDevice(main_);   // (the parts below go with it current)
@@ -393,10 +388,8 @@ private:
         r.hold = [this](const SeqView& row, int64_t end, int64_t total, RowState& out, std::string& e) { return hold(row, end, total, out, e); };
         r.stand = [this](const RowState& row, int64_t pos, std::span<const int32_t> tail) { stand(row, pos, tail); };
         r.busy = [this](const RowState& row, bool on) { busy(row, on); };
-        r.window = [this](const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& e) {
-            return row_window(row, tokens, n, pos, dst, on_device, e);
-        };
-        r.max_window = max_window();
+        r.rows_begin = [this](std::span<RowRun> runs, const std::atomic<bool>* stop, std::string& e) { return pipe_.rows_begin(runs, stop, e); };
+        r.rows_landed = [this] { return pipe_.rows_landed(); };
         if (drafts_) {
             r.window_rows = [this](int seat) { return pipe_.residuals(seat); };
             r.on_rows = [this](const RowState& at, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos,
@@ -465,8 +458,8 @@ private:
         return true;
     }
 
-    // Every window a lane can have under way has hand-off rows of its own, and row_window()'s.
-    int handoff_rows() { return ((int) (engine_.state().stages.size() + 1) * chats_ + 1) * kWindowRows; }
+    // Every window a lane can have under way has hand-off rows of its own, and the prompts' a stage.
+    int handoff_rows() { return (int) (engine_.state().stages.size() + 1) * (chats_ + 1) * kWindowRows; }
     // SAGUARO_BATCH_GRAPH_LAYOUTS (default 24; 0: no bound): the row layouts whose graph pairs a stage keeps (LRU)
     static size_t graph_layouts() {
         const char* v = std::getenv("SAGUARO_BATCH_GRAPH_LAYOUTS");

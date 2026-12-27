@@ -26,7 +26,6 @@ public:
     virtual bool load(const std::vector<std::string>& args, int chats, std::string& err) = 0;
     virtual int64_t vocab() const = 0;
     virtual std::vector<int64_t> split() const { return {}; }   // the first layer of each later card, as loaded
-    virtual int max_window() const = 0;                 // the most tokens one row_window() takes
     // The conversations' memory: once after load(), `parts` as ModelSpec::state, `seats` conversations at work at once.
     virtual bool bind_state(std::span<const StatePart> parts, int seats, std::string& err) {
         (void) parts, (void) seats, (void) err;
@@ -48,9 +47,6 @@ public:
         return pics.empty();
     }
     virtual void busy(const RowState& row, bool on) { (void) row, (void) on; }
-    // One conversation's `n` tokens from `pos` on through the windows, all kept; the last one's logits (vocab() floats,
-    // complete on return) into `dst` when set.  Between hold() and stand().
-    virtual bool row_window(const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& err) = 0;
     // The batched step, as model.hpp's calls of the same names (qfn_step.hpp): it holds and moves on its rows itself.
     virtual int lanes() const { return 1; }
     virtual bool reserve(const StepShape& largest, std::string& err) { (void) largest, (void) err; return true; }

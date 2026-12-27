@@ -58,9 +58,10 @@ public:
     // Serves what runs and starts what can start; anything that keeps the loop's thread for long calls it now and then.
     bool turn() { return pump(false); }
     bool drain();                                      // until no window runs, the lanes keep their results; false: one failed
-    // One conversation's `n` tokens (at most kVerifyMaxT) from `pos` on, all kept; the last one's logits into `dst` when
-    // set.  The caller holds the row and moves it on.  The lanes under way land first.
-    bool row_window(const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& err);
+    // Prompts' tokens through the windows, all kept (RowRun), beside the lanes' steps: a window a stage under way at most.
+    // The caller holds the rows and `runs` until rows_landed().
+    bool rows_begin(std::span<RowRun> runs, const std::atomic<bool>* stop, std::string& err);
+    bool rows_landed();                                // false: still at work; else each run says how far it came
     bool idle() const { return windows_.empty(); }
     // A read on another thread: the doorbells get a thread of their own meanwhile (nothing with StageServing).
     void read_beside(bool on);
@@ -90,6 +91,7 @@ private:
         size_t cell[kRows] = {};                       // its place in the step's logits
         int stage = 0;                                 // the stage it runs on or waits for
         bool on = false, drafts = false;
+        int run[kRows] = {};                           // lane -1: the RowRun of each cell
     };
     struct LaneRow {
         RowState state;
@@ -115,6 +117,8 @@ private:
     bool pump(bool wait);
     bool launch(Window& w);
     bool land(Window& w, std::string& err);
+    bool land_runs(Window& w, std::string& err);
+    void feed_runs();
     bool commit_ran(int hbase);
     void graphs_of(const RowState& row, uint64_t conv);
     void wreck(const std::string& why);
@@ -130,6 +134,9 @@ private:
     float* res_ = nullptr;
     cudaStream_t copy_ = nullptr;
     bool told_quiet_ = true;
+    std::span<RowRun> runs_;
+    const std::atomic<bool>* runs_stop_ = nullptr;
+    int runs_on_ = 0, runs_seq_ = 0;                    // their windows under way; all so far
 
     std::thread bell_;
     std::atomic<bool> bell_on_{false}, bell_waiting_{false};

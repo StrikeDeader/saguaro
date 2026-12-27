@@ -29,10 +29,9 @@ public:
     std::function<bool(const SeqView&, int64_t end, int64_t total, RowState&, std::string&)> hold;   // HostEngine::hold
     std::function<void(const RowState&, int64_t pos, std::span<const int32_t> tail)> stand;     // HostEngine::stand
     std::function<void(const RowState&, bool)> busy;                                            // StateBinding::busy
-    // Tokens of one conversation through the decode windows (at most `max_window` a call), all kept; the last row's logits
-    // to `dst` when set.  Steps under way on other lanes land first (their results stay for finish()).
-    std::function<bool(const RowState&, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string&)> window;
-    int max_window = 4;
+    // Tokens through the decode windows, beside the steps under way (StepPipe::rows_begin / rows_landed).
+    std::function<bool(std::span<RowRun>, const std::atomic<bool>* stop, std::string&)> rows_begin;
+    std::function<bool()> rows_landed;
     std::function<bool(std::string&)> land_steps;      // every step under way has landed: before experts' slots are lent
     std::function<bool(std::string&)> quiet_experts;   // the adaptive tier moves nothing any more (TierLoop::quiesce)
     std::function<void()> res_upload;                  // the residency tables to every card (AdaptTier::res_upload)
@@ -53,10 +52,10 @@ public:
     Status begin(const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx);
     int together() const;                              // prompts in one shared chunk (SAGUARO_BATCH_READS), 1: off
     Status begin(std::span<Model::ReadPart> parts);    // several rows' reads at once, by the prompt path's queue
-    bool landed() const { return !busy_ || done_.load(std::memory_order_acquire); }
+    bool landed() { return !busy_ || (lane_ ? rows_landed() : done_.load(std::memory_order_acquire)); }
     Status finish();
     bool reading() const { return busy_; }
-    // The last window's last-layer rows of a seat (StepPipe::residuals), for on_rows after window().
+    // The last window's last-layer rows of a seat (StepPipe::residuals), for on_rows after a window.
     std::function<const float*(int seat)> window_rows;
     bool loan_out() const { return lent_; }            // experts' slots hold a read's buffers: the tier keeps still
     int64_t lent_from(size_t stage) const {            // the first slot of that stage's cache a read has out; -1: none
@@ -80,7 +79,12 @@ private:
     bool sync(std::string& err);
     Status end(bool ok, std::string err);
     Status refuse(std::string err);
-    Status tail(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead);
+    // A chunk's tokens from `from` on through the windows: into runs_, all of those run, how far one came.
+    void add_run(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead);
+    void run_rows();
+    static Status ran(const RowRun& r, int64_t from);
+    // SAGUARO_FAST_LANE(_MAX): so few tokens left to read go through the windows
+    bool short_left(int64_t n) const { return n - 1 <= std::max<int64_t>(st_.fast_lane_max, st_.options->short_read); }
     strata::prefill::Prefill& stage_prefill(size_t k) { return k == 0 ? prompt.sp : st_.stages[k - 1]->sp; }
 
     LoadState& st_;
@@ -93,6 +97,7 @@ private:
         Model::ReadPart* part = nullptr;
         RowState seat;
         int64_t ahead = 0, pipe_n = 0, fed = 0;
+        bool skip = false;                             // a lane call: not in it; else: ends through the windows
         std::atomic<int64_t> done{0};
         std::atomic<int> inflight{0};
         std::atomic<bool> failed{false};
@@ -100,6 +105,9 @@ private:
         std::string err;
     };
     std::deque<Shared> shared_;
+    std::vector<RowRun> runs_;
+    bool lane_ = false;                                // the read under way goes through the windows alone
+    Model::ReadPart one_;                              // ... a single one's part
     void run_shared();
     Status end_shared();
     void take_seat(const RowState& seat, bool beside);

@@ -19,6 +19,7 @@
 #include "saguaro/model/model.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -45,6 +46,19 @@ struct RowState {
     // Moves when any device address in `stages` did: what was built over the older ones (pointer tables in device
     // memory, captured graphs) is built again.  A conversation that takes a seat over the same memory (StatePart::in_place) keeps it.
     uint64_t version = 0;
+};
+
+// `n` prompt tokens of one conversation from `pos` on through the decode windows, all kept; the last one's logits to `dst`.
+struct RowRun {
+    RowState row;
+    uint64_t conv = 0;
+    const int32_t* tokens = nullptr;
+    int64_t n = 0, pos = 0;
+    float* dst = nullptr;
+    bool on_device = false;
+    std::function<bool(int64_t at, int n, std::string&)> landed;   // cells [at, at + n) stand: before the next window lands
+    int64_t fed = 0, done = 0;
+    std::string err;
 };
 
 class StateBinding {

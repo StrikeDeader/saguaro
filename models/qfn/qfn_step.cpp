@@ -62,9 +62,9 @@ bool StepPipe::reserve(const StepShape& largest, std::string& err) {
     }
     const int per = per_window(largest.width);
     lane_windows_ = (largest.rows + per - 1) / per;
-    if (lanes() > 1 && (lanes() * lane_windows_ + 1) * kRows > s_.handoff_rows) {   // (one more: row_window's)
+    if (lanes() > 1 && (lanes() * lane_windows_ + lanes()) * kRows > s_.handoff_rows) {   // (a window a stage more: the prompts')
         err = "the hand-off holds " + std::to_string(s_.handoff_rows) + " rows, the steps need " +
-              std::to_string((lanes() * lane_windows_ + 1) * kRows);
+              std::to_string((lanes() * lane_windows_ + lanes()) * kRows);
         return false;
     }
     if (largest.width > 1)   // a drafted window's commit inputs, while the next windows run
@@ -151,53 +151,92 @@ void StepPipe::graphs_of(const RowState& row, uint64_t conv) {
     seat.hbase = -1;
 }
 
-bool StepPipe::row_window(const RowState& row, const int32_t* tokens, int n, int64_t pos, float* dst, bool on_device, std::string& err) {
-    if (n < 1 || n > kRows) {
-        err = "a window of " + std::to_string(n) + " tokens";
+bool StepPipe::rows_begin(std::span<RowRun> runs, const std::atomic<bool>* stop, std::string& err) {
+    if (!runs_.empty()) return err = "prompt rows are under way", false;
+    for (RowRun& r : runs) {
+        if (!settle(r.conv, err)) return false;
+        graphs_of(r.row, 0);
+        for (strata::core::SessionState* u : r.row.stages) u->turbo_drop = u->turbo_skip = 0;   // (a read is exact)
+    }
+    runs_ = runs;
+    runs_stop_ = stop;
+    runs_on_ = 0;
+    (void) pump(false);
+    return true;
+}
+
+bool StepPipe::rows_landed() {
+    if (runs_.empty()) return true;
+    (void) pump(false);
+    if (runs_on_ > 0) return false;
+    const bool stopped = runs_stop_ != nullptr && runs_stop_->load(std::memory_order_acquire);
+    for (const RowRun& r : runs_)
+        if (r.err.empty() && r.fed < r.n && !stopped) return false;
+    runs_ = {};
+    if (windows_.empty() && !told_quiet_) {
+        told_quiet_ = true;
+        if (quiet) quiet();
+    }
+    return true;
+}
+
+// The next windows of the runs: what is left in one when it fits, else a run after the other.
+void StepPipe::feed_runs() {
+    while (!runs_.empty() && runs_on_ < lanes() && !(runs_stop_ != nullptr && runs_stop_->load(std::memory_order_acquire))) {
+        int64_t left = 0;
+        for (const RowRun& r : runs_) left += r.err.empty() ? r.n - r.fed : 0;
+        if (left <= 0) return;
+        auto w = std::make_unique<Window>();
+        w->lane = -1;
+        w->hbase = (lanes() * lane_windows_ + runs_seq_++ % lanes()) * kRows;
+        for (size_t i = 0; i < runs_.size(); ++i) {
+            RowRun& r = runs_[i];
+            if (!r.err.empty()) continue;
+            for (; r.fed < r.n && w->S < kRows; ++r.fed, ++w->S) {
+                w->rows[w->S] = r.row.seat;
+                w->tok[w->S] = r.tokens[r.fed];
+                w->pos[w->S] = r.pos + r.fed;
+                w->cell[w->S] = (size_t) r.fed;
+                w->run[w->S] = (int) i;
+            }
+            if (w->S > 0 && left > kRows) break;
+        }
+        windows_.push_back(std::move(w));
+        ++runs_on_;
+    }
+}
+
+bool StepPipe::land_runs(Window& w, std::string& err) {
+    strata::core::Verifier& v = stage(lanes() - 1);
+    const OnDevice on(v.device());
+    const size_t row = (size_t) s_.vocab, res = (size_t) s_.residual;
+    const float* const R = v.final_R_all();
+    bool ok = true;
+    for (int t = 0, c = 0; t < w.S && ok; ++t) {
+        c = t > 0 && w.run[t] == w.run[t - 1] ? c + 1 : 0;
+        RowRun& r = runs_[(size_t) w.run[t]];
+        if (v.nonfinite_in(t) && r.err.empty()) r.err = "non-finite logits (#879) at position " + std::to_string(w.pos[t]);
+        if (r.dst != nullptr && (int64_t) w.cell[t] + 1 == r.n)
+            ok = r.on_device ? cudaMemcpyAsync(r.dst, v.device_logits(t), row * sizeof(float), cudaMemcpyDeviceToDevice, copy_) == cudaSuccess
+                             : v.copy_logits(t, r.dst);
+        if (ok && R != nullptr)
+            ok = cudaMemcpyAsync(const_cast<float*>(residuals(w.rows[t])) + (size_t) c * res, R + (size_t) t * res, res * sizeof(float),
+                                 cudaMemcpyDeviceToDevice, copy_) == cudaSuccess;
+    }
+    if (!ok || cudaStreamSynchronize(copy_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "the logits could not be copied";
         return false;
     }
-    (void) drain();   // (a failure there is its lanes')
-    if (quiet_launch && !quiet_launch(err)) return false;
-    graphs_of(row, 0);
-    for (strata::core::SessionState* u : row.stages) u->turbo_drop = u->turbo_skip = 0;   // (a read is exact)
-    int rows[kRows];
-    int64_t at[kRows];
-    for (int t = 0; t < n; ++t) rows[t] = row.seat, at[t] = pos + t;
-    const int hbase = lanes() * lane_windows_ * kRows;   // (past every lane's)
-    s_.drive->d.failed = false;
-    for (int k = 0; k < lanes(); ++k) {
-        strata::core::Verifier& v = stage(k);
-        if (!v.batch_launch_rows(rows, n, hbase, tokens, at, false, err)) return false;
-        if (s_.serving != nullptr) s_.serving->sv[(size_t) k]->wake();
-        int r = 0;
-        while ((r = v.batch_poll(pool_, pool_user_, err, s_.serving == nullptr && !bell_on_.load())) == 0) strata::exec::spin_pause();
-        if (r < 0) return false;
-        if (s_.serving != nullptr) drive_fold(*s_.serving->sv[(size_t) k]->drives[0], *s_.drive);
-        if (s_.drive->d.failed) {
-            err = s_.drive->d.fail != nullptr ? s_.drive->d.fail : "the expert pool failed";
-            return false;
-        }
+    for (int t = 0; t < w.S;) {
+        RowRun& r = runs_[(size_t) w.run[t]];
+        int n = 1;
+        while (t + n < w.S && w.run[t + n] == w.run[t]) ++n;
+        if (r.err.empty()) r.done = (int64_t) w.cell[t] + n;
+        if (r.err.empty() && r.landed && !r.landed((int64_t) w.cell[t], n, r.err) && r.err.empty()) r.err = "the drafter's rows failed";
+        t += n;
     }
-    if (ran) ran();
-    strata::core::Verifier& last = stage(lanes() - 1);
-    const OnDevice on(last.device());
-    for (int t = 0; t < n; ++t)
-        if (last.nonfinite_in(t)) {
-            err = "non-finite logits (#879) at position " + std::to_string(at[t]);
-            return false;
-        }
-    const size_t res = (size_t) s_.residual * sizeof(float);
-    bool ok = true;
-    if (const float* R = last.final_R_all(); R != nullptr)   // (the drafter's rows, as a step leaves them)
-        ok = cudaMemcpyAsync(const_cast<float*>(residuals(row.seat)), R, (size_t) n * res, cudaMemcpyDeviceToDevice, copy_) == cudaSuccess;
-    if (dst != nullptr)
-        ok = ok && (on_device ? cudaMemcpyAsync(dst, last.device_logits(n - 1), (size_t) s_.vocab * sizeof(float), cudaMemcpyDeviceToDevice,
-                                                copy_) == cudaSuccess
-                              : last.copy_logits(n - 1, dst));
-    if (ok && cudaStreamSynchronize(copy_) == cudaSuccess) return true;
-    (void) cudaGetLastError();
-    err = "the logits could not be copied";
-    return false;
+    return true;
 }
 
 bool StepPipe::commit_ran(int hbase) {
@@ -261,13 +300,14 @@ bool StepPipe::pump(bool wait) {
             continue;
         }
         if (ran) ran();
-        if (!land(*w, err)) {
+        if (!(w->lane < 0 ? land_runs(*w, err) : land(*w, err))) {
             wreck(err);
             return false;
         }
-        --lanes_[(size_t) w->lane].left;
+        --(w->lane < 0 ? runs_on_ : lanes_[(size_t) w->lane].left);
         std::erase_if(windows_, [&](const auto& x) { return x.get() == w; });
     }
+    feed_runs();
     for (int k = n - 1; k >= 0; --k) {   // a free stage takes the window that waits longest for it
         if (on_[(size_t) k] != nullptr) continue;
         const auto w = std::find_if(windows_.begin(), windows_.end(), [&](const auto& x) { return !x->on && x->stage == k; });
@@ -325,6 +365,9 @@ void StepPipe::wreck(const std::string& why) {
     std::fill(on_.begin(), on_.end(), nullptr);
     for (Lane& l : lanes_)
         if (l.left > 0) l.left = 0, l.err = why;
+    for (RowRun& r : runs_)
+        if (r.err.empty() && r.done < r.n) r.err = why;
+    runs_on_ = 0;
     s_.drive->d.failed = false;
 }
 
