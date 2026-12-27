@@ -11,7 +11,7 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
-### Saguaro 1.4.3 (unreleased)
+### Saguaro 1.4.3-rc1 (prerelease)
 
 - **Qwen4-35B-A3B and Qwen3.8-Flash-Next now run on Saguaro's model host** (`saguaro-model`), the program that serves
   Muse Glimmer and NemoChonk, on Linux with AMD cards or NVIDIA cards from Pascal on. Your config starts without a
@@ -22,13 +22,19 @@ AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
     and leave after 7 days without use.
   - Finished chats stay in RAM as long as there is room (up to 64), so the engine uses more RAM than `saguaro-qfn`; it
     gives it back when RAM gets short.
+  - New chats that share a system prompt start sooner: eight agents started together on two Tesla T4s had their first
+    token after 18 seconds instead of 47. On a Tesla P40 a new chat beside a 60,000-token read starts after 9.5 seconds
+    instead of 54.
+  - Known: 16 chats answering at once on two Tesla T4s are mostly 5 to 9 % slower than on `saguaro-qfn`, and the last of 16
+    short prompts sent together starts 2 to 3 seconds later. One or a few chats are level.
   - Known: a cancelled long prompt can take up to about 3 seconds longer to stop than before.
   - The setup and `--update` compile both programs for these models. A full compile takes about 60 % longer (on two
     10-core Xeons of 2013, 8 jobs, one card type: about 34 minutes instead of 21).
 - **Glimmer now reads pictures and video**, not on a Mac yet. The setup's default pack includes the picture file and builds the
   picture reader; each picture takes at most 4,096 tokens, and a video is read as frames (2 a second, at most 600). On a
   card with no room beside the model, other chats' memory is parked for the encode and given back, or the picture is
-  read on the CPU. A picture sent again is not encoded again (the last 64 are kept in RAM).
+  read on the CPU. A picture takes about 2 seconds on a Tesla P40, and about 13 on the CPU of a Ryzen 7 9800X3D. A picture
+  sent again is not encoded again (the last 64 are kept in RAM).
 - **Muse Glimmer can be set up on the Mac**, text only for now. A chat longer than about 25,000 tokens no longer stops
   the model there while its prompt is read: macOS ended the GPU work because the pieces of a long read kept the screen
   waiting; they are now kept short.
