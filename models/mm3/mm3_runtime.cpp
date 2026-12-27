@@ -55,15 +55,16 @@ public:
         o.kv_k = o.kv_v = kKvFmt;
         o.kv_rot = true;
         if (const char* f = ::mm3::env("MM3_PROFILE")) o.profile = f;
+        const bool windowed = in.plan == nullptr || in.plan->kv_pinned > 0;   // (this family pins K/V for a window alone)
         for (const DevicePlace& d : spec_.placement->devices) {
             if (!o.gpus.empty()) o.layer_split.push_back(d.layers.begin);
             o.gpus.push_back(d.dev);
             int64_t n = -1;
             for (size_t i = 0; i < cfg_.cache_slots.size() && i < cfg_.devices.size(); ++i)
                 if (cfg_.devices[i] == d.dev) n = cfg_.cache_slots[i];
-            o.host_slots.push_back(n);
+            o.host_slots.push_back(load_slots(n, d.cache_slots, d.cache_slot_bytes, d.read_bytes, windowed));
         }
-        o.host_gather = gather_blocks(cfg_, ctx_, shape->g.blk);
+        o.host_gather = windowed ? gather_blocks(cfg_, ctx_, shape->g.blk) : 0;
         if (in.plan != nullptr) {
             uint64_t cell = 0;
             for (const StatePart& p : spec_.state) cell += p.bytes_per_cell;
