@@ -321,13 +321,13 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
             if (at.first == 0) at.first = Impl::ms_from(t0);
         }
     }
+    step_mark("drafted", (int) reqs.size());
     if (m.trace && !reqs.empty()) {
         Impl::Told& t = m.told[std::min(beside, Impl::kTold - 1)][std::min((int) reqs.size(), Impl::kTold - 1)];
         ++t.rounds, t.bind += at.bind, t.launch += at.launch, t.first += at.first, t.all += Impl::ms_from(t0), t.pump += at.pump;
         t.pump_max = std::max(t.pump_max, at.pump_max), t.keep += m.keep_ms, t.idle += m.idle_ms;
         m.keep_ms = m.idle_ms = 0;
     }
-    step_mark("drafted", (int) reqs.size());
     return {};
 }
 

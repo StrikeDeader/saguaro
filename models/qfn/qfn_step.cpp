@@ -124,6 +124,7 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
     }
     if (windows_.empty() && told_.windows > 0 && std::chrono::steady_clock::now() - told_.last > std::chrono::milliseconds(700)) timing_line();
     if (step_begins && !step_begins(err)) return false;
+    verdict_ = -1;
     l.rows.assign((size_t) R, {});
     l.hbases.clear();
     l.err.clear();
@@ -348,12 +349,17 @@ bool StepPipe::pump(bool wait) {
             wreck(err);
             return false;
         }
-        --(w->lane < 0 ? runs_on_ : lanes_[(size_t) w->lane].left);
+        if (--(w->lane < 0 ? runs_on_ : lanes_[(size_t) w->lane].left) == 0 && w->lane >= 0 && n > 1)
+            verdict_ = w->lane, verdict_at_ = std::chrono::steady_clock::now();
         std::erase_if(windows_, [&](const auto& x) { return x.get() == w; });
     }
     feed_runs();
     for (int k = n - 1; k >= 0; --k) {   // a free stage takes the window that waits longest for it
         if (on_[(size_t) k] != nullptr) continue;
+        if (k == n - 1 && verdict_ >= 0) {
+            if (std::chrono::steady_clock::now() - verdict_at_ < std::chrono::milliseconds(3)) continue;
+            verdict_ = -1;
+        }
         const auto w = std::find_if(windows_.begin(), windows_.end(), [&](const auto& x) { return !x->on && x->stage == k; });
         if (w != windows_.end() && !launch(**w)) return false;
     }
