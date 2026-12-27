@@ -2920,7 +2920,7 @@ sm::Status GlimmerModel::read_begin(const sm::SeqView& row, std::span<const int3
 }
 
 // (matrices in host memory: the narrow walk, which says nothing)
-int64_t GlimmerModel::progress() const { return p_->reads_beside() ? p_->read_said.load() : -1; }
+int64_t GlimmerModel::progress() const { return p_->read_rows > 0 ? p_->read_said.load() : -1; }   // (every wide read says so, beside steps or not)
 bool GlimmerModel::read_landed() { return !p_->reading || p_->read_pump(false); }
 
 sm::Status GlimmerModel::read_finish() {
