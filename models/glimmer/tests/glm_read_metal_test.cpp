@@ -153,16 +153,20 @@ static void slices(int64_t pos0, int64_t m, int fmt) {
     const auto want = a.read<uint32_t>();
     size_t bad = 0;
     uint64_t most = 0;
+    gpu::Stream s;   // a new one has measured nothing: it starts with a slow GPU's short slices
+    must(gpu::stream_create(&s, 0));
     for (int rep = 0; rep < 6; ++rep) {   // the slices' size follows the measured time: other cuts each time
         must(gpu::memset_device(b.p, 0xEE, b.n));
         const uint64_t before = gpu::metal::stats().dispatches;
-        gk::glm_read_attn(kv, q.f(), b.f(), pos0, m, kHeads, kKv, kHd, 0, nullptr);
+        gk::glm_read_attn(kv, q.f(), b.f(), pos0, m, kHeads, kKv, kHd, 0, s);
+        must(gpu::stream_synchronize(s));
         most = std::max(most, gpu::metal::stats().dispatches - before);
         const auto got = b.read<uint32_t>();
         for (size_t i = 0; i < want.size(); ++i) bad += got[i] != want[i];
     }
     report(bad == 0, "slices " + std::to_string(pos0) + " + " + std::to_string(m) + " (up to " + std::to_string(most) + "): bits that differ", (double) bad, 0);
-    if (m >= 256) report(most > 1, "  more than one slice", (double) most, 1);
+    must(gpu::stream_destroy(s));
+    report(most > 1, "  more than one slice", (double) most, 1);
 }
 
 static std::vector<uint32_t> weights(int64_t in, int64_t out) {
