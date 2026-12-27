@@ -187,6 +187,7 @@ inline std::vector<sm::StatePart> state_parts(const Geometry& geo) {
         p.fixed_bytes = 0;
         p.layers = sm::LayerRange{0, (int) g.n_layers};
         p.blocks = blocks;
+        p.unit = (int) g.idx_block;   // (a K/V page is one indexer block: [page][kv_head][cell][value], qsa.hpp)
         out.push_back(p);
     };
     auto fixed = [&](const char* name, uint64_t bytes) {

@@ -107,6 +107,9 @@ struct StatePart {
     // b x region cells x that (a family's block-major layout, e.g. one run per (layer, K/V side)). 1: the region
     // is one position-major run. The runtime grows, windows, parks and saves a region run by run.
     int blocks = 1;
+    // The cells whose bytes lie together in a run, moved only whole (a page of several heads: QFN's K/V pages, one
+    // pooled key a block of cells); a region then also holds one unit past the last position. 1: every cell alone.
+    int unit = 1;
 };
 
 // ---- the family's placement report (ARCH 6: the family places its stages on the cards the host names, from
