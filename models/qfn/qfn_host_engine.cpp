@@ -154,6 +154,7 @@ public:
             pipe_.quiet_launch = [this](std::string& e) { return tier_->before_window(e); };
             pipe_.ran = [this] { tier_->window_ran(); };
             if (serving_.sv.empty()) pipe_.quiet = [this] { tier_->round(); };
+            pipe_.told_more = [this] { return tier_->told(); };
         }
         if (!draft_init(err) || !read_init(err)) return false;
         pipe_.step_begins = [this](std::string& e) {

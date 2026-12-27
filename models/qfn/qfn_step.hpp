@@ -85,6 +85,7 @@ public:
     // Around the windows (the adaptive expert tier): `quiet_launch` before a window that starts with none under way,
     // `ran` after each, `quiet` when the last one has ended.  `step_begins`: at the start of every step (a read's loan).
     std::function<bool(std::string&)> quiet_launch, step_begins;
+    std::function<std::string()> told_more;   // the timing line's end
     std::function<void()> ran, quiet;
     // A step's row keeps `tokens`, from cell row.pos on; its residuals() stand (the drafter's catch-up).
     std::function<void(const SeqView& row, int seat, std::span<const int32_t> tokens)> kept;

@@ -1,5 +1,6 @@
 // models/qfn/qfn_tier.cpp - see qfn_tier.hpp.
 #include "qfn_tier.hpp"
+#include "qfn_faults.hpp"
 #include "saguaro_qfn/core/capture_lock.hpp"
 
 #include "saguaro_qfn/core/device.hpp"
@@ -680,19 +681,31 @@ bool TierLoop::before_window(std::string& err) {
 }
 
 void TierLoop::window_ran() {
+    ++ran_;
     if (tier.aflipped) tier.apply_pending(true);   // 0.1.43: every layer's copies were waited for in the window; the bookkeeping now
 }
 
 void TierLoop::round() {
     const strata::config::Options& o = *st_.options;
-    if (!st_.drive->d.usage.empty() && ((rounds_ + 1) % o.adapt_iv(rounds_)) == 0)
+    // (a step may be several windows: every one counts, as saguaro-qfn's)
+    if (!st_.drive->d.usage.empty() && !thr_.joinable() && round_due(seen_, ran_, o.adapt_iv(seen_)))
         thr_ = std::thread([this] {
             strata::platform::name_this_thread("saguaro-adapt");
             strata::aux_cpus::pin_current_thread();
             ok_ = tier.adapt();
+            ++rounds_;
+            swaps_ = tier.adapt_nswaps;
         });
-    ++rounds_;
+    seen_ += ran_;
+    ran_ = 0;
     tier.pcie_auto_step(pcie_frac_);
+}
+
+std::string TierLoop::told() {
+    const int64_t r = rounds_, s = swaps_;
+    const std::string line = "; adaptive tier: " + std::to_string(r - told_rounds_) + " rounds, " + std::to_string(s - told_swaps_) + " experts swapped in";
+    told_rounds_ = r, told_swaps_ = s;
+    return line;
 }
 
 void TierLoop::save_profile(const char* why) {

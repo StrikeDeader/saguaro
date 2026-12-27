@@ -8,6 +8,7 @@
 #include "saguaro_qfn/kernels/cpu/expert_layout.hpp"
 #include "saguaro_qfn/platform/pcie_probe.hpp"   // PcieAuto
 
+#include <atomic>
 #include <cuda_runtime.h>
 
 #include <functional>
@@ -177,7 +178,8 @@ public:
     bool init();
     bool before_window(std::string& err);    // before a window: the tables are as it will read them
     void window_ran();                       // it has run
-    void round();                            // a decode window: a due round starts on its own thread
+    void round();                            // no window is under way: a due round starts on its own thread
+    std::string told();                      // the rounds and swaps since the last call
     bool join();                             // ... and has ended; false: a copy failed
     // Nothing of the tier moves on the cards any more: before a slot is given to something else.
     bool quiesce();
@@ -189,7 +191,9 @@ private:
     saguaro::model::qfn::LoadState& st_;
     std::thread thr_;
     bool ok_ = true;
-    int64_t rounds_ = 0;
+    int64_t seen_ = 0, ran_ = 0;             // decode windows counted, and those since the last round()
+    std::atomic<int64_t> rounds_{0}, swaps_{0};
+    int64_t told_rounds_ = 0, told_swaps_ = 0;
     double pcie_frac_ = 0.0;
 };
 

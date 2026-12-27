@@ -99,8 +99,9 @@ void StepPipe::timing_line() {
     const double n = (double) told_.windows, vram = (double) (d.cache_hits - told_.vram), pcie = (double) (d.offload_entries - told_.pcie),
                  cpu = (double) (d.multi_entries - told_.cpu), all = std::max(vram + pcie + cpu, 1.0);
     if (told_.windows >= 8)
-        std::fprintf(stderr, "[host] qfn: %lld windows of %.2f rows, %.1f ms launch to picks; routed entries: VRAM %.1f%%, PCIe %.1f%%, CPU %.1f%%\n",
-                     (long long) told_.windows, (double) told_.rows / n, told_.ms / n, 100 * vram / all, 100 * pcie / all, 100 * cpu / all);
+        std::fprintf(stderr, "[host] qfn: %lld windows of %.2f rows, %.1f ms launch to picks; routed entries: VRAM %.1f%%, PCIe %.1f%%, CPU %.1f%%%s\n",
+                     (long long) told_.windows, (double) told_.rows / n, told_.ms / n, 100 * vram / all, 100 * pcie / all, 100 * cpu / all,
+                     (told_more ? told_more() : std::string()).c_str());
     told_ = {0, 0, (int64_t) d.cache_hits, (int64_t) d.offload_entries, (int64_t) d.multi_entries, 0, told_.last};
 }
 
