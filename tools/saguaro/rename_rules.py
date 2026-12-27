@@ -561,9 +561,10 @@ EXC_TEXT = [
     # does it.  Kept, reported by --check.  One-line reason per entry
     ("models/qfn/qfn_spec.hpp", re.compile(r"strata::")),                # the engine's real strata::core::ModelGeometry / strata::GgufFile / strata::model_family (family_layout.hpp, geometry.hpp, gguf_reader.hpp, model_family.hpp)
     ("models/qfn/tests/qfn_spec_test.cpp", re.compile(r"strata::")),     # checks the engine's real strata::core::qwen4_35b_a3b / ModelGeometry shapes against the declaration
-    ("models/qfn/qfn_engine.cpp", re.compile(r"strata::")),              # the engine's own load half (main()'s, moved word for word): namespace strata is QFN's
+    ("models/qfn/qfn_engine.cpp", re.compile(r"strata::|STRATA_(?:VERSION|APR|ROUTE_WIN)\b")),   # the engine's own load half (main()'s, moved word for word): its namespace, its version macro, two comments
     ("models/qfn/qfn_engine.hpp", re.compile(r"strata::")),              # ... and its state
     ("models/qfn/qfn_host_engine.cpp", re.compile(r"strata::")),         # the engine behind the model host: CudaStep / Verifier / ExpertDispatch
+    ("tools/qfn_host_move_proof.py", re.compile(r"strata::")),           # quotes the engine's lines the proof compares
 ]
 # (the header folders' own rename, rename_folders.py: an exception for a header holds at its new place too)
 EXC_TEXT += [("include/saguaro/" + p[len("include/maya/"):], rx) for p, rx in EXC_TEXT if p.startswith("include/maya/")]
