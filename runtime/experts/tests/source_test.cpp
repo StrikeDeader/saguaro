@@ -562,7 +562,13 @@ static void busy(const ExpertLayout& x) {
 }
 
 int main() {
-    const std::string dir = EXPERTS_TEST_DIR;
+    // Each run gets its own folder below EXPERTS_TEST_DIR and removes it at the end: two runs at once from one
+    // build no longer destroy each other's files (PLAN-experts-tier-review-143 step 6).  The clock's nanoseconds
+    // plus this process's counter name the folder; a collision would need two runs in the same nanosecond.
+    static std::atomic<uint64_t> runs{0};
+    const std::string dir = std::string(EXPERTS_TEST_DIR) + "/run-" +
+                            std::to_string((uint64_t) std::chrono::steady_clock::now().time_since_epoch().count()) +
+                            "-" + std::to_string(++runs);
     const ExpertLayout x = make(dir);
     layout_checks(x);
     needs(x);
