@@ -73,7 +73,7 @@ struct ArchFamily {
     const char* family;
 };
 constexpr ArchFamily kArchFamily[] = {{"nemochonk", "nemochonk"}, {"muse-glimmer", "glimmer"},
-                                      {"qwen4exp", "qfn"}, {"bailingmoe3", "ling"}};
+                                      {"qwen4exp", "qfn"}};
 
 // The host's RAM, bytes (the machine's facts): sysconf's product on POSIX, GlobalMemoryStatusEx on Windows -
 // the same figure engines/qfn's total_physical_memory reads.
