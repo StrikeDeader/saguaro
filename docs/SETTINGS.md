@@ -2426,14 +2426,18 @@ models use the same config either way.
 
 | `SAGUARO_QFN_HOST` | What serves the config |
 | --- | --- |
-| not set (the default) | Linux with NVIDIA or AMD cards: Saguaro's model host, `saguaro-model`, when it was built with the QFN engine (the setup and `--update` build it so, beside `saguaro-qfn`). A config with an option the model host does not have starts on `saguaro-qfn`, and the start names that option. A Mac, Windows, and an NVIDIA card below compute capability 6.1: `saguaro-qfn` |
+| not set (the default) | Linux with NVIDIA or AMD cards: Saguaro's model host, `saguaro-model`, when it was built with the QFN engine (the setup and `--update` build it so, beside `saguaro-qfn`). A config with an option the model host does not have starts on `saguaro-qfn`, and the start names that option: `--kv` other than `int8`, no `--expert-profile`, `SAGUARO_IDX_FP16`, `SAGUARO_REPEATABLE`. A Mac, Windows, and an NVIDIA card below compute capability 6.1: `saguaro-qfn` |
 | `0` | `saguaro-qfn`, as before 1.4.3 |
 | `1` | the model host; a config it cannot serve does not start, and the message says why. A Mac: `saguaro-qfn`. Windows: the setup does not build the model host with the QFN engine |
 
 If a start on the model host fails, `"SAGUARO_QFN_HOST": "0"` in the config's `"env"` starts the same config on
 `saguaro-qfn`. Each program keeps its saved chats in a folder of its own (the model host's is `host` in the session
-folder) and never reads the other's: after a change of program a chat is read once more from its text. The engine's
-options below apply to both; the start line names those the model host handles in its own way.
+folder) and never reads the other's: after a change of program a chat is read once more from its text. On the model host
+the files `saguaro-qfn` left count to `--session-dir-gib`, leave first when room is needed, and leave after
+`--session-dir-days` (7) without use. The engine's options below apply to both; the start names those the model host
+handles in its own way, and in a line of its own the `SAGUARO_*` settings that have no effect there.
+Of the saved-chat settings the model host takes `SAGUARO_TURN_SAVE`, `_DELAY_S`, `_MIN_TOKENS`, `_QUIET` and
+`SAGUARO_EXIT_SAVE`.
 
 **Long contexts.** The setup offers the contexts up to the model's trained 262144, and past it in whole 64K steps to
 1048576 - 512K and 1M - which run on the elastic YaRN: the config carries `--rope-scaling yarn` with

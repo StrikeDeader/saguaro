@@ -73,6 +73,8 @@ def host_args(cfg: dict) -> list[str]:
                       ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay"), ("idle_give_s", "--idle-give"),
                       ("kv_window", "--kv-window"), ("prompt_cache_root", "--prompt-cache-root"),
                       ("decode_share", "--decode-share"), ("session_keep_free_gb", "--session-keep-free-gb"),
+                      ("session_gib", "--session-gib"), ("session_old", "--session-old"), ("session_old_days", "--session-old-days"),
+                      ("save_min_tokens", "--save-min-tokens"),
                       ("pick", "--pick"), ("kv", "--kv")):
         if cfg.get(key) is not None:
             args += [flag, str(cfg[key])]
@@ -80,13 +82,18 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--copies", str(int(cfg["copy_count"]))]
     if cfg.get("draft_fixed"):         # every step verifies all drafts (absent: the width follows acceptance and cost)
         args.append("--draft-fixed")
+    if cfg.get("save_quiet"):
+        args.append("--save-quiet")
+    if cfg.get("exit_save") is False:
+        args.append("--no-exit-save")
     if cfg.get("root_doc"):            # a request's named shared-document cut is a root (absent: off)
         args.append("--root-doc")
     return args
 
 
 NEW_FLAGS = {"--root-token": 1, "--prompt-cache-root": 1, "--decode-share": 1, "--session-keep-free-gb": 1, "--pick": 1,
-             "--kv": 1, "--idle-give": 1,
+             "--kv": 1, "--idle-give": 1, "--session-gib": 1, "--session-old": 1, "--session-old-days": 1,
+             "--save-min-tokens": 1, "--save-quiet": 0, "--no-exit-save": 0,
              "--draft-fixed": 0, "--root-doc": 0, "--vision-exe": 1}   # (flags since 1.4.1 -> how many values)
 
 

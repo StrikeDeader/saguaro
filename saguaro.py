@@ -5156,7 +5156,7 @@ def plan_engine(exe: Path, cfg: dict, cfg_path: Path, folder) -> tuple:
         out, _ = qfn_host.served(cfg, lambda: QE.engine_args(cfg), folder)
     if out is cfg:
         return exe, cfg, cfg_path
-    out.pop("host_notes", None)
+    out.pop("host_notes", None), out.pop("host_ignored", None)
     file = Path(folder) / "plan.json"
     file.write_text(json.dumps(out), encoding="utf-8")
     return Path(out["exe"]), out, file

@@ -13288,6 +13288,9 @@ def main() -> int:
             way_back = qfn_host.WAY_BACK
             print("[saguaro] the model host (saguaro-model) serves this Qwen config; its own way: "
                   + "; ".join(cfg.pop("host_notes")), flush=True)
+            if unused := cfg.pop("host_ignored"):
+                print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
+            atexit.register(Path(cfg["env"][qfn_host.FILE]).unlink, True)
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")

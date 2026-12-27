@@ -2,6 +2,8 @@
 import io
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -129,6 +131,67 @@ class QfnHost(unittest.TestCase):
             out, _ = self.convert(config(), args)
             self.assertEqual(out["session_dir"], str(old / "host"))        # (a folder of its own: never misread)
             self.assertEqual((old / "chat.sess").read_bytes(), b"saguaro-qfn's own")
+
+    def test_the_saved_chats_settings(self):
+        out, _ = self.convert(config())
+        self.assertEqual([out.get(k) for k in ("session_gib", "session_old", "session_old_days", "save_delay", "exit_save")],
+                         [64, "/v/sessions", 7, None, None])
+        for args, env, want in (
+                (["--session-dir-gib", "auto"], {}, {"session_gib": None}),
+                (["--session-dir-gib", "20", "--session-dir-days", "3"], {}, {"session_gib": 20, "session_old_days": 3}),
+                (["--session-dir-gib", "0"], {}, {"session_dir": None, "session_old": None}),
+                ([], {"SAGUARO_TURN_SAVE": "0"}, {"save_delay": -1.0}),
+                ([], {"SAGUARO_TURN_SAVE": "1", "SAGUARO_TURN_SAVE_DELAY_S": "30"}, {"save_delay": 30.0}),
+                (["--session-dir-delay", "5"], {"SAGUARO_TURN_SAVE_DELAY_S": "30"}, {"save_delay": 5.0}),
+                ([], {"SAGUARO_TURN_SAVE_MIN_TOKENS": "4000", "SAGUARO_TURN_SAVE_QUIET": "1", "SAGUARO_EXIT_SAVE": "0"},
+                 {"save_min_tokens": 4000, "save_quiet": True, "exit_save": False})):
+            out, _ = self.convert(config(env=env), ARGS + args)
+            self.assertEqual({k: out.get(k) for k in want}, want)
+            self.assertEqual(out["host_ignored"], [])
+        line = model_host.host_args(out)
+        self.assertEqual(line[line.index("--save-min-tokens") + 1], "4000")
+        self.assertTrue({"--save-quiet", "--no-exit-save", "--session-gib", "--session-old"} <= set(line))
+
+    def test_settings_only_the_old_loop_reads_are_named(self):
+        out, _ = self.convert(config(env={"SAGUARO_SLOT_SOLO": "1", "SAGUARO_WATCHDOG_S": "60", "SAGUARO_SLOT_ADMIT": "1"}))
+        self.assertEqual(out["host_ignored"], ["SAGUARO_SLOT_SOLO", "SAGUARO_WATCHDOG_S"])
+        # every name saguaro-qfn's loop alone reads is on the list, or the host has its own way or its own option for it
+        root = Path(__file__).resolve().parents[1]
+        lit = re.compile(r'getenv\("(SAGUARO_[A-Z0-9_]+)"\)')
+        read = lambda fs: {k for f in fs for k in lit.findall(f.read_text(encoding="utf-8", errors="replace"))}  # noqa: E731
+        gen = root / "engines/qfn/src/program/generate.cpp"
+        code = [f for d in ("engines/qfn/src", "engines/qfn/include", "models/qfn", "runtime", "app/model_host", "include")
+                for f in (root / d).rglob("*") if f.suffix in (".cpp", ".hpp", ".cu", ".cuh", ".inl") and f != gen and "test" not in f.name]
+        converter = (root / "serve/qfn_host.py").read_text(encoding="utf-8")
+        alone = {k for k in read([gen]) - read(code) if "_TEST_" not in k and "_METAL_" not in k and f'"{k}"' not in converter}
+        self.assertEqual(sorted(alone - qfn_host.IGNORED_ENV), [])
+
+    def test_a_config_only_saguaro_qfn_can_load(self):
+        def without(k):
+            i = ARGS.index(k)
+            return ARGS[:i] + ARGS[i + 2:]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(sys, "platform", "linux"):
+            cfg = self.install(d)
+            for args, env, word in ((ARGS + ["--kv", "fp16"], {}, "--kv"), (without("--kv"), {}, "--kv"),
+                                    (without("--expert-profile"), {}, "--expert-profile"), (without("--pack"), {}, "--pack"),
+                                    (ARGS, {"SAGUARO_IDX_FP16": "1"}, "SAGUARO_IDX_FP16")):
+                mine = {**cfg, "env": env}
+                out, why = qfn_host.served(mine, args, d)
+                self.assertIs(out, mine)
+                self.assertIn(word, why)
+            out, why = qfn_host.served(cfg, ARGS + ["--kv-resident", "auto", "--max-context", "auto"], d)
+            self.assertEqual((why, out.get("kv_window"), out.get("max_context")), ("", None, None))
+
+    @unittest.skipIf(os.name != "posix", "file modes")
+    def test_the_load_s_file_is_private_and_does_not_stay(self):
+        with tempfile.TemporaryDirectory() as d:
+            gone = subprocess.Popen(["true"])
+            gone.wait()
+            for name in (f"Q-{gone.pid}.json", "Q-1.json", "other.json"):
+                (Path(d) / name).write_text("{}")
+            file = Path(qfn_host.to_host(config(settings={"api_key": "x"}), ARGS, d)["env"][qfn_host.FILE])
+            self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()), sorted([file.name, "Q-1.json", "other.json"]))
 
     def test_the_cards(self):
         for gpu, split, want in ((2, "auto", [2]), ("0,2", "auto", [0, 2]), ([1, 3], "9", [1, 3]), (None, "9,18", [0, 1, 2]), (None, None, [0])):
