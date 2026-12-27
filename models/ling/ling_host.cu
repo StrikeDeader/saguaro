@@ -107,7 +107,7 @@ public:
         }
     }
 
-    // (a stop ends a read of several cards between blocks; a client's cancel is seen between read calls, by the host)
+    // (a stop, or the chat's own cancel, ends a read of several cards between blocks)
     void set_stop_flag(const std::atomic<bool>* flag) override {
         stop_ = flag;
         if (engine_) engine_->host_stop(flag);

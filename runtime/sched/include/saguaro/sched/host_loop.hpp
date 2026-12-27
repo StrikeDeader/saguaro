@@ -392,8 +392,9 @@ private:
     bool enc_quit_ = false;
     uint64_t enc_n_ = 0;          // the answer files' counter (the unique names)
 
-    std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, prefill pieces see it
+    std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, or the cancel of the chat being read; prefill pieces see it
     mutable std::mutex mu_;
+    int read_slot_ = -1;              // the slot whose read is under way (-1: none)
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;
     struct Move {

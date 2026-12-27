@@ -248,6 +248,7 @@ void HostLoop::cancel(int slot) {
     {
         std::lock_guard lk(mu_);
         in_cancel_.emplace_back(slot, ++seq_);
+        if (slot == read_slot_) stop_.store(true);   // (its read under way ends at the family's next piece)
     }
     cv_.notify_one();
 }
@@ -269,9 +270,9 @@ void HostLoop::take_in(std::string file) {
 }
 
 void HostLoop::quit() {
-    stop_.store(true);   // (a read piece under way sees it at its end; drain() cancels every row at the next step)
     {
         std::lock_guard lk(mu_);
+        stop_.store(true);   // (a read piece under way sees it at its end; drain() cancels every row at the next step)
         quit_ = true;
     }
     cv_.notify_one();
@@ -849,6 +850,13 @@ bool HostLoop::read_one(Row& r) {
     c.ctx.logits = pos + n == total ? &c.logits : nullptr;
     c.ctx.pictures = r.pic_rows;   // (the rows that take the place of the image tokens' embeddings)
     const std::span<const int32_t> chunk(r.req.prompt.data() + pos, (size_t) n);
+    {   // from here on the stop flag is this read's: a quit, or this chat's cancel (one may be waiting already)
+        std::lock_guard lk(mu_);
+        read_slot_ = r.req.slot;
+        stop_.store(quit_ || std::any_of(in_cancel_.begin(), in_cancel_.end(), [&](const auto& x) {
+            return x.first == r.req.slot && x.second > r.req.seq;
+        }));
+    }
     if (reads_beside() && decoding()) {
         c.ctx.decode_share = cfg_.decode_share;
         if (const model::Status st = m_.read_begin(c.view, chunk, c.ctx); !st.ok) return read_ended(st);
@@ -869,6 +877,11 @@ bool HostLoop::read_ended(model::Status st) {
     const int64_t n = st.stopped ? std::clamp<int64_t>(st.done, 0, reading_.n) : reading_.n;
     const bool last = pos + n == total;
     reading_.row = nullptr;
+    {
+        std::lock_guard lk(mu_);
+        read_slot_ = -1;
+        if (!quit_) stop_.store(false);
+    }
     r.t_read = Clock::now();
     ++stats_.prefill_calls;
     stats_.prefill_tokens += (uint64_t) n;

@@ -1728,6 +1728,48 @@ void quit_between_pieces_case(bool device) {
     CHECK(ev2.s[0].reused == 7);   // the one piece the stop kept
 }
 
+// A chat cancelled inside a read call ends it at the family's next piece; what it read stands, and the next chat's read
+// runs to its end.
+void cancel_between_pieces_case(bool device) {
+    g_seat = device ? "device seat, cancel between read pieces" : "host seat, cancel between read pieces";
+    auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+    const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+    PieceModel model(toy::make(sm::ModelConfig{}));
+    model.bind({});
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = toy::kContext;
+    sc.resident = 4, sc.keep = 64;
+    for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+    conv::Store store(spec, *mem, sc);
+    Rec ev;
+    sched::HostConfig hc;
+    hc.rows = 1, hc.max_draft = 0, hc.chunk = 28, hc.stuck_ms = 60, hc.retry_ms = 5;
+    hc.head_dev = mem->device_backed() ? 0 : -1;
+    sched::HostLoop loop(model, spec, store, *mem, hc, ev);
+    auto ask = [&](int slot, int seed) {
+        sched::Submit s;
+        s.slot = slot, s.prompt = prompt_of(seed, 40), s.max_new = 5, s.params.greedy = true;
+        loop.submit(std::move(s));
+    };
+    std::thread t([&] { loop.run(); });
+    ask(0, 1);
+    for (int i = 0; i < 5000 && !model.entered.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(model.entered.load());
+    loop.cancel(3);   // (another slot's: nothing stops)
+    CHECK(!model.stop_flag->load());
+    loop.cancel(0);
+    CHECK(model.stop_flag->load());
+    ask(1, 2);
+    model.release.store(true);
+    for (int i = 0; i < 5000 && !loop.idle(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    loop.quit();
+    t.join();
+    CHECK(ev.s[0].finish == "cancel" && ev.s[0].toks.empty());
+    CHECK(ev.s[1].finish == "length" && ev.s[1].toks.size() == 5);
+    CHECK(model.pieces == 1 + 6);   // (one of the first chat's four; 28 + 12 tokens in sevens for the second)
+}
+
 // ---- logprobs (host-logprobs-142): every written token's row -------------------------------------------------
 
 // The row the loop owes for a written token: the toy's own logits at the toy's state after every token before
@@ -2247,6 +2289,8 @@ int main() {
     quit_cases(true);
     quit_between_pieces_case(false);
     quit_between_pieces_case(true);
+    cancel_between_pieces_case(false);
+    cancel_between_pieces_case(true);
     quit_beside_read_case(false);
     quit_beside_read_case(true);
     for (const bool d : {false, true}) window_where_case(d, false), window_where_case(d, true);
