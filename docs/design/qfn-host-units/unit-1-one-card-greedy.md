@@ -78,7 +78,9 @@ What is missing before the switch can be more than a test:
    the engine's load can disagree.
 3. A failed load inside `QfnEngine::load()` still prints its reason itself; `Status` carries the code and, where the load
    kept it, the text. A bad argument ends the process (`exit(2)`, as in `saguaro-qfn`).
-4. The adaptive expert tier and `--turbo` stand still: the first fill from the expert profile stays.
+4. `ModelConfig` does not say which config the host was started with, hence `SAGUARO_QFN_HOST_CONFIG`. With a field
+   for the host's `--settings-file` that switch can go.
+5. The adaptive expert tier and `--turbo` stand still: the first fill from the expert profile stays.
 
 ## Explicitly not this unit
 
