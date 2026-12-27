@@ -658,8 +658,8 @@ private:
                 any = true;
                 const std::string path = conv_path(o_.dir, w.hist);
                 std::error_code ec;
-                if (std::filesystem::exists(path + ".tmp", ec)) tmp_on += folder_.bytes_of(path + ".tmp");
-                else if (std::filesystem::exists(path, ec)) landed = true;
+                tmp_on += folder_.bytes_of(path + ".tmp");
+                if (std::filesystem::exists(path, ec)) landed = true;   // (looked for last: no gap for a rename between)
             }
         const uint64_t kept_after = p.kept >= tmp_on ? p.kept - tmp_on : 0;
         const bool can_help = any && need <= p.cap && (landed || kept_after <= p.cap - need);
