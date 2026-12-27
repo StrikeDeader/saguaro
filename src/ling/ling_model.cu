@@ -9,6 +9,7 @@
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_parity.hpp"
+#include "ling_slot_restore.hpp"
 #include "ling_sys.hpp"
 #include "ling_vmm.hpp"
 #include "saguaro/platform/give_back.hpp"
@@ -5633,6 +5634,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
     // Restore the 1-2 borrowed tail layers (warming them directly from pf_counts if cache_warm is enabled)
     if (borrow_bytes > 0) {
         const auto t_r0 = std::chrono::steady_clock::now();
+        std::string restore_err;   // (a failed read: the slot stays free, the request ends below with this)
         for (int il = c.n_dense_lead; il < c.n_layers; ++il) {
             if (!layer_borrowed[(size_t) il]) continue;
             Layer& l = layers_[(size_t) il];
@@ -5661,22 +5663,23 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
             }
             l.h_slot.assign((size_t) NE, -1);
             l.h_owner.assign((size_t) l.n_res, -1);
-            for (int sl = 0; sl < l.n_res; ++sl) {
-                const int e = pick[(size_t) sl];
-                l.h_slot[(size_t) e] = sl;
-                l.h_owner[(size_t) sl] = e;
-                if (l.host_blobs != nullptr) {
-                    CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, l.host_blobs + (size_t) e * l.blob, l.blob,
-                                       cudaMemcpyHostToDevice, gp.s_copy));
-                } else {
-                    std::vector<uint8_t> tmp(l.blob);
-                    if (read_expert_blob(l, e, tmp.data())) {
-                        CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, tmp.data(), l.blob,
-                                           cudaMemcpyHostToDevice, gp.s_copy));
-                        CK(cudaStreamSynchronize(gp.s_copy));
-                    }
-                }
-            }
+            // A slot counts as an expert only after its bytes were read (ling_slot_restore.hpp): the
+            // prompt path wrote the macro buffers over this layer's slots, and a failed drive read
+            // must leave the slot free - the expert a miss reads from its copy again - not resident
+            // over the prompt's rows.  The run decides every slot before the request ends below.
+            std::vector<uint8_t> tmp(l.host_blobs != nullptr ? 0 : (size_t) l.blob);
+            const ling::slot_restore::Result rr = ling::slot_restore::restore(
+                l.n_res, 0, pick, l.h_slot, l.h_owner,
+                [&](int, int e) { return l.host_blobs != nullptr || read_expert_blob(l, e, tmp.data()); },
+                [&](int sl, int e) {
+                    const uint8_t* src = l.host_blobs != nullptr ? l.host_blobs + (size_t) e * l.blob : tmp.data();
+                    CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, src, l.blob, cudaMemcpyHostToDevice,
+                                       gp.s_copy));
+                    if (l.host_blobs == nullptr) CK(cudaStreamSynchronize(gp.s_copy));
+                });
+            if (rr.failed > 0 && restore_err.empty())
+                restore_err = "layer " + std::to_string(il) + " expert " + std::to_string(rr.first_e) +
+                              " read failed at the tail restore";
             l.h_score.assign((size_t) NE, 0.0f);
             if (max_c > 0) {
                 const float norm = 4.0f / (float) max_c;
@@ -5695,6 +5698,11 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
             CK(cudaStreamSynchronize(gp.s_copy));
         }
         last_warm_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_r0).count();
+        // (the maps above already say which slots stayed free: the request ends with the error, the
+        //  next one reads those experts again from their miss - PLAN-ling-prompt-slot-143)
+        if (!restore_err.empty())
+            throw std::runtime_error("ling prefill: " + restore_err +
+                                     " - the slot stays free; the next request reads the expert again");
     }
     if (stop_flag != nullptr && stop_flag->load(std::memory_order_relaxed)) {
         return nullptr;
@@ -6579,6 +6587,7 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
         Layer* l;
         std::vector<int> owners;
         int sl_first;
+        int il = -1;
     };
     std::vector<RestoreLayer> to_restore;
 
@@ -6595,7 +6604,7 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
                 break;
             }
             const int sl_first = l.vram_pool_off >= cut ? 0 : (int) ((cut - l.vram_pool_off) / l.blob);
-            RestoreLayer rl{&l, std::vector<int>((size_t) l.n_res, -1), sl_first};
+            RestoreLayer rl{&l, std::vector<int>((size_t) l.n_res, -1), sl_first, il};
             CK(cudaMemcpyAsync(rl.owners.data(), l.fl.owner, (size_t) l.n_res * sizeof(int), cudaMemcpyDeviceToHost, g0.s));
             to_restore.push_back(std::move(rl));
         }
@@ -6613,26 +6622,44 @@ bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<
     // Restore every borrowed resident expert slot from host_blobs before any subsequent prefill/decode
     if (lent != nullptr && !to_restore.empty()) {
         set_dev(g0.dev);
-        for (const auto& rl : to_restore) {
+        std::string rerr;   // (a failed read: its slot stays free, the request ends below with this)
+        for (auto& rl : to_restore) {
             Layer& l = *rl.l;
-            for (int sl = rl.sl_first; sl < l.n_res; ++sl) {
-                const int e = rl.owners[(size_t) sl];
-                if (e >= 0 && e < c_.n_expert) {
-                    if (l.host_blobs != nullptr) {
-                        CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, l.host_blobs + (size_t) e * l.blob, l.blob,
-                                           cudaMemcpyHostToDevice, g0.s));
-                    } else {
-                        std::vector<uint8_t> tmp(l.blob);
-                        if (read_expert_blob(l, e, tmp.data())) {
-                            CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, tmp.data(), l.blob,
-                                               cudaMemcpyHostToDevice, g0.s));
-                            CK(cudaStreamSynchronize(g0.s));
-                        }
-                    }
-                }
+            // A slot counts as an expert only after its bytes were read (ling_slot_restore.hpp): the
+            // picture wrote over the slots, and a failed drive read must leave the slot free - the
+            // expert a miss reads from its copy again - not resident over the picture's bytes.
+            std::vector<uint8_t> tmp(l.host_blobs != nullptr ? 0 : (size_t) l.blob);
+            const ling::slot_restore::Result rr = ling::slot_restore::restore(
+                l.n_res, rl.sl_first, rl.owners, l.h_slot, rl.owners,
+                [&](int, int e) { return l.host_blobs != nullptr || read_expert_blob(l, e, tmp.data()); },
+                [&](int sl, int e) {
+                    const uint8_t* src =
+                        l.host_blobs != nullptr ? l.host_blobs + (size_t) e * l.blob : tmp.data();
+                    CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, src, l.blob, cudaMemcpyHostToDevice,
+                                       g0.s));
+                    if (l.host_blobs == nullptr) CK(cudaStreamSynchronize(g0.s));
+                });
+            if (rr.failed > 0) {
+                if (rerr.empty())
+                    rerr = "layer " + std::to_string(rl.il) + " expert " + std::to_string(rr.first_e) +
+                           " read failed after the picture";
+                // (the maps say which slots stayed free before the request ends: the host map follows
+                //  the device's, and both go back to the card - PLAN-ling-prompt-slot-143)
+                l.h_owner.assign(rl.owners.begin(), rl.owners.end());
+                set_dev(g0.dev);
+                CK(cudaMemcpyAsync(l.fl.slot, l.h_slot.data(), (size_t) c_.n_expert * sizeof(int),
+                                   cudaMemcpyHostToDevice, g0.s));
+                CK(cudaMemcpyAsync(l.fl.owner, l.h_owner.data(), (size_t) l.n_res * sizeof(int),
+                                   cudaMemcpyHostToDevice, g0.s));
             }
         }
         CK(cudaStreamSynchronize(g0.s));
+        if (!rerr.empty()) {
+            // (the encode's own error, when there is one, stays first: both are said)
+            err = (ok || err.empty() ? std::string() : err + "; ") + "ling vision: " + rerr +
+                  " - the slot stays free; the next request reads the expert again";
+            return false;
+        }
     }
     return ok;
 }
@@ -6664,7 +6691,7 @@ bool Model::vlend(size_t& lent_mib, std::string& err) {
             const size_t end_off = l.vram_pool_off + (size_t) l.n_res * l.blob;
             if (end_off <= cut) continue;
             const int sl_first = l.vram_pool_off >= cut ? 0 : (int) ((cut - l.vram_pool_off) / l.blob);
-            VlendSaved vs{&l, std::vector<int>((size_t) l.n_res, -1), sl_first};
+            VlendSaved vs{&l, std::vector<int>((size_t) l.n_res, -1), sl_first, il};
             CK(cudaMemcpyAsync(vs.owners.data(), l.fl.owner, (size_t) l.n_res * sizeof(int), cudaMemcpyDeviceToHost, g0.s));
             vlend_saved_.push_back(std::move(vs));
         }
@@ -6676,32 +6703,45 @@ bool Model::vlend(size_t& lent_mib, std::string& err) {
 }
 
 bool Model::vreclaim(std::string& err) {
-    (void) err;
     if (!vlent_) return true;
     Gpu& g0 = gpus_[0];
     set_dev(g0.dev);
-    for (const auto& vs : vlend_saved_) {
+    std::string rerr;   // (a failed read: its slot stays free, the call ends below with this)
+    for (auto& vs : vlend_saved_) {
         Layer& l = *vs.l;
-        for (int sl = vs.sl_first; sl < l.n_res; ++sl) {
-            const int e = vs.owners[(size_t) sl];
-            if (e >= 0 && e < c_.n_expert) {
-                if (l.host_blobs != nullptr) {
-                    CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, l.host_blobs + (size_t) e * l.blob, l.blob,
-                                       cudaMemcpyHostToDevice, g0.s));
-                } else {
-                    std::vector<uint8_t> tmp(l.blob);
-                    if (read_expert_blob(l, e, tmp.data())) {
-                        CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, tmp.data(), l.blob,
-                                           cudaMemcpyHostToDevice, g0.s));
-                        CK(cudaStreamSynchronize(g0.s));
-                    }
-                }
-            }
+        // A slot counts as an expert only after its bytes were read (ling_slot_restore.hpp): the vision
+        // encoder wrote over the slots, and a failed drive read must leave the slot free - the expert a
+        // miss reads from its copy again - not resident over the encoder's bytes.
+        std::vector<uint8_t> tmp(l.host_blobs != nullptr ? 0 : (size_t) l.blob);
+        const ling::slot_restore::Result rr = ling::slot_restore::restore(
+            l.n_res, vs.sl_first, vs.owners, l.h_slot, vs.owners,
+            [&](int, int e) { return l.host_blobs != nullptr || read_expert_blob(l, e, tmp.data()); },
+            [&](int sl, int e) {
+                const uint8_t* src = l.host_blobs != nullptr ? l.host_blobs + (size_t) e * l.blob : tmp.data();
+                CK(cudaMemcpyAsync(l.fl.vram + (size_t) sl * l.blob, src, l.blob, cudaMemcpyHostToDevice, g0.s));
+                if (l.host_blobs == nullptr) CK(cudaStreamSynchronize(g0.s));
+            });
+        if (rr.failed > 0) {
+            if (rerr.empty())
+                rerr = "layer " + std::to_string(vs.il) + " expert " + std::to_string(rr.first_e) +
+                       " read failed after the vision encoder";
+            // (the maps say which slots stayed free before the call ends: the host map follows the
+            //  device's, and both go back to the card - PLAN-ling-prompt-slot-143)
+            l.h_owner.assign(vs.owners.begin(), vs.owners.end());
+            set_dev(g0.dev);
+            CK(cudaMemcpyAsync(l.fl.slot, l.h_slot.data(), (size_t) c_.n_expert * sizeof(int),
+                               cudaMemcpyHostToDevice, g0.s));
+            CK(cudaMemcpyAsync(l.fl.owner, l.h_owner.data(), (size_t) l.n_res * sizeof(int),
+                               cudaMemcpyHostToDevice, g0.s));
         }
     }
     CK(cudaStreamSynchronize(g0.s));
     vlend_saved_.clear();
     vlent_ = false;
+    if (!rerr.empty()) {
+        err = "ling vision: " + rerr + " - the slot stays free; the next request reads the expert again";
+        return false;
+    }
     return true;
 }
 
