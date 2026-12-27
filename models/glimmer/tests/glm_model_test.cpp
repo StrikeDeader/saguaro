@@ -34,6 +34,7 @@
 #include "gpu_fake.hpp"
 #endif
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -384,6 +385,30 @@ int main(int argc, char** argv) {
             }
             cut /= std::sqrt(ss / (double) lg.size());
             CHECK(cut <= 1e-5, "a 7 + 33 chunked read vs the one-chunk read: %.3g of the RMS", cut);
+            // the host's stop flag: the read ends after a walk, what it read stands, and the rest read later gives the
+            // logits of the uninterrupted read
+            std::atomic<bool> stop{true};
+            m->set_stop_flag(&stop);
+            Conv c3(53, s, CELLS);
+            std::vector<float> lg3;
+            st = read(*m, c3, 0, all, &lg3);
+            CHECK(st.ok && st.stopped && st.done == 16, "a stopped read: ok %d stopped %d done %lld", (int) st.ok,
+                  (int) st.stopped, (long long) st.done);
+            st = read(*m, c3, st.done, all.subspan((size_t) st.done, 10), nullptr);
+            CHECK(st.ok && !st.stopped, "a read of one walk is not cut");
+            stop = false;
+            Conv c4(54, s, CELLS);
+            st = read(*m, c4, 0, all.subspan(0, 16), nullptr);
+            st = read(*m, c4, 16, all.subspan(16), &lg3);
+            CHECK(st.ok && !st.stopped && lg3 == lg, "the rest after a stop at 16 gives the whole read's logits");
+            Conv c5(55, s, CELLS);
+            stop = true;
+            st = read(*m, c5, 0, all, nullptr);
+            stop = false;
+            const int64_t at = st.done;
+            st = read(*m, c5, at, all.subspan((size_t) at), &lg3);
+            CHECK(st.ok && lg3 == lg, "the chat goes on from where the stop left it");
+            m->set_stop_flag(nullptr);
         }
 
         // ---- B. decode, every position

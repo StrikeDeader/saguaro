@@ -520,6 +520,7 @@ struct GlimmerModel::Impl {
     const sm::ModelConfig cfg;
     const KvOverride kv_override;
     bool bound = false;
+    const std::atomic<bool>* stop_flag = nullptr;   // the host's (quit): checked between the plain read's walks
     bool have_placement = false;
     GlmPlacement placement;
     gl::Pack pack;
@@ -2810,6 +2811,12 @@ struct GlimmerModel::Impl {
             walk(chunk.data() + t0, m, rc.pictures, row.pos + t0);
             feed_drafter({&row, 1}, m);
             if (t0 + m == n && rc.logits) head_into(m - 1, 1, const_cast<float*>(rc.logits->rows));
+            // (the walks done stand, their taps are with the drafter.  The wide read ends at its call's end: its passes
+            //  overlap across stages, and it has fed the drafter for the length it was asked for)
+            if (stop_flag && stop_flag->load() && t0 + m < n) {
+                sync_all();
+                return sm::Status{true, "", true, t0 + m};
+            }
         }
         sync_all();
         return {};
@@ -2944,6 +2951,7 @@ sm::spec::ModelDrafter* GlimmerModel::drafter() { return p_->drafter.get(); }
 
 int64_t GlimmerModel::fallen_steps() { return g_fallen_steps; }
 int GlimmerModel::read_chunk() const { return p_->read_rows > 0 ? 4096 : 0; }
+void GlimmerModel::set_stop_flag(const std::atomic<bool>* flag) { p_->stop_flag = flag; }
 vision::Tower* GlimmerModel::tower() { return p_->vision_tower.get(); }
 
 const sm::ModelSpec& GlimmerModel::spec() const { return p_->spec; }

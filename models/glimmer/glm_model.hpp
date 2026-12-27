@@ -32,6 +32,7 @@
 
 #include "glm_spec.hpp"
 
+#include <atomic>
 #include <memory>
 #include <span>
 #include <vector>
@@ -70,6 +71,7 @@ public:
     saguaro::model::Status finish(int lane) override;
     saguaro::model::spec::ModelDrafter* drafter() override;
     int read_chunk() const override;
+    void set_stop_flag(const std::atomic<bool>* flag) override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
     /// The steps of this process whose recorded route failed, so that the direct walk ran them: right answers, slowly.

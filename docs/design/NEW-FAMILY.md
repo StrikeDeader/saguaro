@@ -169,8 +169,8 @@ From both CMakeLists — a family without these does not integrate:
    worker threads (glm_model.cpp:2601,2719-2834); nemochonk leaves all four at the defaults.
 2. Nemochonk overrides quiet() — the expert refill settles there (nc_model.cpp:2965-2975); glimmer
    keeps the default no-op.
-3. Nemochonk overrides set_stop_flag and checks it between its prefill passes (nc_model.cpp:2615-2616);
-   glimmer does not override it.
+3. Nemochonk checks set_stop_flag between its prefill passes, Glimmer between the walks of its plain read; Glimmer's
+   wide read ends with its call (at most 4,096 tokens; the host stops between calls).
 4. Glimmer overrides reserve()/warm() (glm_model.hpp:66-67); nemochonk keeps the defaults and reserves
    its kernel scratch inside bind instead (nc_model.hpp:192,289).
 5. The drafter: glimmer's DFlash-2 is a separate GGUF with its own name rule (dflash-* beside the pack,
