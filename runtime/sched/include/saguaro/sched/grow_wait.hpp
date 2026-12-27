@@ -33,6 +33,8 @@ struct Hold {
     bool sits_out(int64_t now) const { return waiting && now < next; }
     void clear() { before = waiting, waiting = false; }
     void refused() { waiting = waiting || before; }   // (the try after clear() found no memory either: the same wait goes on)
+    void done() { before = false; }                   // (the try went well)
+    bool trying() const { return before && !waiting; }   // its try after a wait has no answer yet: it does not count as running
 };
 
 /// How long nothing has been able to help the held answers.

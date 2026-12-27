@@ -26,7 +26,7 @@ enum class WatchdogVerdict { Keep, NoteSlow, Fire };
 
 struct WatchdogState {
     uint64_t last_beats = 0, activity = 0;
-    int64_t beat_ms = 0, active_ms = 0;
+    int64_t beat_ms = 0, active_ms = 0, last_ms = 0, away_ms = 0;   // away_ms: the time nobody sampled, since the last beat
     bool noted = false;
 
     WatchdogVerdict tick(const WatchdogSample& s, int64_t limit_ms, int64_t io_limit_ms);

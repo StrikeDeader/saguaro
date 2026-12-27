@@ -703,6 +703,26 @@ void refused_cases(bool device) {
         for (int i = 0; i < 3; ++i) CHECK(r.ev.s[i].error.empty() && r.ev.s[i].toks == toy::toy_greedy(prompt_of(80 + i, 12), 60));
         CHECK(ended == 2 && m.refused_reads > 0 && m.wrong == 0 && r.loop->stats().memory_ends == 0);
     }
+    for (const bool steps : {false, true}) {   // never any room for two that are tried in one call: they do not wait for each other for ever
+        LanedModel::next_together = 4;
+        Rig r(device, 2, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig& sc, sched::HostConfig& hc) { hc.decode_share = 1, sc.keep_bytes = 0; }, 2, 2);
+        LanedModel::next_together = 1;
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = true;
+        if (!steps) m.no_room = [](const sm::SeqView&) { return true; };
+        for (int i = 0; i < 2; ++i) r.submit(i, prompt_of(90 + i, 40), 60);
+        if (steps) {
+            while (r.ev.s[0].toks.size() < 5 || r.ev.s[1].toks.size() < 5) r.loop->step();
+            m.no_room = [](const sm::SeqView&) { return true; };
+        }
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);   // (stuck_ms is 60)
+        while (!r.loop->idle() && std::chrono::steady_clock::now() < until)
+            if (!r.loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        CHECK(r.loop->idle() && m.refused_reads > 0 && r.loop->stats().memory_ends == 2);
+        m.no_room = {};
+        r.run();
+    }
     {   // never any room, alone: it ends with the reason after stuck_ms, its conversation kept
         Rig r(device, 1, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
         LanedModel& m = static_cast<LanedModel&>(*r.model);
@@ -1913,7 +1933,7 @@ void watchdog_rule_case() {
     for (int s = 0; s < 300; ++s) CHECK(at(s, 7, false) == V::Keep);              // idle
     for (int s = 300; s < 600; ++s) CHECK(at(s, 7 + s / 50, true) == V::Keep);    // a slow step every 50 s
     for (int s = 600; s < 610; ++s) (void) at(s, 100, true);
-    CHECK(at(659, 100, true) == V::Keep);
+    for (int s = 610; s < 660; ++s) CHECK(at(s, 100, true) == V::Keep);
     CHECK(at(660, 100, true) == V::Fire);
     st = {};
     (void) at(0, 1, true);
@@ -1933,6 +1953,10 @@ void watchdog_rule_case() {
     (void) at(0, 1, true);
     CHECK(at(100, 1, true, 0, 0, 102000) == V::Keep);
     CHECK(at(102, 1, true, 0, 0, 102000) == V::Fire);
+    st = {};   // the machine sleeps for an hour in the middle of a step: that hour does not count
+    for (int s = 1000; s < 1030; ++s) CHECK(at(s, 1, true, 0, 0, 1080000) == V::Keep);
+    for (int s = 4630; s < 4679; ++s) CHECK(at(s, 1, true, 0, 0, 1080000) == V::Keep);
+    CHECK(at(4681, 1, true, 0, 0, 1080000) == V::Fire);
 }
 
 // A step, or a read beside steps, that never lands: run() reports it.  Slow work and rest do not.

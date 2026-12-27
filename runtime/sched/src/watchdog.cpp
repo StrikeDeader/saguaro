@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -21,9 +22,13 @@
 namespace saguaro::sched {
 
 WatchdogVerdict WatchdogState::tick(const WatchdogSample& s, int64_t limit_ms, int64_t io_limit_ms) {
+    // no sample for much longer than their pace (a second): the machine slept (macOS's steady clock goes on) or stood still
+    // for this thread too - that time says nothing about the work
+    if (const int64_t gap = s.now_ms - std::exchange(last_ms, s.now_ms); gap > 10000 && gap < s.now_ms) beat_ms += gap, active_ms += gap, away_ms += gap;
     if (!s.busy || s.beats != last_beats) {
         last_beats = s.beats;
         beat_ms = active_ms = s.now_ms;
+        away_ms = 0;
         activity = s.activity;
         noted = false;
         return WatchdogVerdict::Keep;
@@ -37,7 +42,7 @@ WatchdogVerdict WatchdogState::tick(const WatchdogSample& s, int64_t limit_ms, i
         noted = true;
         return WatchdogVerdict::NoteSlow;
     }
-    if (s.now_ms < s.allow_until_ms) return WatchdogVerdict::Keep;
+    if (s.now_ms < s.allow_until_ms + away_ms) return WatchdogVerdict::Keep;
     return WatchdogVerdict::Fire;
 }
 

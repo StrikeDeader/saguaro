@@ -769,7 +769,7 @@ void HostLoop::hold(Row& r, const std::string& what) {
         const Row& o = rows_[i];
         if (!o.used || o.cancel) continue;
         if (o.hold.waiting) held.push_back({(int) i, o.t_admit.time_since_epoch().count()});
-        else if (!pic_waiting(o)) runs = true;   // waiting for its encode: not running for the give-way
+        else if (!pic_waiting(o) && !o.hold.trying()) runs = true;   // waiting for its encode: not running for the give-way
     }
     if (runs) return stuck_.reset();
     pause_newest();
@@ -1040,6 +1040,7 @@ bool HostLoop::read_ended(Reading& c, model::Status st, bool ended) {
         return hold(r, "prefill: " + st.message), true;
     }
     const int64_t n = st.stopped ? std::clamp<int64_t>(st.done, 0, c.n) : c.n;
+    if (st.ok && n > 0) r.hold.done();
     const bool last = pos + n == total;
     r.t_read = Clock::now();
     ++stats_.prefill_calls;
@@ -1823,7 +1824,7 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
         return;
     }
     ++turn_;
-    for (Row* r : live) r->lane = lane, r->turn = turn_;
+    for (Row* r : live) r->lane = lane, r->turn = turn_, r->hold.done();
     g.rows = std::move(live);
     under_way_.push_back(lane);
 }
