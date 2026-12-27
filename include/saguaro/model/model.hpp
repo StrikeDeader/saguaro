@@ -289,6 +289,9 @@ struct SeqView {
     // The family's own note about the per-cell parts as they are now (0: a new conversation); the store keeps it with
     // them through parks and saves, and restoring a checkpoint does not set it back. QFN: the RoPE level of its keys.
     int32_t* mark = nullptr;
+    // The chat's Turbo on a decode row (Caps::turbo names what the family has; all off: exact, and every read is).
+    int turbo_drop = 0;   // the experts left out of each token's choice, the least wanted first (0: none)
+    int turbo_skip = 0;   // leave out what is slow to reach: 1 what only the drive holds, 2 what no card holds
 };
 
 // One picture's rows for a read (the host's picture step, host-pictures-141 step 1: the request's IMG1

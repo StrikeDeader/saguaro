@@ -51,6 +51,12 @@ public:
     /// Call before the VRAM expert tier is sized: this takes ~0.9 GB.
     bool load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768, const MtpDrafter* shared = nullptr);
+    /// The model host (before load): the draft layer's K/V lies in the conversation's memory, not here - its ring stays
+    /// this drafter's.  bind_kv() points at it: K then V, `cells` cells each, and their scales the same way.  `host`:
+    /// pinned RAM (a ring's copy: kv_restore() fills the ring from it).  A moved address drops the captured graphs.
+    void set_external_kv(bool on) { ext_kv_ = on; }
+    bool bind_kv(void* kv, void* scale, int64_t cells, bool host, std::string& err);
+    bool kv_streamed() const { return st_.kv_mode == 2; }
     /// The prompt's length: prefill() skips the cells the attention window can never reach again.
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// SAGUARO_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, opt-in, changes the output): the draft layer's router is biased like
@@ -385,6 +391,9 @@ private:
 
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
+    bool ext_kv_ = false;
+    int64_t ext_cells_ = 0;              ///< the cells bind_kv()'s memory holds
+    const void* ext_at_[2] = {};         ///< ... and where it is
     /// SAGUARO_YARN_ELASTIC: the rotary position offset of the conversation drafted for (its session's level)
     int32_t rope_off() const { return ss_ != nullptr && ss_->rope_level ? strata::kernels::kRopeYarnOff : 0; }
     SessionState* ple_ss_ = nullptr;

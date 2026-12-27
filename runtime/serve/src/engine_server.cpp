@@ -248,6 +248,12 @@ void EngineServer::reader(sched::HostLoop& loop) {
                         s.lp_top = x > 0 ? (int) std::min<double>(x, (double) sample::kTopLogprobs) : 0;
                     }
                 }
+                if (b.sampling) {   // (the server's turbo_keys)
+                    if (auto it = b.sampling->find("turbo_drop"); it != b.sampling->end())
+                        s.turbo_drop = std::clamp((int) num(it->second), 0, 9);
+                    if (auto it = b.sampling->find("turbo_skip"); it != b.sampling->end() && it->second.t == wire::Value::T::Str)
+                        s.turbo_skip = it->second.s == "ram" ? 2 : it->second.s == "ssd" ? 1 : 0;
+                }
                 s.hint = b.conv.value_or(0);
                 s.rank = b.rank.value_or(5);
                 s.pictures = std::move(pictures);

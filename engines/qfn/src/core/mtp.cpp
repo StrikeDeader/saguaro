@@ -548,7 +548,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
     // P124e (round 4): the drafter's own context-scaled array (its ring's page table, 1 B per cell) follows its
     // slot the same way - it gets a follow pool when its session's primary state did.
-    const bool dfollow = qsa_state_follow(ss.qsa_states[ss.qsa_primary()]);
+    const bool dfollow = !ext_kv_ && qsa_state_follow(ss.qsa_states[ss.qsa_primary()]);
+    struct ExternalKv {   // (the arrays bind_kv() points at are not made)
+        explicit ExternalKv(bool on) : on_(on) { if (on_) qsa_set_state_external(true); }
+        ~ExternalKv() { if (on_) qsa_set_state_external(false); }
+        bool on_;
+    } external_kv(ext_kv_);
     uint64_t sb = qsa_state_bytes(g, max_cells, false, ring, false, dfollow);
     cudaError_t dstate_alloc;
     {   // P124e (round 5, manager card): accounted by name (its follow pool, if any, notes itself in qsa_state_init)
@@ -576,7 +581,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     }
     qsa_set_kv_int8(kv_int8_was);
     qsa_set_kv_hybrid(kv_hybrid_was);
-    qsa_state_zero(st_, g, nullptr);
+    if (!ext_kv_) qsa_state_zero(st_, g, nullptr);
     strata::core::device_sync();
     vram_ += sb;
     }   // (SAGUARO_MTP_DRAFT_PASSES: the no-KV pass drafter skips the state's carve)
@@ -2168,6 +2173,43 @@ bool MtpDrafter::record_pass_rest(int S, const std::vector<MtpDrafter*>& parts, 
     return true;
 }
 
+bool MtpDrafter::bind_kv(void* kv, void* scale, int64_t cells, bool host, std::string& err) {
+    if (!ext_kv_) { err = "mtp: bind_kv needs set_external_kv before load"; return false; }
+    if (kv == nullptr || scale == nullptr) { err = "mtp: the draft layer's K/V has no memory"; return false; }
+    if (host != (st_.kv_mode == 2)) {
+        err = host ? "mtp: the draft layer's K/V lies in RAM, but its window is not a ring"
+                   : "mtp: the draft layer's K/V is a ring and needs its copy in RAM";
+        return false;
+    }
+    if (kv == ext_at_[0] && scale == ext_at_[1] && cells == ext_cells_) return true;   // (V starts `cells` cells after K)
+    const OnDevice on_device(device_);
+    const strata::kernels::QsaShapes s = shapes_of(*g_);
+    uint8_t *k = (uint8_t*) kv, *sc = (uint8_t*) scale;
+    if (host) {
+        void *kd = nullptr, *sd = nullptr;
+        if (cudaHostGetDevicePointer(&kd, k, 0) != cudaSuccess || cudaHostGetDevicePointer(&sd, sc, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "mtp: the draft layer's K/V in RAM is not pinned for the card";
+            return false;
+        }
+        k = (uint8_t*) kd;
+        sc = (uint8_t*) sd;
+    }
+    drop_host_graphs();   // (they hold the old addresses)
+    const uint64_t rows = (uint64_t) cells * (uint64_t) s.n_head_kv;
+    int8_t *kq = (int8_t*) k, *vq = kq + rows * (uint64_t) s.head_dim;
+    uint16_t *ks = (uint16_t*) sc, *vs = ks + rows * (uint64_t) (s.head_dim / strata::kernels::KV_Q8_GROUP);
+    if (host) st_.host.k_q = kq, st_.host.v_q = vq, st_.host.k_scale = ks, st_.host.v_scale = vs;
+    else {
+        st_.k_q = kq, st_.v_q = vq, st_.k_scale = ks, st_.v_scale = vs;
+        st_.n_slots = cells / s.page_size;
+    }
+    ext_at_[0] = kv;
+    ext_at_[1] = scale;
+    ext_cells_ = cells;
+    return true;
+}
+
 void MtpDrafter::kv_restore(int64_t upto) {
     const OnDevice on_device(device_);
     if (st_.kv_mode != 2 || upto <= 0) return;
@@ -2518,7 +2560,8 @@ bool MtpDrafter::stage_round(int& T, const int32_t* tokens, int64_t p, int a, bo
     if (!capture_round(T, cp, err)) return false;
     // Draft j writes its K/V at cell p + a + j, and the K/V ends at max_cells (its page table has no page past it):
     // near the context's end the round drafts only the cells that exist
-    max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), st_.max_cells - (p + a));
+    max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_),
+                                        (ext_kv_ ? std::min(ext_cells_, st_.max_cells) : st_.max_cells) - (p + a));
     for (int j = 1; j < max_steps; ++j)
         if (!capture_step(j, cp, err)) return false;
     const int64_t NH = g_->n_head;
