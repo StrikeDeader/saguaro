@@ -46,4 +46,13 @@ inline bool slot_persist_wanted(bool cached, bool from_this_slot, const std::vec
 /// The held one is saved as when any other conversation takes the slot, and its file is not written over.
 inline bool slot_leaves_conversation(int64_t held, int64_t at) { return at < held - at; }
 
+/// Another conversation takes the slot; the save of the one it holds came back `saved` or not, `busy`: it was not tried,
+/// the engine had the slot's state in use.  Busy passes: the new request waits and asks again.  A save that failed (the
+/// folder is full or refuses writes, no room for a copy) may fail for hours: a save is a cache, so the new conversation
+/// runs and the old one is read again when it comes back.
+enum class SlotTake { go, go_unsaved, wait };
+inline SlotTake slot_take_after_save(bool saved, bool busy) {
+    return saved ? SlotTake::go : busy ? SlotTake::wait : SlotTake::go_unsaved;
+}
+
 } // namespace strata::program

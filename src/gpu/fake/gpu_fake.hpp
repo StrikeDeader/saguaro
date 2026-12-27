@@ -112,6 +112,7 @@ uint64_t unified_capacity();
 uint64_t unified_used_bytes();
 /// The device attributes' numbers (cudaDeviceGetAttribute's ids the fake answers).
 inline constexpr int kAttrIntegrated = 18;           // cudaDevAttrIntegrated (the Metal compat's number)
+inline constexpr int kAttrCcMajor = 75, kAttrCcMinor = 76;   // Config::major / minor
 
 /// The NUMA node a device's host memory is placed on (CTX-3a: the host share on the node of its device).
 int device_node(int dev);

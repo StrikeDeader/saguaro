@@ -40,10 +40,7 @@ void fail(const char* what) {
 }
 
 constexpr int kWarps = 8, kThreads = kWarps * 32;
-constexpr int kMaxEnt = 16;          // a window's tokens at most (mm3_model.cu's kWin)
-constexpr int kMaxEmbd = 8192;       // n_embd and n_ff at most (MiniMax-M3.1: 6144, 3072)
-constexpr int kMaxQK = 16384;        // a GEMV's inputs at most (the dense MLP's down: 12288)
-constexpr size_t kBand = 64u << 20;  // a GEMM's FP16 weight band (bytes): the rows decoded at a time
+static_assert(kMvInputs == x3::kMaxMvJobs * x3::kMaxMvCols);
 
 // ---- int8 activations
 // per 32 values (llama.cpp's q8_1 scale, ds4_gguf.cu's q8_quant - the same operations): rows of k F32 values (row r
@@ -243,8 +240,6 @@ struct Scratch {
 };
 std::mutex g_mu;
 std::unordered_map<cudaStream_t, Scratch> g_scratch;
-constexpr size_t kNx = (size_t) kMaxEnt * kMaxEmbd, kNh = (size_t) kMaxEnt * 8 * kMaxEmbd,
-                 kNm = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
 
 Scratch* scratch(cudaStream_t s) {
     std::lock_guard<std::mutex> lk(g_mu);
@@ -333,12 +328,6 @@ bool gemm_lt_available() {
 #endif
 }
 void set_lt_store(const char* path) { maya::ds4::lt::set_store(path, "SAGUARO_MM3_LT_STORE"); }
-size_t scratch_bytes() {
-    // (+ cuBLAS' workspace, and ds4_iq's light sets' int8 rows - 512 experts x 16 rows of up to 8192 values - which it
-    //  takes on a stream's first prompt)
-    const size_t n8 = kNx + kNh + kNm;
-    return 2 * (size_t) 8 * kMaxEmbd * 4 + n8 + n8 / 32 * 4 + kNm / 32 * 4 + kBand + (16u << 20) + (72u << 20);
-}
 int launch_errors() { return g_errors.load(std::memory_order_relaxed); }
 unsigned wait_timeouts() {
     unsigned n = 0;

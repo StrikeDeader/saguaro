@@ -241,8 +241,18 @@ inline double kv_read_give(const ArenaMem& m, double available_now, double grow,
 /// A slot taking another conversation of `want` cells (the copy-in rewrites its K/V from cell 0): the capacity its K/V
 /// keeps - the one it has unless that is two growth steps more than the conversation needs, then the conversation's
 /// rounded up to a step (never under `first`): kv_room's trim of the solo window, for the batch slots
-inline int64_t kv_take_cap(int64_t cap, int64_t want, int64_t first, int64_t step, int64_t max_cells) {
-    if (cap <= first || cap <= want + 2 * step) return cap;
+///
+/// `arena_short`: the expert arena gave memory back and is not at its size again.  Then nothing is kept in reserve: the
+/// conversation's own size and `kKvTakeLead` cells to answer in, the first capacity when that holds them (M2 Max 32 GB,
+/// 12-25: a 446-token chat kept the 131072 cells of the 100K chat before it, 2.3 GB, for 10 minutes beside an arena 4 GB short).
+inline constexpr int64_t kKvTakeLead = 4096;
+inline int64_t kv_take_cap(int64_t cap, int64_t want, int64_t first, int64_t step, int64_t max_cells, bool arena_short = false) {
+    if (cap <= first) return cap;
+    if (arena_short) {
+        const int64_t need = want + kKvTakeLead;
+        return std::min(cap, need <= first ? first : std::min(max_cells, (need + step - 1) / step * step));
+    }
+    if (cap <= want + 2 * step) return cap;
     return std::min(max_cells, std::max(first, (want + step - 1) / step * step));
 }
 

@@ -51,6 +51,9 @@ model::PartRegion& primary(const model::StatePart& p, model::PartView& v) {
 }
 
 int64_t runs(const model::StatePart& p) { return std::max(1, p.blocks); }
+// whole units (StatePart::unit): the cells up to `n`, and those before it
+int64_t up(const model::StatePart& p, int64_t n) { const int64_t u = std::max(1, p.unit); return (n + u - 1) / u * u; }
+int64_t down(const model::StatePart& p, int64_t n) { const int64_t u = std::max(1, p.unit); return n / u * u; }
 size_t run_bytes(const model::StatePart& p) { return (size_t) (p.bytes_per_cell / (uint64_t) runs(p)); }
 
 // Cells [src_off, src_off + n) of every run of `src` to cells [dst_off, ...) of `dst` (each region's runs at its
@@ -109,7 +112,8 @@ std::string spec_identity(const model::ModelSpec& spec, const std::string& pack)
     }
     for (const model::StatePart& p : spec.state)
         s += "|" + p.name + ":" + std::to_string(p.bytes_per_cell) + ":" + std::to_string(p.fixed_bytes) + ":" +
-             std::to_string((int) p.tiers) + (p.blocks > 1 ? ":b" + std::to_string(p.blocks) : "");
+             std::to_string((int) p.tiers) + (p.blocks > 1 ? ":b" + std::to_string(p.blocks) : "") +
+             (p.unit > 1 ? ":u" + std::to_string(p.unit) : "");
     return s;
 }
 
@@ -123,6 +127,8 @@ Store::Store(const model::ModelSpec& spec, mem::PartMemory& memory, StoreConfig 
     : spec_(spec), mem_(memory), cfg_(std::move(cfg)) {
     if (cfg_.max_cells <= 0) cfg_.max_cells = cfg_.initial_cells;
     cfg_.initial_cells = std::min(cfg_.initial_cells, cfg_.max_cells);
+    for (const model::StatePart& p : spec_.state) unit_ = std::max<int64_t>(unit_, p.unit);
+    cap_cells_ = unit_ > 1 ? (cfg_.max_cells + unit_ - 1) / unit_ * unit_ + unit_ : cfg_.max_cells;
     cfg_.part_dev.resize(spec_.state.size(), 0);
     for (size_t i = 0; i < spec_.state.size(); ++i)
         if (spec_.state[i].tiers == model::Tier::host) cfg_.part_dev[i] = -1;
@@ -143,7 +149,7 @@ std::vector<Record*> Store::records() { return recs_; }
 
 size_t Store::part_bytes(size_t i, int64_t used) const {
     const model::StatePart& p = spec_.state[i];
-    return per_cell(p) ? (size_t) std::max<int64_t>(0, used) * p.bytes_per_cell : (size_t) p.fixed_bytes;
+    return per_cell(p) ? (size_t) up(p, std::max<int64_t>(0, used)) * p.bytes_per_cell : (size_t) p.fixed_bytes;
 }
 
 uint64_t Store::device_bytes(const Record& r) const {
@@ -216,19 +222,33 @@ Match Store::match(std::span<const int32_t> prompt, int64_t hint, std::span<cons
     return best;
 }
 
-// A card allocation within the host's budget (F5, book as used): past it the idle device conversations park, least
-// recently used first (never `self`, the one allocating) - --resident may keep more of them on the cards than the
-// plan's rows - and what is still short the host's make_room gives (the family's expert cache). A card that refuses
-// anyway gets make_room once more, then the same parking, retried after each.
-Record* Store::lru_idle_device(const Record* self) const {
+// A card allocation within the host's budget (F5, book as used): past it the idle device conversations park, in
+// idle_device_pick's order (never `self`, the one allocating) - --resident may keep more of them on the cards than
+// the plan's rows - and what is still short the host's make_room gives (the family's expert cache). A card that
+// refuses anyway gets make_room once more, then the same parking, retried after each.
+Record* Store::idle_device_pick(const Record* self) const {
+    const auto now = cfg_.clock ? cfg_.clock() : std::chrono::steady_clock::now();
+    auto old = [&](const Record* x) {
+        return cfg_.recent_split && x->idle_at != std::chrono::steady_clock::time_point{} &&
+               std::chrono::duration<double>(now - x->idle_at).count() > cfg_.recent_s;
+    };
+    auto better = [&](const Record* x, const Record* v) {
+        if (!cfg_.recent_split) return x->stamp < v->stamp;
+        if (old(x) != old(v)) return old(x);   // old (rank 3) before recent (rank 6)
+        return x->stamp < v->stamp;   // inside a group: the least recently used, as before
+    };
     Record* v = nullptr;
-    for (Record* x : recs_)
-        if (x != self && !x->busy && x->tier == Tier::device && (!v || x->stamp < v->stamp)) v = x;
+    for (Record* x : recs_) {
+        // Off: only `busy` excludes, exactly as lru_idle_device did before the split. The save/fetch
+        // exclusion is part of the split, so the switch off changes nothing.
+        if (x == self || x->busy || x->tier != Tier::device || (cfg_.recent_split && (x->save || x->fetch))) continue;
+        if (!v || better(x, v)) v = x;
+    }
     return v;
 }
 
 bool Store::park_for_room(const Record* self) {
-    Record* v = lru_idle_device(self);
+    Record* v = idle_device_pick(self);
     if (!v) return false;
     std::string err;
     if (!park(*v, err)) drop(*v);
@@ -250,11 +270,23 @@ void* Store::dev_alloc(int dev, size_t bytes, const Record* self, bool fixed) {
     if (dev < 0) return mem_.alloc(dev, bytes);
     // (what the budget has to find: a booked row's fixed part has its room)
     const auto ask = [&] { return fixed && cfg_.booked_rows > 0 ? (size_t) (fixed_past(dev, bytes) - fixed_past(dev, 0)) : bytes; };
-    if (cfg_.shortfall)
-        while (ask() > 0 && cfg_.shortfall(dev, ask()) > 0 && park_for_room(self)) {
-        }
     const uint64_t conv = self ? self->id : 0;
+    // SAGUARO_HOST_WINDOW_GROWS: under a need the window gives back FIRST - the budget's shortfall before the
+    // idle parking, the card's refusal before the cache gives way again (the window is performance-only; the
+    // cache's slots are experts a decode is waiting for). Soft: its own shortage is not this allocation's.
+    const auto give = [&](size_t want) {
+        const bool s = short_;
+        if (cfg_.window_give) cfg_.window_give(dev, want, conv);
+        short_ = s;
+    };
+    if (cfg_.shortfall)
+        while (ask() > 0 && cfg_.shortfall(dev, ask()) > 0) {
+            give(cfg_.shortfall(dev, ask()));
+            if (!park_for_room(self)) break;
+        }
     if (cfg_.make_room && ask() > 0) cfg_.make_room(dev, ask(), false, conv);
+    if (void* b = card_take(dev, bytes)) return b;
+    give(bytes);
     if (void* b = card_take(dev, bytes)) return b;
     if (cfg_.make_room) {
         cfg_.make_room(dev, bytes, true, conv);
@@ -271,7 +303,7 @@ bool Store::alloc_views(Record& r, int64_t cells, std::string& err) {
     for (size_t i = 0; i < spec_.state.size(); ++i) {
         const model::StatePart& p = spec_.state[i];
         const int dev = p.tiers == model::Tier::host ? -1 : cfg_.part_dev[i];
-        const int64_t pc = windowed(i) ? std::min(cells, cfg_.window_cells) : cells;   // (the window's cap)
+        const int64_t pc = up(p, windowed(i) ? std::min(cells, cfg_.window_cells) : cells);   // (the window's cap)
         const size_t bytes = per_cell(p) ? (size_t) pc * p.bytes_per_cell : (size_t) p.fixed_bytes;
         void* b = dev_alloc(dev, bytes, &r, !per_cell(p));
         if (!b) {
@@ -307,9 +339,11 @@ void Store::free_views(Record& r) {
     r.cells = 0;
 }
 
-bool Store::windowed(size_t i) const {
+bool Store::windowed(size_t i) const { return windowed_at(i, cfg_.window_cells); }
+
+bool Store::windowed_at(size_t i, int64_t window) const {
     const model::StatePart& p = spec_.state[i];
-    return per_cell(p) && p.tiers == model::Tier::both && cfg_.window_cells > 0 && cfg_.window_cells < cfg_.max_cells;
+    return per_cell(p) && p.tiers == model::Tier::both && window > 0 && window < cfg_.max_cells;
 }
 
 // The positions every per-cell part holds: the least of each one's (split + its VRAM cells).
@@ -332,7 +366,7 @@ bool Store::host_reserve(Record& r, size_t i, int64_t cells, std::string& err) {
     const model::StatePart& p = spec_.state[i];
     int64_t nc = std::max<int64_t>(h.cells, std::max<int64_t>(1, cfg_.host_step_cells));
     while (nc < cells) nc *= 2;
-    nc = std::min(nc, cfg_.max_cells);
+    nc = std::min(nc, cap());
     const size_t bytes = (size_t) nc * p.bytes_per_cell;
     void* b = mem_.alloc_pinned(bytes);
     model::PartRegion fresh{b, bytes, nc, -1};
@@ -356,7 +390,7 @@ bool Store::slide(Record& r, int64_t need, std::string& err) {
         model::PartView& v = r.views[i];
         const int64_t c = v.vram.cells;
         if (need <= v.split + c) continue;
-        const int64_t ns = need - c / 2, mv = ns - v.split;
+        const int64_t ns = down(p, need - c / 2), mv = ns - v.split;
         if (!host_reserve(r, i, ns, err)) return false;
         if (!copy_cells(mem_, p, v.host, v.split, v.vram, 0, std::min(mv, c))) {
             err = "conv: the slide of part " + p.name + " to the host failed";
@@ -388,18 +422,249 @@ Record* Store::create(int64_t hint, std::string& err) {
     return r;
 }
 
+// ---- SAGUARO_HOST_WINDOW_GROWS: the window's elasticity (ref/ELASTIC-HOST-PLAN.md step 7). The cap
+// (StoreConfig::window_cells) moves at the host's quiet point (resize_window) and gives under a need
+// (give_window, asked by dev_alloc); the numbers and the order are the host's (host_plan.hpp's WindowGrow /
+// WindowElastic - QFN's, named there). One owner: the sched thread (the Store's rule) - no locks.
+// Recorded steps stay valid or are dropped safely (PLAN step 3): a move only ever touches an idle record - a busy
+// one keeps the window it has (a step under way points into its regions), and a record's save under way stops
+// before its regions move (claim: the record stays dirty, saved after its next turn - dropped safely, redone).
+// The allocating record is never moved by its own need's give: create registers the record after alloc_views, and
+// make_resident / ensure_cells run on a record a row already holds (find_state sets busy before open). The
+// families' recorded steps hold no K/V pointers: Glimmer's stages take their slots at every launch
+// (models/glimmer/glm_model.cpp), NemoChonk's capture is off until its positions move to the device
+// (models/nemochonk/model/nc_model.cpp).
+
+uint64_t Store::window_bytes(int dev) const {
+    uint64_t n = 0;
+    for (const Record* r : recs_) {
+        if (r->tier != Tier::device) continue;
+        for (size_t i = 0; i < spec_.state.size(); ++i)
+            if (windowed(i) && cfg_.part_dev[i] == dev)
+                n += (uint64_t) r->views[i].vram.cells * spec_.state[i].bytes_per_cell;
+    }
+    return n;
+}
+
+uint64_t Store::window_bytes_all() const {
+    uint64_t n = 0;
+    for (const Record* r : recs_) {
+        if (r->tier != Tier::device) continue;
+        for (size_t i = 0; i < spec_.state.size(); ++i)
+            if (windowed(i)) n += (uint64_t) r->views[i].vram.cells * spec_.state[i].bytes_per_cell;
+    }
+    return n;
+}
+
+uint64_t Store::window_bytes_at(int dev, int64_t window) const {
+    uint64_t n = 0;
+    for (const Record* r : recs_) {
+        if (r->tier != Tier::device) continue;
+        for (size_t i = 0; i < spec_.state.size(); ++i) {
+            if (!windowed_at(i, window) || cfg_.part_dev[i] != dev) continue;
+            const int64_t c = r->views[i].vram.cells;
+            // a busy record keeps the region it has (a step under way may point into it); an idle one's region
+            // moves toward the cap - shrinks only here (the give's projection; a grow never runs under it)
+            const int64_t t = r->busy ? c : std::min<int64_t>(c, std::min(r->cells, window));
+            n += (uint64_t) t * spec_.state[i].bytes_per_cell;
+        }
+    }
+    return n;
+}
+
+Store::WindowFacts Store::window_facts(int dev) const {
+    WindowFacts f;
+    f.cap = cfg_.window_cells;
+    f.bytes = window_bytes(dev);
+    for (const Record* r : recs_) {
+        if (r->tier != Tier::device || r->busy) continue;
+        bool any = false;
+        for (size_t i = 0; i < spec_.state.size(); ++i) {
+            if (!windowed(i) || cfg_.part_dev[i] != dev) continue;
+            any = true;
+            f.cell_bytes += spec_.state[i].bytes_per_cell;
+            const int64_t c = r->views[i].vram.cells;
+            const int64_t t = std::min(r->cells, cfg_.max_cells - 1);
+            f.room += (uint64_t) std::max<int64_t>(0, t - c) * spec_.state[i].bytes_per_cell;
+        }
+        if (any) ++f.records;
+    }
+    return f;
+}
+
+// One record's windowed regions toward a cap of `window` cells (resize_window / give_window's move): a grow pulls
+// cells back from the host tier into a larger region, a shrink gives the oldest cells to the host tier and the
+// VRAM back. The record's held positions (split + vram.cells, per part) are conserved; false + err when a move
+// failed (the record keeps the window it has - the parts before it may have moved, harmless: recount takes the
+// least, as ensure_cells' comment says). The new regions are allocated straight from the seat (not through
+// dev_alloc - no give recursion): a refusal leaves the record as it is (the transient is the plan's, as the
+// gap table's row says; Glimmer's tier holds the same order - models/glimmer/glm_kv_tier.hpp:20-24).
+bool Store::move_record_window(Record& r, int64_t window, std::string& err) {
+    if (r.busy) return true;   // a record a row holds keeps the window it has: a step under way points into its
+                               // regions (the guarantee lives here, not in the callers - every move goes through)
+    for (size_t i = 0; i < spec_.state.size(); ++i) {
+        if (!windowed(i)) continue;
+        const model::StatePart& p = spec_.state[i];
+        model::PartView& v = r.views[i];
+        model::PartRegion& reg = v.vram;
+        const int64_t c = reg.cells;
+        const int64_t want = down(p, std::min(r.cells, window));
+        if (want == c) continue;
+        claim(r);   // its save under way stops before the regions move (the record stays dirty)
+        if (want > c) {   // the grow: the host tier's cells back onto the card
+            const int64_t pull = std::min(want - c, v.split);
+            if (pull <= 0) continue;   // (nothing on the host tier to bring back)
+            const int64_t nc = c + pull;
+            const size_t bytes = (size_t) nc * p.bytes_per_cell;
+            void* b = mem_.alloc(reg.dev, bytes);
+            if (!b) {
+                err = "conv: no memory for part " + p.name + "'s window grow (" + std::to_string(bytes) + " bytes)";
+                return false;
+            }
+            const model::PartRegion fresh{b, bytes, nc, reg.dev};
+            if (!copy_cells(mem_, p, fresh, 0, v.host, v.split - pull, pull) ||
+                !copy_cells(mem_, p, fresh, pull, reg, 0, c)) {
+                mem_.release(b, reg.dev);
+                err = "conv: the window's grow of part " + p.name + " failed";
+                return false;
+            }
+            mem_.release(reg.base, reg.dev);
+            reg = fresh;
+            v.split -= pull;
+            recount(r);
+        } else {   // the shrink: the oldest cells out to the host tier, the VRAM back
+            const int64_t mv = c - want;
+            const int64_t ns = v.split + mv;
+            if (!host_reserve(r, i, ns, err)) return false;
+            if (!copy_cells(mem_, p, v.host, v.split, reg, 0, mv)) {
+                err = "conv: the window's shrink of part " + p.name + " to the host failed";
+                return false;
+            }
+            const size_t bytes = (size_t) want * p.bytes_per_cell;
+            void* b = mem_.alloc(reg.dev, bytes);
+            if (!b) {
+                // (the host tier already holds the cells: the record keeps the larger region - it gives nothing)
+                err = "conv: no memory for part " + p.name + "'s window shrink (" + std::to_string(bytes) + " bytes)";
+                return false;
+            }
+            const model::PartRegion fresh{b, bytes, want, reg.dev};
+            if (!copy_cells(mem_, p, fresh, 0, reg, mv, want)) {
+                mem_.release(b, reg.dev);
+                err = "conv: the window's shrink of part " + p.name + " failed";
+                return false;
+            }
+            mem_.release(reg.base, reg.dev);
+            reg = fresh;
+            v.split = ns;
+            recount(r);
+        }
+    }
+    return true;
+}
+
+bool Store::resize_window(int64_t window, std::string& err) {
+    const int64_t lo = std::max<int64_t>(1, cfg_.window_floor);
+    const int64_t hi = std::max<int64_t>(lo, cfg_.max_cells - 1);
+    window = std::min(std::max(window, lo), hi);
+    const int64_t from = cfg_.window_cells;
+    const uint64_t before = window_bytes_all();
+    bool ok = true;
+    std::string why;
+    for (Record* r : recs_) {
+        if (r->tier != Tier::device) continue;   // (a busy record keeps its window: move_record_window's rule)
+        if (!move_record_window(*r, window, why)) ok = false;
+    }
+    cfg_.window_cells = window;
+    if (window > from) {   // (the quiet point's grow; a give's resize shrinks - give_window says so)
+        const uint64_t after = window_bytes_all();
+        ++stats_.window_grows;
+        stats_.window_grow_bytes += after > before ? after - before : 0;   // the bytes the window took onto the cards
+    }
+    if (!ok) err = why;
+    return ok;
+}
+
+uint64_t Store::give_window(int dev, uint64_t want, uint64_t conv) {
+    if (!want || cfg_.window_cells <= 0) return 0;
+    const int64_t lo = std::max<int64_t>(1, cfg_.window_floor);
+    if (cfg_.window_cells <= lo) return 0;
+    const uint64_t now = window_bytes(dev);
+    if (!now) return 0;
+    // the widest cap that frees at least `want` on `dev`: window_bytes_at(dev, w) grows with w, so the largest w
+    // under the ask is a binary search over [lo, cap] (widest_window's shape); a cap that frees less than `want`
+    // anyway (busy records hold what they have) takes the floor - the window shrinks as far as it can and the
+    // need's rest comes from the next give-way.
+    int64_t target = lo;
+    if (want < now) {
+        const uint64_t under = now - want;   // window_bytes_at must come in under this
+        if (window_bytes_at(dev, lo) <= under) {
+            int64_t l = lo, h = cfg_.window_cells;
+            while (l < h) {
+                const int64_t mid = (l + h + 1) / 2;
+                if (window_bytes_at(dev, mid) <= under) l = mid;
+                else h = mid - 1;
+            }
+            target = l;
+        }
+    }
+    // The shrink's transient: the new region is taken while the old one is still held (the seat's plain
+    // allocations - QFN's VMM unmap has none), so the widest cap that frees the ask may not fit the card's free
+    // - and a narrower cap frees MORE and its new region is smaller. The target is the widest cap under both
+    // bounds: the ask's (the search above) and the free's (every idle record's new regions counted together -
+    // the conservative peak; a move the card still refuses leaves its record as it is, soft). The seat that
+    // says nothing about the card (the host seat's 0, 0) gets no give: there is no card to give back to.
+    size_t fr = 0, tot = 0;
+    mem_.mem_info(dev, &fr, &tot);
+    if (!tot) return 0;
+    if (target > lo) {
+        const auto transient_at = [&](int64_t w) {
+            uint64_t n = 0;
+            for (const Record* r : recs_) {
+                if (r->tier != Tier::device || r->busy) continue;
+                for (size_t i = 0; i < spec_.state.size(); ++i)
+                    if (windowed_at(i, w) && cfg_.part_dev[i] == dev)
+                        n += (uint64_t) std::min<int64_t>(r->cells, w) * spec_.state[i].bytes_per_cell;
+            }
+            return n;
+        };
+        if (transient_at(target) > fr) {
+            int64_t l = lo, h = target;
+            while (l < h) {
+                const int64_t mid = (l + h + 1) / 2;
+                if (transient_at(mid) <= fr) l = mid;
+                else h = mid - 1;
+            }
+            target = l;
+        }
+    }
+    const uint64_t before = now;
+    std::string err;
+    resize_window(target, err);
+    const uint64_t after = window_bytes(dev);
+    const uint64_t freed = before > after ? before - after : 0;
+    if (freed) {
+        ++stats_.window_gives;
+        stats_.window_give_bytes += freed;
+        std::fprintf(stderr, "[host] card %d: mem.give owner=kv-window bytes=%llu (%.2f MiB) for_conv=%llu - "
+                             "the window gives first\n",
+                     dev, (unsigned long long) freed, (double) freed / (1 << 20), (unsigned long long) conv);
+    }
+    return freed;
+}
+
 bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
     short_ = false;
-    if (need <= r.cells) return true;
+    if (need + (unit_ > 1 ? unit_ : 0) <= r.cells) return true;
     if (need > cfg_.max_cells) {
         err = "conv: the conversation needs " + std::to_string(need) + " positions, the context is " +
               std::to_string(cfg_.max_cells);
         return false;
     }
     claim(r);
+    if (unit_ > 1) need += unit_;
     int64_t cells = std::max<int64_t>(1, cfg_.initial_cells);
     while (cells < need) cells *= 2;
-    cells = std::min(cells, cfg_.max_cells);
+    cells = std::min(cells, cap());
     // every per-cell part grows to the same capacity (a family binds a slot's parts at their common cells); a
     // windowed part's VRAM region to at most the window, then it slides.  One part at a time (a new region, the
     // copy, the old freed): the transient is one part's old region, not the whole state's (the plan counts it);
@@ -409,7 +674,7 @@ bool Store::ensure_cells(Record& r, int64_t need, std::string& err) {
         const model::StatePart& p = spec_.state[i];
         if (!per_cell(p)) continue;
         model::PartRegion& reg = primary(p, r.views[i]);
-        const int64_t want = windowed(i) ? std::min(cells, cfg_.window_cells) : cells;
+        const int64_t want = up(p, windowed(i) ? std::min(cells, cfg_.window_cells) : cells);
         if (want <= reg.cells) continue;
         const size_t bytes = (size_t) want * p.bytes_per_cell;
         void* b = dev_alloc(reg.dev, bytes, &r);
@@ -439,7 +704,7 @@ bool Store::part_to_host(const Record& r, size_t i, int64_t from, std::vector<ui
     const model::StatePart& p = spec_.state[i];
     const model::PartView& v = r.views[i];
     const model::PartRegion& reg = primary(p, v);
-    const int64_t used = (int64_t) r.fed.size();
+    const int64_t used = up(p, (int64_t) r.fed.size());
     bool ok = true;
     if (per_cell(p) && p.tiers != model::Tier::host) {
         // [from, used) run by run: the host tier's cells below split, the VRAM region's from split
@@ -489,10 +754,10 @@ std::vector<Piece> Store::pieces_of(const Record& r) const {
     u64((uint64_t) r.hint);
     ids(r.fed);
     ids(r.ckpt_tokens);
-    const int64_t used = (int64_t) r.fed.size();
     u64(spec_.state.size());
     for (size_t i = 0; i < spec_.state.size(); ++i) {
         const model::StatePart& p = spec_.state[i];
+        const int64_t used = up(p, (int64_t) r.fed.size());
         const bool kept = r.tier == Tier::host && i < r.kept.size() && r.kept[i].base;
         if (r.tier == Tier::host && !kept) {
             u64(r.parked[i].size());
@@ -563,8 +828,8 @@ bool Store::fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes
             kept[i] = 1;
         }
     for (size_t i = 0; i < bytes.size(); ++i)
-        if (!kept[i] && windowed(i) && used + 1 > r.views[i].vram.cells) {
-            const int64_t ns = std::max<int64_t>(0, used + 1 - r.views[i].vram.cells / 2);
+        if (!kept[i] && windowed(i) && used + unit_ > r.views[i].vram.cells) {
+            const int64_t ns = down(spec_.state[i], std::max<int64_t>(0, used + 1 - r.views[i].vram.cells / 2));
             if (!host_reserve(r, i, ns, err)) return false;
             r.views[i].split = ns;
         }
@@ -728,8 +993,8 @@ bool Store::unslide(Record& r, int64_t pos, std::string& err) {
         model::PartView& v = r.views[i];
         if (v.split <= pos) continue;
         const model::StatePart& p = spec_.state[i];
-        const int64_t ns = std::max<int64_t>(0, pos - v.vram.cells / 2);
-        if (pos > ns && !copy_cells(mem_, p, v.vram, 0, v.host, ns, pos - ns)) {
+        const int64_t ns = down(p, std::max<int64_t>(0, pos - v.vram.cells / 2));
+        if (pos > ns && !copy_cells(mem_, p, v.vram, 0, v.host, ns, std::min(up(p, pos), v.split) - ns)) {
             err = "conv: the window of part " + p.name + " could not come back from the host tier";
             return false;
         }
@@ -803,7 +1068,7 @@ bool Store::make_resident(Record& r, std::string& err) {
     claim(r);
     const auto t0 = std::chrono::steady_clock::now();
     int64_t cells = cfg_.initial_cells;
-    while (cells < (int64_t) r.fed.size() + 1 && cells < cfg_.max_cells) cells = std::min(cells * 2, cfg_.max_cells);
+    while (cells < (int64_t) r.fed.size() + unit_ && cells < cap()) cells = std::min(cells * 2, cap());
     // the memory first: a shortage leaves the record parked - the conversation is still there for the next try
     if (!alloc_views(r, cells, err)) {
         r.tier = Tier::host;
@@ -830,9 +1095,13 @@ bool Store::make_resident(Record& r, std::string& err) {
 
 bool Store::can_park(const Record& r) const {
     if (!cfg_.keep_bytes) return true;
-    uint64_t n = device_bytes(r);
+    return device_bytes(r) + host_bytes() <= cfg_.keep_bytes;
+}
+
+uint64_t Store::host_bytes() const {
+    uint64_t n = 0;
     for (const Record* x : recs_) n += x->tier == Tier::file ? (x->fetch ? x->fetch->bytes : 0) : host_held(*x);
-    return n <= cfg_.keep_bytes;
+    return n;
 }
 
 // ---- the session folder (session_io.hpp's threads)
@@ -1187,20 +1456,18 @@ void Store::drop(Record& r) {
 
 void Store::settle() {
     // each limit says so once a pass, and only when something goes for it
-    auto lru_idle = [&](Tier t) -> Record* {
-        Record* v = nullptr;
-        for (Record* r : recs_)
-            if (!r->busy && r->tier == t && (!v || r->stamp < v->stamp)) v = r;
-        return v;
-    };
     bool said = false;
     for (;;) {
         int dev = 0;
         for (Record* r : recs_) dev += r->tier == Tier::device;
         if (dev <= cfg_.resident) break;
-        Record* v = lru_idle(Tier::device);
+        Record* v = idle_device_pick(nullptr);
         if (!v) break;
-        if (!said)
+        if (!said && cfg_.recent_split)
+            // with the split on the pick is old-before-recent, not necessarily the stamp LRU
+            std::fprintf(stderr, "[host] conv: %d conversations on the card, %d at most: a chat goes to RAM\n",
+                         dev, cfg_.resident);
+        else if (!said)
             std::fprintf(stderr, "[host] conv: %d conversations on the card, %d at most: the least recently used goes to RAM\n",
                          dev, cfg_.resident);
         said = true;
@@ -1274,6 +1541,32 @@ void Store::to_file(Record& r) {
     release_kept(r);
     r.parked.clear();
     r.tier = Tier::file;
+}
+
+// The give-way table's rank 1 (saved_ram_copies): the parked records whose disk copy is clean leave for the file
+// tier, coldest first - their RAM goes, the conversation reads back from its file.  LIFE-11's write rule: a copy
+// leaves only once its file is complete, so a dirty record, one being saved (its memory lent to the writer), a
+// leaving, a busy or a root one never gives.
+size_t Store::give_saved_copies(size_t want) {
+    if (!want || cfg_.dir.empty()) return 0;
+    std::vector<Record*> cands;
+    for (Record* r : recs_) {
+        if (r->busy || r->root || r->leaving || r->save || r->fetch) continue;
+        if (r->tier != Tier::host || r->dirty || r->file.empty()) continue;
+        std::error_code ec;
+        if (!fs::exists(r->file, ec)) continue;
+        if (!host_held(*r)) continue;
+        cands.push_back(r);
+    }
+    if (cands.empty()) return 0;
+    std::sort(cands.begin(), cands.end(), [](Record* a, Record* b) { return a->stamp < b->stamp; });
+    size_t got = 0;
+    for (Record* r : cands) {
+        if (got >= want) break;
+        got += host_held(*r);
+        to_file(*r);
+    }
+    return got;
 }
 
 void Store::leave(Record& r) {

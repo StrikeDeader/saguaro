@@ -26,6 +26,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace saguaro::mem {
+struct HostBook;
+}
+
 namespace saguaro::model {
 
 // ---- the outcome of every call (ARCH 3's Status; the engines' bool + err shape, one place) ------------
@@ -80,6 +84,7 @@ struct Caps {
     std::vector<ParallelMode> parallel;
     std::vector<DraftKind> drafts;
     std::vector<std::string> turbo;
+    std::vector<std::string> kv_formats;   // the K/V formats ModelConfig::kv may name, the default first (empty: one, no choice)
 };
 
 // One piece of a conversation's state (ARCH 3's StatePart; DRAFT-3: the drafter's parts included). A part
@@ -102,6 +107,9 @@ struct StatePart {
     // b x region cells x that (a family's block-major layout, e.g. one run per (layer, K/V side)). 1: the region
     // is one position-major run. The runtime grows, windows, parks and saves a region run by run.
     int blocks = 1;
+    // The cells whose bytes lie together in a run, moved only whole (a page of several heads: QFN's K/V pages, one
+    // pooled key a block of cells); a region then also holds one unit past the last position. 1: every cell alone.
+    int unit = 1;
 };
 
 // ---- the family's placement report (ARCH 6: the family places its stages on the cards the host names, from
@@ -157,6 +165,14 @@ struct Placement {
     uint64_t host_unit_bytes = 0;
     uint64_t host_unit_slot = 0;   // what one takes on the card while it stands there (ModelConfig::host_units_loaded)
     int64_t host_units = 0, host_units_max = 0;
+    // The host RAM the family keeps routed experts in, the one place it is booked (never in DevicePlace::host_bytes).
+    // expert_ram_bytes: at most (every expert that may stand outside the cards); the plan grants none while every expert is
+    // on a card, else what the conversations leave (ModelConfig::expert_ram_bytes), and the parked chats get the room less
+    // that. expert_file_bytes: the drive's read cache, in RAM for good. Both 0: the family keeps none.
+    uint64_t expert_ram_bytes = 0, expert_file_bytes = 0;
+    bool expert_ram_whole = false;    // its copies take the RAM of the experts on the cards too (whole layers, or the model)
+    bool expert_ram_pinned = false;   // it pins them (ROCm: within TTM's pages_limit)
+    bool expert_ram_must = false;     // with an expert off the cards it needs all of that: a smaller grant is no plan
 };
 
 // The model's identity (ARCH 3's ModelInfo).
@@ -470,6 +486,7 @@ public:
     struct BindInput {
         const mem::PlanResult* plan = nullptr;   // the planner's verdict (may be null: the engine plans itself today)
         const exec::Plan* exec = nullptr;        // the execution plan (may be null)
+        const mem::HostBook* ram = nullptr;      // the host's ledger and its free RAM (mem/host_book.hpp; may be null); outlives the model
     };
     virtual Status bind(const BindInput& in) = 0;
 
@@ -516,7 +533,7 @@ public:
     virtual void quiet() {}
     // The prompt tokens a prefill() call takes best, once bound (0: the host's default).
     virtual int read_chunk() const { return 0; }
-    // The host's stop flag (quit: a service stop): set once, before the first call. A family whose prefill
+    // The host's stop flag (a service stop, or the cancel of the chat whose read runs): handed over once, before the first call. A family whose prefill
     // works in pieces checks it between pieces and ends early with Status::stopped and `done` tokens written;
     // one-piece families ignore it and end at the call's end, as before.
     virtual void set_stop_flag(const std::atomic<bool>* /*flag*/) {}
@@ -528,6 +545,13 @@ public:
     // to that back (its cache regrown to at most the load's size); the bytes taken.
     virtual uint64_t give_way(int /*dev*/, uint64_t /*bytes*/) { return 0; }
     virtual uint64_t take_back(int /*dev*/, uint64_t /*bytes*/) { return 0; }
+    // The give-way table's rank 5 (expert_ram_tier, config::kGiveWayOrder): the family's expert RAM tier gives
+    // `bytes` back, coldest first (NemoChonk: NcExperts::give_ram - its experts fall to the file tier, a read
+    // re-stages them).  The bytes freed.  The RAM tier is global (no card).  (0: the family has no RAM tier.)
+    virtual uint64_t give_ram(uint64_t /*bytes*/) { return 0; }
+    // The RAM the experts' copies hold once bind() has returned, for a family whose copies stay as they are from then on
+    // (-1: they may still grow, or are not counted: all of ModelConfig::expert_ram_bytes is theirs).
+    virtual int64_t expert_ram_held() const { return -1; }
 };
 
 // ---- the family registry (ARCH 3's register_family; models/<family>/register.cpp) ------------------------
@@ -556,6 +580,9 @@ struct ModelConfig {
     // (-1: every slot the card reports); empty: the family's default (every expert on its card)
     std::vector<int64_t> cache_slots;
     std::vector<int64_t> stream_width;   // per cfg.devices entry: the stream stage's width the host booked (-1: the family's)
+    std::string kv;               // the K/V format, one of Caps::kv_formats (empty: the family's default)
+    int64_t kv_window = -1;       // the K/V window's cells a chat (0: none; -1: not settled yet, one may be used)
+    int64_t expert_ram_bytes = -1;   // what the plan granted of Placement::expert_ram_bytes (-1: none asked for, no plan)
     int64_t host_units = 0;       // the weight units kept in pinned host memory (Placement::host_units)
     int64_t host_units_loaded = 0;   // ... of them on the card from the load until the conversations need the room (give_way)
     bool drafter = true;          // the family's drafter on (DS4: the DSpark blocks)
@@ -597,6 +624,14 @@ inline const Family* find_family(std::string_view family) {
     auto it = family_table().find(std::string(family));
     return it == family_table().end() ? nullptr : &it->second;
 }
+
+// A pack's general.architecture -> the family that serves it, for a family that is not in every build (the host's own
+// table names the others).
+inline std::unordered_map<std::string, std::string>& arch_table() {
+    static std::unordered_map<std::string, std::string> t;
+    return t;
+}
+inline void register_arch(std::string_view arch, std::string_view family) { arch_table()[std::string(arch)] = std::string(family); }
 
 inline std::vector<std::string> family_names() {
     std::vector<std::string> out;

@@ -214,22 +214,30 @@ bool Glm5Model::win_alloc(int tmax, std::string& err) {
         if (F->L[(size_t) il].recr) W.kin_of[(size_t) il] = n_kda++;
     W.kin_layer = T * (3 * DI + 2 * (size_t) g.kda_head_dim + (size_t) g.n_head);
     const size_t f4 = sizeof(float);
-    const auto al = [](size_t b) { return (b + 255u) & ~(size_t) 255u; };
-    const size_t need = 2 * al(T * hcE * f4) + al(T * E * f4) * 3 + al(T * 8 * f4) * 2 + al(T * 16 * f4) +
-                        al(T * W.xq_s) + al(T * W.gq_s) + 2 * al(T * (size_t) g.q_lora * f4) + al(T * W.qrq_s) +
-                        al(T * (size_t) g.kv_lora * f4) + 2 * al(T * (size_t) g.idx_key * f4) +
-                        al(T * (size_t) g.idx_heads * f4) + al(T * (size_t) g.n_head * g.qk_nope * f4) +
-                        al(T * (size_t) g.idx_heads * g.idx_key * f4) + al(T * W.aq_s) +
-                        al(T * (size_t) g.n_expert * f4) + 2 * al(T * FF * f4) + 2 * al(T * (size_t) g.n_ff_dense * f4) +
-                        al(T * W.dhq_s) + al(TS * E * f4) + al(TS * W.xq_s) + al(TL * (size_t) g.n_vocab * f4) +
-                        al(TS * sizeof(int)) + al(TS * E * f4) + al((size_t) n_kda * W.kin_layer * f4) +
-                        // the absorbed MLA's rows and the tokens' cells
-                        2 * al(T * (size_t) g.n_head * g.kv_lora * f4) + al(T * (size_t) g.n_sel_max() * sizeof(int)) +
-                        // the batched MoE
-                        2 * al(T * 8 * 8) + 2 * al(T * 8 * f4) + al(T * E * f4) + al(T * f4) +
-                        al(T * ((size_t) FF / 32 * q8)) + al(T * E * f4) + al(T * 8 * ((size_t) g.n_ff_exp / 32 * q8)) +
-                        al(T * 8 * E * f4) + al(T * 8 * 8) + 3 * al((T * 8 + 1) * f4) + al(64) + al(T * 64) +
-                        (exl3_ ? al(T * 8 * (size_t) g.n_ff_exp * f4) : 0);
+    GlmWindowShape shape;
+    shape.T = T;
+    shape.TS = TS;
+    shape.n_embd = E;
+    shape.d_inner = DI;
+    shape.hc = (size_t) g.hc;
+    shape.n_ff = FF;
+    shape.n_ff_exp = (size_t) g.n_ff_exp;
+    shape.n_ff_dense = (size_t) g.n_ff_dense;
+    shape.q_lora = (size_t) g.q_lora;
+    shape.kv_lora = (size_t) g.kv_lora;
+    shape.idx_key = (size_t) g.idx_key;
+    shape.idx_heads = (size_t) g.idx_heads;
+    shape.n_head = (size_t) g.n_head;
+    shape.qk_nope = (size_t) g.qk_nope;
+    shape.v_head = (size_t) g.v_head;
+    shape.kda_head_dim = (size_t) g.kda_head_dim;
+    shape.n_expert = (size_t) g.n_expert;
+    shape.n_sel_max = (size_t) g.n_sel_max();
+    shape.vocab = (size_t) g.n_vocab;
+    shape.n_kda = (size_t) n_kda;
+    shape.head = l1_ == g.n_layers;
+    shape.exl3 = exl3_;
+    const size_t need = glm_window_bytes(shape);
     if (cudaMalloc(&W.arena, need) != cudaSuccess) {
         cudaGetLastError();
         W.arena = nullptr;

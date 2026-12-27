@@ -3,6 +3,7 @@
 
 #include "handshake.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -238,10 +239,26 @@ void EngineServer::reader(sched::HostLoop& loop) {
                 s.prompt = std::move(b.tokens);
                 s.max_new = b.max_new;
                 s.params = params_from(b.sampling.value_or(wire::Kv{}), &s.stop);
+                // host-logprobs-142: the request's logprobs=<n> (the server's OpenAI logprobs / top_logprobs,
+                // checked against this host's INFO logprobs=<n>): the alternatives a token's row reports, 0..20.
+                // Absent or not a number: none asked, none paid
+                if (b.sampling) {
+                    if (auto it = b.sampling->find("logprobs"); it != b.sampling->end()) {
+                        const double x = num(it->second);
+                        s.lp_top = x > 0 ? (int) std::min<double>(x, (double) sample::kTopLogprobs) : 0;
+                    }
+                }
                 s.hint = b.conv.value_or(0);
                 s.rank = b.rank.value_or(5);
                 s.pictures = std::move(pictures);
                 s.img_keys = std::move(img_keys);
+                // (the bgen k=v `root_doc`: a named shared-document cut, read as a number; anything else
+                //  is no cut - the host's root_scan stands, as for a request that names none)
+                if (b.sampling) {
+                    auto it = b.sampling->find("root_doc");
+                    if (it != b.sampling->end() && it->second.t == wire::Value::T::Int && it->second.i >= 0)
+                        s.root_doc = it->second.i;
+                }
                 loop.submit(std::move(s));
             } else if (kind == wire::Bstop::msg_kind) {
                 loop.cancel(wire::decode_bstop(f).slot);
@@ -310,6 +327,11 @@ void EngineServer::read_done(int slot, int64_t prompt, int64_t reused, double re
 
 void EngineServer::token(int slot, int32_t tok) {
     io_.write(wire::encode_batch_token(wire::BatchToken{(uint32_t) slot, {tok}, (uint16_t) slot}));
+}
+
+void EngineServer::token_lp(int slot, int32_t tok, const sample::LogprobRow& lp) {
+    io_.write(wire::encode_blp(wire::Blp{slot, sample::lp_fields(lp)}));   // (before the token's batch_token)
+    token(slot, tok);
 }
 
 void EngineServer::done(int slot, int64_t produced, const char* finish, double ms, int64_t accepted,

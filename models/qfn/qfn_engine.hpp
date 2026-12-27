@@ -262,6 +262,9 @@ struct LoadState {
     // ---- unit 1d, load_tiers()
     std::optional<strata::core::FileExpertSource> src;
     std::optional<strata::core::ArenaExpertSource> arena_src;
+    // the model host's: opens the experts' source out of the shared store in the place of the RAM arena ('ranked': the
+    // --expert-profile's pairs).  Empty: the engine's own sources.  Null + err: the load stops.
+    std::function<strata::core::ExpertSource*(const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err)> shared_experts;
     strata::core::ExpertSource* srcp = nullptr;
     std::optional<strata::core::ExpertCache> xcache;
     bool auto_cache = false;

@@ -498,13 +498,16 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
     return None
 
 
+def is_model_host(cfg: dict) -> bool:
+    """A config of the model host (saguaro-model): its files, context and parallel are top-level keys, no "args"."""
+    return cfg.get("engine") == "model-host" or \
+        Path(str(cfg.get("exe", ""))).name.lower().startswith("saguaro-model")
+
+
 def host_family(cfg: dict) -> str:
     """The family a model-host config serves ("engine": "model-host" or an exe named saguaro-model*): its
     "family" key, "" when it names none (the host reads the pack's architecture) or for any other engine."""
-    exe = Path(str(cfg.get("exe", ""))).name.lower()
-    if cfg.get("engine") != "model-host" and not exe.startswith("saguaro-model"):
-        return ""
-    return str(cfg.get("family") or "")
+    return str(cfg.get("family") or "") if is_model_host(cfg) else ""
 
 
 def family_of(cfg: dict) -> str:

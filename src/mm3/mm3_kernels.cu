@@ -816,7 +816,10 @@ __global__ void select_kernel(const float* bs, const int* pos, int T, int Hi, in
 constexpr int kG = 16, kTile = 64, kRow = 130;   // (K / V rows padded to 130 halves)
 // key kp's row: its VRAM row (with KV streaming its ring row, when the ring holds kp), else (host) its host row
 __device__ __forceinline__ size_t kv_row(const KvHost& hs, int kp, bool& host) {
-    if (hs.ring <= 0) return (size_t) kp;
+    if (hs.ring <= 0) {
+        host = kp < hs.split;
+        return (size_t) kp;
+    }
     const int r = kp % hs.ring;
     host = hs.tag[r] != kp;
     return host ? (size_t) kp : (size_t) r;
@@ -2720,7 +2723,9 @@ __global__ void kv_slot_kernel(int nblk, int blk, int pmax, KvHost hs, int* gmap
     if (b >= nblk || gmap[b] != -2) return;
     bool host = false;
     const int e = min(b * blk + blk - 1, pmax);
-    for (int kp = b * blk; kp <= e && !host; ++kp) host = hs.tag[kp % hs.ring] != kp;
+    if (hs.ring <= 0) host = b * blk < hs.split;
+    else
+        for (int kp = b * blk; kp <= e && !host; ++kp) host = hs.tag[kp % hs.ring] != kp;
     int sl = -1;
     if (host) {
         sl = atomicAdd(cnt, 1);
@@ -2731,7 +2736,7 @@ __global__ void kv_slot_kernel(int nblk, int blk, int pmax, KvHost hs, int* gmap
 __global__ void kv_copy_kernel(int blk, int Hkv, int pmax, KvHost hs, const int* gmap) {
     const int b = blockIdx.x, sl = gmap[b];
     if (sl < 0) return;
-    const int n = min(blk, pmax + 1 - b * blk);   // (positions of the block written so far)
+    const int n = min(blk, (hs.ring > 0 ? pmax + 1 : hs.split) - b * blk);   // (the block's positions the host holds)
     if (n <= 0) return;
     const size_t cb = (size_t) n * Hkv * 128 / 16, sb = (size_t) n * Hkv * 4 / 16;
     const size_t hc = (size_t) b * blk * Hkv * 128, gc = (size_t) sl * blk * Hkv * 128;
@@ -2748,7 +2753,7 @@ __global__ void kv_copy_kernel(int blk, int Hkv, int pmax, KvHost hs, const int*
 void kv_gather(const int* kept, int T, int Hkv, int topk, int nblk, int blk, int pmax, KvHost& hs, int* gmap, int cap,
                int* cnt, cudaStream_t s) {
     hs.gmap = nullptr;
-    if (hs.ring <= 0 || cap <= 0 || nblk <= 0 || blk != 128 || pmax < hs.ring) return;
+    if ((hs.ring <= 0 && hs.split <= 0) || cap <= 0 || nblk <= 0 || blk != 128 || pmax < hs.ring) return;
     cudaMemsetAsync(gmap, 0xff, (size_t) nblk * 4, s);
     cudaMemsetAsync(cnt, 0, 4, s);
     const int n = Hkv * T * topk;

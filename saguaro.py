@@ -2828,7 +2828,7 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
     installed config when there is one, else from the setup's options).  On a model whose engine answers several:
     above its engine's own cap, refused with the cap said (the engine runs no more, so the setup offers no more)."""
     n = getattr(a, "parallel", None)
-    if n is None:
+    if n is None or (cfg is not None and Q.is_model_host(cfg)):   # (the model host answers several, any family)
         return
     if family not in PARALLEL_FAMILIES:
         ik2 = ik2_cfg_shown(cfg) if cfg is not None else (IK2_SMALL_SHOWN if ik2_small(a) else IK2_SHOWN)
@@ -8224,7 +8224,7 @@ def server_command(cfg_path: Path, a) -> tuple:
         fail(f"--parallel {a.parallel} on Qwen4 on a Mac: the Mac engine runs at most {QWEN4_METAL_PARALLEL_MAX} "
              "conversations at once", f"pass --parallel {QWEN4_METAL_PARALLEL_MAX} or fewer")
     if getattr(a, "parallel", None) and (cfg.get("backend") != "metal" or qwen4_mac):   # --parallel given at a start:
-        if is_qfn_config(cfg):                                            #  kept in the config (other Mac models: one)
+        if is_qfn_config(cfg) or Q.is_model_host(cfg):                    #  kept in the config (other Mac models: one)
             cfg["parallel"] = a.parallel   # (saguaro-qfn takes no --parallel: its server's "parallel" is the engine's --batch)
         else:
             set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
@@ -8241,9 +8241,16 @@ def server_command(cfg_path: Path, a) -> tuple:
     flag = ("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else \
         "--model" if ik2 else "--gguf" if ling else "--pack"
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
-    for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 or ling else "the pack"),
-                    (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
+    on_host = Q.is_model_host(cfg)                     # (the model host's config: its files are top-level keys, no args)
+    if on_host:
+        pack = Path(cfg["pack"]) if cfg.get("pack") else None
+    needed = [(Path(cfg.get("exe", "")), "the engine"),
+              (pack, "the model's GGUF file" if metal or ik2 or ling or on_host else "the pack")]
+    if on_host and cfg.get("mtp_pack"):
+        needed.append((Path(cfg["mtp_pack"]), "the drafter's file"))
+    if not (on_host and cfg.get("tokenizer") in (None, "gguf")):       # ("gguf": read from the model file itself)
+        needed.append((Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer"))
+    for p, what in needed:
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
     # a model file changed after its pack was built (pack_stale, #155): the pack's places in it are wrong
@@ -8256,7 +8263,7 @@ def server_command(cfg_path: Path, a) -> tuple:
         if why is not None:
             fail(f"{cfg_path.name}: {why}, so its index of where the tensors sit is wrong",
                  f"run {ME} --setup --repack to build it again (a minute)")
-    if metal:                                          # (no pack: the engine reads every shard of the model itself)
+    if metal or on_host:                               # (no pack: the engine reads every shard of the model itself)
         for s in shard_set(pack):
             if not s.exists():
                 fail(f"{cfg_path.name}: the model's file {s.name} is missing ({s.parent})", f"run {ME} --setup to repair it")
@@ -8315,7 +8322,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     if not no_browser and (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         cmd.append("--open")
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
+    ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else cfg.get("max_context")
     gpus = str(a.gpus or a.gpu if a.gpus or a.gpu is not None else cfg.get("gpu", 0)).strip("[]").split(",")
     info = {"model": cfg.get("model_name", MODEL_NAME), "quant": (cfg.get("installer") or {}).get("quant"),
             "label": Q.config_label(cfg),                # ("MiniMax M3.1 · Maya-XS": what the screen's card shows)
@@ -8356,6 +8363,9 @@ def server_command(cfg_path: Path, a) -> tuple:
         say("  Loading takes a few minutes: the engine places the most-used experts of its layers in VRAM and the next")
         say("  ones in a pinned RAM tier (--resident-budget-gib, all but about 20 GB of the RAM); it reads the rest")
         say("  from the SSD when they are routed.")
+    elif on_host:
+        say("  Loading takes from half a minute to a few minutes: the engine reads the model file into VRAM (what does")
+        say("  not fit stays in RAM).")
     elif ds4:
         say("  Loading takes a few minutes: the engine places the experts in VRAM by how often they are used, copies the")
         say("  rest into RAM for its CPU lane and pins them - the first answers are the slowest.")
@@ -17122,7 +17132,7 @@ def write_config_nemochonk(a, pc: dict, meta: dict, d: Path, geometry: str, pack
                          {"model": files["model"].name,
                           **({"mmproj": files["mmproj"].name} if files.get("mmproj") else {}),
                           **({"mtp": files["mtp"].name} if files.get("mtp") else {})},
-                         devices=devices, parallel=par, max_context=ctx)
+                         devices=list(range(len(devices))), parallel=par, max_context=ctx)
     cfg.update({"cwd": str(ROOT), "gpu": devices, "port": port,
                 "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or []})
     if pc.get("backend") == "hip":
@@ -17168,7 +17178,7 @@ def write_config_glimmer(a, pc: dict, meta: dict, d: Path, pack_name: str, files
     old = read_json(cfg_path) if cfg_path.exists() else {}
     old = old or (prev if setup_family(prev or {}) == "glimmer" else {}) or {}
     devices = [int(g["index"]) for g in pc["gpus"]]
-    cfg = GL.host_config(d, MODEL_HOST_EXE, devices=devices, parallel=par, max_context=ctx,
+    cfg = GL.host_config(d, MODEL_HOST_EXE, devices=list(range(len(devices))), parallel=par, max_context=ctx,
                          files={"model": files["model"].name,
                                 **({"drafter": files["drafter"].name} if files.get("drafter") else {}),
                                 **({"mmproj": files["mmproj"].name} if files.get("mmproj") else {})},

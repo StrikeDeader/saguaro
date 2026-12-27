@@ -217,6 +217,7 @@ from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater, engine_stale_note  # noqa: E402
 import config_names  # noqa: E402  (tools/) the config name family: saguaro-<model>.json, the old maya- one found too
 from serve import host_copies  # noqa: E402  (several engines of one model behind this server)
+from serve import qfn_host  # noqa: E402  (a saguaro-qfn config over the model host)
 from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 import settings_schema  # noqa: E402  (tools/) the user-settings schema and the old-form mapping (1.4 P6)
@@ -1345,67 +1346,12 @@ def think_boundary(text: str) -> bool:
     after it."""
     return bool(_THINK_BOUNDARY.search(text))
 
-# ---- log-probabilities (OpenAI's `logprobs` / `top_logprobs`; the DeepSeek and GLM engines' GEN logprobs=<n> and LP lines).
-# The engine reports, for each token it writes, the token's logprob and its row's n most likely, from the model's
-# softmax after the request's penalties, at temperature 1 and before top_k / top_p / min_p (OpenAI's convention: the
-# same numbers whatever the request's temperature).  Only a request that asks gets them; an engine that does not say
-# INFO logprobs=<n> is refused with a 400.
-TOP_LOGPROBS_MAX = 20
-LOGPROB_FLOOR = -9999.0           # OpenAI's logprob for a token the model gives no chance (-inf is no JSON number)
-
-
-def logprobs_of(req: dict | None) -> int | None:
-    """The engine's logprobs=<n> for a request (n alternatives a token, 0..20), None when it does not ask.
-    OpenAI's chat completions: "logprobs": true asks, "top_logprobs" (0..20, 0 when absent) says how many alternatives;
-    top_logprobs without logprobs true, or a value of the wrong type, is a 400 (ValueError) naming the field.  (The
-    Responses API's include / top_logprobs arrive here in this form: serve/responses.py's normalize_request.)"""
-    lp, top = (req or {}).get("logprobs"), (req or {}).get("top_logprobs")
-    if lp is not None and not isinstance(lp, bool):
-        raise ValueError("logprobs: true or false")
-    if isinstance(top, str) and re.fullmatch(r"\s*\d+\s*", top):
-        top = int(top)
-    if top is not None:
-        if isinstance(top, bool) or not isinstance(top, int) or not 0 <= top <= TOP_LOGPROBS_MAX:
-            raise ValueError(f"top_logprobs: an integer from 0 to {TOP_LOGPROBS_MAX}")
-        if lp is not True:
-            raise ValueError("top_logprobs: it needs \"logprobs\": true")
-    return (top or 0) if lp is True else None
-
-
-def logprobs_asked(req: dict | None) -> int | None:
-    """logprobs_of() for a request already checked (Service.check_request): None for one it would refuse."""
-    try:
-        return logprobs_of(req)
-    except ValueError:
-        return None
-
-
-class LpToken(int):
-    """A token id from an engine asked for logprobs: the id itself, as every token goes through the server (the stop
-    ids, the loop guard, fair slices), with its LP line's figures in `lp` - (its logprob, [(id, logprob), ...] its
-    row's most likely, most likely first) - or None when the engine wrote none for it."""
-    lp = None
-
-
-def parse_lp(fields: list[str]):
-    """An LP line's fields after its tag (`LP [<rid>]`): `<id> <logprob> <id>:<logprob> ...` -> (id, logprob,
-    [(id, logprob), ...]); None for a line that does not read (cut short)."""
-    try:
-        top = []
-        for f in fields[2:]:
-            i, _, v = f.partition(":")
-            top.append((int(i), float(v)))
-        return int(fields[0]), float(fields[1]), top
-    except (IndexError, ValueError):
-        return None
-
-
-def lp_attach(tok: LpToken, fields: list[str]) -> LpToken:
-    """The token's LP line (its fields after the tag) into tok.lp, when the line is that token's."""
-    got = parse_lp(fields)
-    if got is not None and got[0] == int(tok):
-        tok.lp = (got[1], got[2])
-    return tok
+# ---- log-probabilities (OpenAI's `logprobs` / `top_logprobs`; the engines' GEN logprobs=<n> and LP lines, and
+# the model host's blp frames).  The definitions live in serve/logprobs.py (host-logprobs-142: the engines'
+# drivers import them from there); re-exported here, as serve/test_logprobs.py and the QFN path's have always
+# imported them from serve.server.
+from serve.logprobs import (LOGPROB_FLOOR, LpToken, TOP_LOGPROBS_MAX,  # noqa: E402
+                            logprobs_asked, logprobs_of, lp_attach, parse_lp)
 
 
 def ik2_decode_stats(line: str) -> dict | None:
@@ -13249,6 +13195,15 @@ def main() -> int:
     stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}   # (a BOM: Notepad)
     kind = "mock" if a.engine == "mock" else engine_kind(cfg)
+    if kind == "batch" and qfn_host.wanted(cfg):        # (SAGUARO_QFN_HOST=1: this config over the shared model host)
+        from serve import qfn_engine as QE
+        try:
+            cfg = qfn_host.to_host(cfg, QE.engine_args(cfg), VAR_DIR / "qfn-host")
+        except ValueError as e:
+            ap.error(str(e))
+        kind = engine_kind(cfg)
+        print(f"[saguaro] {qfn_host.SWITCH}=1: the model host serves this config; its own way: "
+              + "; ".join(cfg.pop("host_notes")), flush=True)
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")

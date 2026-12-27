@@ -11,6 +11,8 @@ using Pic = strata::core::ConversationImageKey;
 using strata::program::slot_ids_continue;
 using strata::program::slot_leaves_conversation;
 using strata::program::slot_persist_wanted;
+using strata::program::slot_take_after_save;
+using strata::program::SlotTake;
 
 namespace {
 Pic pic(int64_t start, uint64_t hash) { return Pic{start, hash}; }
@@ -69,6 +71,11 @@ int main() {
     // the last answers asked again, a tail rewritten: the same conversation
     CHECK(!slot_leaves_conversation(198851, 190000));
     CHECK(!slot_leaves_conversation(8000, 4000));
+
+    // the slot changes conversations: only a busy engine makes the new one wait, a failed save never does
+    CHECK(slot_take_after_save(true, false) == SlotTake::go);
+    CHECK(slot_take_after_save(false, true) == SlotTake::wait);
+    CHECK(slot_take_after_save(false, false) == SlotTake::go_unsaved);
 
     if (fails == 0) std::printf("slot_persist_test: ok\n");
     return fails == 0 ? 0 : 1;

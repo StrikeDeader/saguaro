@@ -56,6 +56,8 @@ struct ForesightSwap {
         const uint8_t* src = nullptr;        ///< the host blob being copied in
         uint64_t bytes = 0;
         void* ev = nullptr;                  ///< cudaEvent_t on the layer's card
+        uint64_t src_epoch = 0;              ///< reader_fence async hold for `src`, until the copy lands
+        bool src_hold = false;
     };
 
     int slots = 0, budget = 32, admit = 1, depth = 4;
@@ -120,6 +122,7 @@ struct ForesightSwap {
 
 private:
     bool request_locked(ExpertSource* src, int64_t layer, int32_t expert, bool predicted);
+    void release_src_hold(Slot& sl);   // the async hold for sl.src, once its copy has landed (or failed)
     std::mutex smu_;                         ///< slot, where, card_* and the counters: the pool thread and the look-ahead thread
     std::mutex mu_;
     std::condition_variable cv_;

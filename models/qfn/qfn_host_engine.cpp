@@ -4,6 +4,7 @@
 #include "qfn_host_engine.hpp"
 
 #include "qfn_engine.hpp"
+#include "qfn_tier.hpp"
 #include "qfn_split.hpp"
 
 #include "saguaro_qfn/core/capture_lock.hpp"
@@ -14,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 
 namespace saguaro::model::qfn {
@@ -68,6 +70,16 @@ public:
         }
         st.drive->d.plan = ver_.plan_sink();
         st.drive->d.pcie_num = std::clamp((int) (o.pcie_frac * 256.0 + 0.5), 0, 256);
+        if (host_experts_on()) {
+            if (st.host_res.empty()) return fail(err, "the adaptive expert tier needs the residency table (--expert-profile)");
+            tier_ = std::make_unique<TierLoop>(st, ver_);
+            if (!tier_->init()) return fail(err, "the adaptive expert tier could not start");
+            std::fprintf(stderr, "[host] SAGUARO_QFN_HOST_EXPERTS=1: %lld of %lld experts on the card, the rest %s; every %d windows up "
+                                 "to %d of them change places, the CPU lane computes what the link is too slow for (PCIe share %s)\n",
+                         (long long) std::count_if(st.host_res.begin(), st.host_res.end(), [](int32_t s) { return s >= 0; }),
+                         (long long) st.host_res.size(), st.srcp == &*st.arena_src ? "in RAM" : "in the model file",
+                         o.adapt_every, o.adapt_swaps, o.pcie_frac_auto ? "automatic" : "fixed");
+        }
         return reset(err);
     }
 
@@ -92,10 +104,13 @@ public:
         d.experts = 0;
         d.failed = false;
         int32_t picks[kHostWindow] = {};
+        if (tier_ && !tier_->before_window(err)) return false;
         // (head false: the logits are in the window either way, the host samples)
         if (!step_.window_run(nullptr, n, tokens, pos0, false, picks, err)) return false;
         if (d.failed) return fail(err, d.fail != nullptr ? d.fail : "the expert pool failed");
+        if (tier_) tier_->window_ran();
         if (ver_.nonfinite_row() >= 0) return fail(err, "non-finite logits (#879)");
+        if (tier_) tier_->round();
         return step_.window_commit(nullptr, n, err);
     }
 
@@ -105,6 +120,10 @@ public:
         return (src != nullptr && cudaMemcpy(dst, src, (size_t) vocab_ * sizeof(float), cudaMemcpyDeviceToDevice) == cudaSuccess &&
                 cudaStreamSynchronize(nullptr) == cudaSuccess) ||   // (a card-to-card copy returns before it lands)
                fail(err, "the logits could not be copied on the card");
+    }
+
+    ~Engine() override {
+        if (tier_) tier_->save_profile("exit");
     }
 
 private:
@@ -152,6 +171,7 @@ private:
     SplitDrive split_;
     SplitHandoffs handoffs_;
     strata::core::CudaStep step_;
+    std::unique_ptr<TierLoop> tier_;   // after the window it reads
     int64_t vocab_ = 0;
 };
 

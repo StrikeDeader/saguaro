@@ -27,4 +27,18 @@ inline int64_t root_scan(std::span<const int32_t> ids, int32_t turn, int64_t min
     return at >= min_root ? at : -1;
 }
 
+// A named cut inside the first user message (docs/research/SHARED-OPENINGS.md section 3): the position
+// `cut`, kept only when it lies past the leading run's end (root_scan at min_root 1: the shared system
+// opening's end), before the last turn boundary, and at or past `min_root`; else -1 (the caller's scan
+// stands).  The state at `cut` is the state read at exactly [0, cut), so a later chat mounts it only
+// while its prompt starts with those same tokens (Store::find_root's strict prefix).
+inline int64_t root_cut(std::span<const int32_t> ids, int32_t turn, int64_t min_root, int64_t cut) {
+    if (turn < 0 || min_root <= 0 || cut < min_root || cut >= (int64_t) ids.size()) return -1;
+    const int64_t leading = root_scan(ids, turn, 1);
+    if (leading < 0 || cut <= leading) return -1;
+    for (int64_t i = (int64_t) ids.size() - 1; i >= 1; --i)
+        if (ids[(size_t) i] == turn) return cut < i ? cut : -1;
+    return -1;
+}
+
 }  // namespace saguaro::conv

@@ -24,6 +24,7 @@ namespace strata::metal_engine {   // 1.3.11: an idle conversation's K/V gives w
 bool window_kv_short(const strata::core::SessionState* ss, int64_t want, std::string& why);
 bool window_kv_holds(const strata::core::SessionState* ss);
 uint64_t window_kv_give(const strata::core::SessionState* ss);
+uint64_t window_kv_taken();
 void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 }
 #endif
@@ -229,6 +230,7 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro_qfn/program/vlen_pause.hpp"
 #include "saguaro_qfn/program/vlen_preempt.hpp"
 #include "saguaro_qfn/program/fast_lane.hpp"
+#include "saguaro_qfn/program/turn_bases.hpp"   // what a turn save may leave out (TurnHold)
 #include "saguaro_qfn/program/stall_watch.hpp"   // PLAN-no-hard-stalls step 2: the batch stall detector's policy
 #include "saguaro_qfn/program/admit_reuse.hpp"
 #include "saguaro_qfn/program/conv_identity.hpp"   // PLAN-p5-conv-identity item 5: the engine's continuation identity and placement
@@ -269,6 +271,9 @@ void window_kv_take(const strata::core::SessionState* ss, int64_t cells);
 #include "saguaro_qfn/serve/read_beat.hpp"   // (P4 item 1's sixteenth unit: the fast-lane read + the decode-turn gate - the map's R72 - moved to saguaro_qfn/serve/; the header reaches ../conv/checkpoint.hpp, so this include sits with it - the Windows order above is unchanged)
 #include "saguaro_qfn/config/options.hpp"   // (P4 split's M1, PLAN-p4-qfn-host-api step 1: the map's config/ leaf - R85's Options struct + R09's apply_repeatable + R13's parse_i64_list - moved to include/saguaro_qfn/config/; the fill points stay and the re-exports stand where the blocks stood.  CPU-safe, so it sits after the read_beat seat and the Windows order above is unchanged)
 #include "saguaro_qfn/config/env.hpp"       // (R05's read-once env helpers, the same move; the env reads ride src/config/env.cpp - the map's C5)
+#include "../../../../models/qfn/qfn_kv_room.hpp"   // the elastic K/V, the same
+#include "../../../../models/qfn/qfn_tier.hpp"      // the adaptive expert tier the serve loop and the model host share
+#include "../../../../models/qfn/qfn_resident.hpp"  // the resident RAM copy, the same
 #include "load_helpers.hpp"   // the helpers main() shares with QfnEngine::load()
 #include "saguaro_qfn/platform/pcie_probe.hpp"      // (P4 split's M2, PLAN-p4-qfn-host-api step 2: the map's R25 - the PCIe/pool probes + PcieAuto + the warm-thread globals - moved to saguaro_qfn/platform/pcie_probe.{hpp,cpp}; the re-exports stand where the region stood.  Not CPU-only - the Metal build compiles the .cpp under metal_compat - so it sits after the M1 seats and the Windows order above is unchanged)
 #include "saguaro_qfn/platform/numa_placement.hpp"  // (R86's placement half, the same move; the block's two state stay in main() and the numa_placement call stands where the block stood)
@@ -349,80 +354,13 @@ using strata::config::slot_ckpt_move_env;
 using strata::config::slot_copy_batchsync_env;
 
 // perf-review D-4: the lent slots are refilled with queued copies and one wait; SAGUARO_REFILL_BLOCKING=1 waits on each
-// A file-backed arena on AMD (SAGUARO_ARENA_MMAP; the engine raises ROCclr's pin-in-place threshold, see main): an
-// adaptive swap copies one expert straight from the mapped file.  Through ROCclr's staging that copy blocks the host
-// (decode windows of 150+ ms); instead the batch's pages are locked here for the async copies and unlocked when they
-// have landed (unpin_blobs), so the release that follows can hand them back.  Neighbouring experts share a page and
-// a copy from a range only PART of which is registered fails ("invalid argument"), so the page ranges are merged
-// first and each merged span is registered once.  A span that does not register is copied through the staging
-// path.  Portable: a layer split copies to either card.
-// Whether pin_blobs locks anything (AMD on Linux with SAGUARO_ARENA_MMAP=1): the callers only gather the swaps' spans
-// then - `blob()` is not free (it counts reads, and the file tier may assemble the blob), so the default runs skip it.
-bool pin_blobs_on() {
-#if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && !defined(_WIN32)
-    static const bool on = std::getenv("SAGUARO_ARENA_MMAP") && std::getenv("SAGUARO_ARENA_MMAP")[0] == '1';
-    return on;
-#else
-    return false;
-#endif
-}
-// #884 (HIP, opt-in SAGUARO_HIP_ADAPT_KERNEL_COPY=1): an adaptive swap's host-to-device copy as a kernel on the refill stream
-// instead of a copy-engine (SDMA) memcpy.  2x RX 6900 XT hung after a long prompt only with the MMQ prompt path, adaptive swaps
-// AND SDMA together (any one off avoids it; the barrier packet that never passes is a ROCm-side problem, #884).  This keeps
-// the swaps off SDMA without turning SDMA off for the prompt read (HSA_ENABLE_SDMA=0 costs 10-24% of it).  Needs the source to
-// be mapped, 16-byte aligned memory (the registered arena); anything else takes the normal cudaMemcpyAsync.
-cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_t st) {
-#if defined(SAGUARO_USE_HIP)
-    static const bool kernel = [] {
-        const char* e = std::getenv("SAGUARO_HIP_ADAPT_KERNEL_COPY");
-        const bool on = e != nullptr && e[0] == '1';
-        if (on) std::fprintf(stderr, "saguaro: SAGUARO_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps copy with a kernel, not SDMA (#884)\n");
-        return on;
-    }();
-    if (kernel && bytes % 16 == 0 && ((uintptr_t) src & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
-        void* dsrc = nullptr;
-        if (cudaHostGetDevicePointer(&dsrc, const_cast<void*>(src), 0) == cudaSuccess && dsrc != nullptr) {
-            strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) (bytes / 4), (void*) st);
-            return cudaGetLastError();
-        }
-        (void) cudaGetLastError();   // not registered / not mapped: the ordinary copy
-    }
-#endif
-    return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
-}
+// the adaptive tier's helpers moved to qfn_tier.cpp with the tier (the one-shot --spec run below has its own loop)
+using saguaro::model::qfn::pin_blobs_on;
+using saguaro::model::qfn::adapt_copy_h2d;
+using saguaro::model::qfn::pin_blobs;
+using saguaro::model::qfn::unpin_blobs;
 // qfn-host-u1a-143 (unit 1a): hip_stamp_copies() moved out to models/qfn/qfn_engine.cpp - only the moved
 // load() calls it (the old :1929 seat moved with the span).
-int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>& live) {
-    int failed = 0;   // ranges left pageable (a copy from them still works, through the driver's staging)
-#if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && !defined(_WIN32)
-    if (!pin_blobs_on() || r.empty()) return 0;
-    for (auto& [a, e] : r) { a &= ~(uintptr_t) 4095; e = (e + 4095) & ~(uintptr_t) 4095; }
-    std::sort(r.begin(), r.end());
-    size_t k = 0;
-    for (size_t i = 1; i < r.size(); ++i) {
-        if (r[i].first <= r[k].second) r[k].second = std::max(r[k].second, r[i].second);
-        else r[++k] = r[i];
-    }
-    r.resize(k + 1);
-    for (const auto& [a, e] : r) {
-        if (strata::mem_route::routed_cudaHostRegister((void*) a, (size_t) (e - a), cudaHostRegisterReadOnly | cudaHostRegisterPortable) ==
-            cudaSuccess)
-            live.push_back((void*) a);
-        else {
-            (void) cudaGetLastError();
-            ++failed;
-        }
-    }
-#else
-    (void) r; (void) live;
-#endif
-    return failed;
-}
-void unpin_blobs(std::vector<void*>& v) {
-    for (void* p : v) (void) strata::mem_route::routed_cudaHostUnregister(p);
-    (void) cudaGetLastError();
-    v.clear();
-}
 
 // The Monitor's VRAM line on Metal: the decode window holds the weights, the K/V, the expert arena and the
 // prompt's buffers itself (the host code's device copies were given back).  MU-1 (ref/DESIGN-metal-unify.md
@@ -463,71 +401,8 @@ static const char* pipe_dbg_env(const char* name) {
     return on ? std::getenv(name) : nullptr;
 }
 
-// The resident RAM mode and the adaptive tier.  A swap copies `in` (held in RAM) into the slot of `out` (held only
-// by that slot).  Before the slot is overwritten, `out`'s bytes are copied back from it into an exchange buffer, so
-// the CPU computes `out` from RAM while the swap is in flight; when the swap has landed, `commit_exchanges` moves
-// them into `in`'s place in RAM.  The RAM copy then again holds exactly the experts no core slot does, and no swap
-// reads the file.  Swaps that need no exchange (`out` in the lend region is held in RAM already; or `in` is not) go
-// on as before; ones beyond the buffers' room wait for a later round.  Runs on the adaptive tier's thread while the
-// GPU commits and drafts: the copies back are on its stream, and waited for before the refills are queued.
-//
-// With a layer split, `host_res` holds slot numbers of WHICHEVER cache owns the layer, so the copy back must read the
-// owning card's cache on that card's stream: `locate(layer)` names them (cache, stream, device; -1 = CUDA0).  Reading
-// a later stage's slot number out of CUDA0's cache copied another expert's bytes into RAM - the resident mode with a
-// split then computed some experts from the wrong weights after the first adaptive swaps (garbage output).
-struct SwapHome {
-    strata::core::ExpertCache* cache;
-    cudaStream_t stream;
-    int dev;
-};
-template <class Swap, class Locate>
-bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector<int32_t>& host_res,
-                          int64_t n_expert, std::vector<Swap>& swaps, Locate locate) {
-    if (!src.complement_ready() || swaps.empty()) return true;
-    struct Staged { int32_t layer, in, out; int64_t q; };
-    std::vector<Staged> staged;
-    std::vector<SwapHome> used;
-    std::vector<Swap> kept;
-    kept.reserve(swaps.size());
-    for (const Swap& s : swaps) {
-        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
-        const int64_t q = (int64_t) staged.size();
-        if (q >= src.exchange_capacity()) continue;
-        const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
-        if (slot < 0) continue;
-        const SwapHome home = locate(s.layer);
-        const strata::core::OnDevice on(home.dev);
-        if (const cudaError_t e = cudaMemcpyAsync(src.exchange_buffer(q, s.layer), home.cache->device_slot(slot),
-                            (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer), cudaMemcpyDeviceToHost,
-                            home.stream); e != cudaSuccess) {
-            std::fprintf(stderr, "saguaro: copy back of layer %d slot %d (device %d) failed: %s\n", (int) s.layer,
-                         (int) slot, home.dev, cudaGetErrorString(e));
-            return false;
-        }
-        bool seen = false;
-        for (const SwapHome& u : used) seen = seen || u.stream == home.stream;
-        if (!seen) used.push_back(home);
-        staged.push_back({s.layer, s.in, s.out, q});
-        kept.push_back(s);
-    }
-    if (!staged.empty()) {
-        for (const SwapHome& u : used) {
-            const strata::core::OnDevice on(u.dev);
-            if (const cudaError_t e = cudaStreamSynchronize(u.stream); e != cudaSuccess) {
-                std::fprintf(stderr, "saguaro: copy back sync (device %d) failed: %s\n", u.dev, cudaGetErrorString(e));
-                return false;
-            }
-        }
-        for (const Staged& x : staged)
-            if (!src.stage_exchange(x.layer, x.in, x.out, x.q)) {
-                std::fprintf(stderr, "saguaro: stage_exchange refused layer %d in %d out %d\n", (int) x.layer,
-                             (int) x.in, (int) x.out);
-                return false;
-            }
-    }
-    swaps.swap(kept);
-    return true;
-}
+using saguaro::model::qfn::SwapHome;
+using saguaro::model::qfn::resident_stage_swaps;
 
 // P4 split's M1 (PLAN-p4-qfn-host-api step 1; the map's config/ leaf, R85 + R09): the Options struct - the file's
 // central shared state (the map's 4.1) - and apply_repeatable moved verbatim to saguaro_qfn/config/
@@ -562,60 +437,9 @@ using saguaro::model::qfn::GpuStage;   // (moved to models/qfn/qfn_engine.hpp wi
 
 using strata::program::load::mem_mark;
 
-/// SAGUARO_ADAPT_CHECKRES=1: before a verify window, the device's residency table read back into `back` and
-/// compared with the host's (the pool's plan); the mismatched entries, the first ones reported.
-int64_t res_check(const int32_t* d_res, const std::vector<int32_t>& host_res, std::vector<int32_t>& back,
-                  int64_t n_expert, int64_t window) {
-    if (cudaMemcpy(back.data(), d_res, host_res.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        std::fprintf(stderr, "saguaro: res check: the read-back failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-        return 0;
-    }
-    static int printed = 0;
-    int64_t bad = 0;
-    for (size_t i = 0; i < host_res.size(); ++i)
-        if (back[i] != host_res[i]) {
-            ++bad;
-            if (printed < 20) {
-                ++printed;
-                std::fprintf(stderr, "saguaro: res check: window %lld layer %lld expert %lld: host %d, device %d\n",
-                             (long long) window, (long long) (i / (size_t) n_expert), (long long) (i % (size_t) n_expert),
-                             (int) host_res[i], (int) back[i]);
-            }
-        }
-    return bad;
-}
-
-/// The pre-launch hook's patch: the changed entries of the host's residency table (`idx`) as (index, entry) pairs into
-/// the mapped `pairs` (room for `cap`); their count, or -1 when they do not fit (then the whole table goes up).
-int64_t res_patch_pairs(const std::vector<int32_t>& idx, const std::vector<int32_t>& host_res, int32_t* pairs, size_t cap) {
-    if (pairs == nullptr || idx.size() > cap) return -1;
-    for (size_t k = 0; k < idx.size(); ++k) {
-        pairs[2 * k] = idx[k];
-        pairs[2 * k + 1] = host_res[(size_t) idx[k]];
-    }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    return (int64_t) idx.size();
-}
-
-/// Mapped host memory for res_patch_pairs (portable: every card of a layer split reads it), or null.  The kernels read
-/// it at the host's address: each of `devs` (-1: the current device) must map it there, else the whole table goes up.
-int32_t* res_pairs_alloc(size_t cap, const std::vector<int>& devs) {
-    void* p = nullptr;
-    if (strata::mem_route::routed_cudaHostAlloc(&p, cap * 2 * sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return nullptr;
-    }
-    for (int dev : devs) {
-        const strata::core::OnDevice on(dev);
-        void* d = nullptr;
-        if (cudaHostGetDevicePointer(&d, p, 0) != cudaSuccess || d != p) {
-            (void) cudaGetLastError();
-            (void) strata::mem_route::routed_cudaFreeHost(p);
-            return nullptr;
-        }
-    }
-    return (int32_t*) p;
-}
+using saguaro::model::qfn::res_check;
+using saguaro::model::qfn::res_patch_pairs;
+using saguaro::model::qfn::res_pairs_alloc;
 
 // P4 item 1's tenth unit (PLAN-p4-unit-10; the map's M7 first slice, R22): the conversation checkpoint
 // machinery - JobThread, the ImgKey / ConvCheckpoint / ConvStateSizes aliases, fnv1a, conv_state_sizes,
@@ -877,11 +701,9 @@ int main(int argc, char** argv) {
     GpuStage* const last_st = st.last_st;
     const bool mtp_first = st.mtp_first;
     std::vector<std::pair<int32_t, int32_t>>& profile = st.profile;
-    std::vector<std::pair<int32_t, int32_t>>& profile_loaded = st.profile_loaded;
     const bool pf_borrow = st.pf_borrow;
     bool pipe_auto_stateful = st.pipe_auto_stateful;
     strata::exec::SplitSearchState& split_search_state = *st.split_search_state;
-    std::vector<std::pair<int32_t, int32_t>>& profile_all = st.profile_all;
     std::string& numa_why = st.numa_why;
     std::string& pipe_auto_path = st.pipe_auto_path;
     std::string& pipe_auto_layout = st.pipe_auto_layout;
@@ -1213,287 +1035,14 @@ int main(int argc, char** argv) {
         [](const std::string& path, std::string& why) { return strata::platform::drive_read_gbps(path, why); },
         g_last_h2d_gbps};
     strata::mem::chunk_ceiling(chunk_plan);
-    // ---- THE ELASTIC K/V (--kv-grow; vmm.hpp).  Allocated for the whole --max-context up front, the K/V of a 262K
-    // context (3.35 GiB with the drafter's at int8) takes VRAM the expert cache could hold more experts in.  Now the K/V pools hold physical memory only for the cells
-    // the requests reach.  When a request needs more, slots just below the prompt path's loan give up their experts
-    // (the CPU computes those from RAM, like any miss) and their whole chunks are mapped into the K/V; a later short
-    // request hands them back and the slots are refilled with the profile's hottest experts.  Neither side's
-    // addresses move, so every captured graph stays valid.  The context is never smaller: --max-context cells always
-    // fit, the cache simply holds fewer experts while a long one is live.
-    // P124e (round 10, manager card): SAGUARO_DEBUG_SLOT_GUARD=1 (core/slot_give_guard.hpp).  The two providers
-    // are set where their data exists (guard_loans where pf_parts has its lend lines, guard_regions with gv);
-    // every give path calls them when the guard is on.  They read LIVE state: kvg.lo/top, gv.lo/top, first_now.
-    std::function<std::vector<strata::core::GiveLoan>(const void*)> guard_loans;
-    std::function<std::vector<strata::core::GiveRegion>(const void*)> guard_regions;
-    struct KvGrow {
-        bool on = false;
-        int64_t top = 0, lo = 0;          // slots [lo, top) hold no expert; their whole chunks may be with the K/V
-        int64_t floor = 128;              // the cache keeps at least these slots
-        int64_t step = 8192;              // the K/V grows in whole steps of cells
-        int64_t cells = 0;                // what every K/V pool holds now
-        std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
-        int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
-    } kvg;
-    auto kvg_start = [&](int64_t top) {
-        kvg.on = strata::core::qsa_kv_elastic() && xcache.vmm_range() != nullptr && d_res != nullptr &&
-                 !host_res.empty() && srcp != nullptr && top > kvg.floor;
-        if (!kvg.on) return;
-        kvg.top = kvg.lo = top;
-        kvg.cells = strata::core::qsa_kv_elastic_cells();
-        if (const char* v = std::getenv("SAGUARO_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
-        // tests: the cache keeps this many slots (its size: the K/V grows into new VRAM only)
-        if (const char* v = std::getenv("SAGUARO_KV_GROW_FLOOR"); v != nullptr && std::atoll(v) > 0) kvg.floor = std::atoll(v);
-        std::fprintf(stderr, "saguaro generate: elastic K/V: %lld of %lld cells in VRAM (%.2f of %.2f GiB); the expert "
-                             "cache (%lld slots) gives the K/V room below slot %lld as the context grows\n",
-                     (long long) kvg.cells, (long long) o.max_context,
-                     (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                     (double) strata::core::qsa_kv_elastic_full_bytes() / 1073741824.0, (long long) xcache.slots(),
-                     (long long) top);
-    };
-    // Room for `cells` cells (rounded up to a step).  `quiesce` must leave nothing running on the device and land
-    // the adaptive tier's swaps (a swap in flight could still be writing a slot given up here).
-    auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool {
-        if (!kvg.on || cells <= kvg.cells) return true;
-        const int64_t target = std::min<int64_t>(o.max_context, (cells + kvg.step - 1) / kvg.step * kvg.step);
-        const int64_t need = strata::core::qsa_kv_elastic_need(target);
-        if (need == 0) { kvg.cells = strata::core::qsa_kv_elastic_cells(); return true; }
-        quiesce();
-        strata::core::VmmRange& r = *xcache.vmm_range();
-        const uint64_t G = strata::core::vmm_granularity();
-        // SAGUARO_DEBUG_SLOT_GUARD: the snapshot the loop's gives check against (the live loan, gv's region).
-        std::vector<strata::core::GiveLoan> s_loans;
-        std::vector<strata::core::GiveRegion> s_regions;
-        if (strata::core::slot_give_guard_on()) {
-            if (guard_loans) s_loans = guard_loans(&xcache);
-            if (guard_regions) s_regions = guard_regions(&xcache);
-        }
-        std::vector<int32_t> owner;   // slot -> residency index
-        // The slots given up are the ones just below the prompt path's loan, and the loan is most of the cache: they
-        // hold experts of middling heat.  So an expert there that is hotter than the coldest one in the loan region
-        // moves into that one's slot (a device copy), and the coldest is given up instead - the cache then holds what
-        // a smaller cache would.  Heat: the adaptive tier's routing counts, then the profile's rank.
-        std::vector<int32_t> rank;
-        std::vector<std::pair<float, int32_t>> cold;   // the loan region's residents, hottest first
-        auto heat = [&](int32_t i) -> float {
-            const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
-            return u * 1048576.0f - (float) rank[(size_t) i];
-        };
-        const auto& lay = strata::kernels::cpu::expert_layout();
-        int64_t gave = 0, moved = 0;
-        auto freeable = [&]() -> int64_t {   // mapped chunks wholly inside [lo, top): a chunk a live slot shares stays
-            const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
-            const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-            int64_t k = 0;
-            for (int64_t c = c0; c < c1; ++c) k += r.mapped(c) ? 1 : 0;
-            return k;
-        };
-        // P124e r11: a move never lands in an active prompt loan (the read's buffers live in [first_now, slots))
-        int64_t lend_lo = xcache.slots();
-        if (guard_loans)
-            for (const auto& l : guard_loans(&xcache)) if (l.first >= 0) lend_lo = std::min<int64_t>(lend_lo, l.first);
-        while ((int64_t) kvg.spare.size() + freeable() < need && kvg.lo > kvg.floor) {
-            if (owner.empty()) {
-                owner.assign((size_t) xcache.slots(), -1);
-                for (size_t i = 0; i < host_res.size(); ++i)
-                    if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
-                rank.assign(host_res.size(), (int32_t) profile.size());
-                for (size_t r = 0; r < profile.size(); ++r)
-                    rank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
-                for (size_t i = 0; i < host_res.size(); ++i)
-                    if (host_res[i] >= kvg.top && host_res[i] < lend_lo) cold.emplace_back(heat((int32_t) i), (int32_t) i);
-                std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-            }
-            --kvg.lo;
-            ++gave;
-            if (strata::core::slot_give_guard_on())   // the slot itself must be the cache's to give
-                strata::core::slot_give_guard(&xcache, {"kvg CUDA0", "gives a slot up for the K/V", kvg.lo,
-                                                        kvg.lo + 1,
-                                                        (int64_t) (xcache.slot_offset(kvg.lo) / G),
-                                                        (int64_t) ((xcache.slot_offset(kvg.lo + 1) + G - 1) / G)},
-                                               s_loans, s_regions);
-            if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
-                const int64_t layer = oi / g.n_expert;
-                int32_t vi = -1;
-                if (!cold.empty() && cold.back().first < heat(oi)) {
-                    vi = cold.back().second;
-                    const int32_t vs = host_res[(size_t) vi];
-                    if (strata::core::slot_give_guard_on())   // the hot expert's target is a cache slot, never a loan's
-                        strata::core::slot_give_guard(&xcache, {"kvg CUDA0", "moves a hotter expert into a slot",
-                                                                vs, vs + 1, -1, -1}, s_loans, s_regions);
-                    if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
-                        cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
-                                   (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
-                        vi = -1;
-                    else {
-                        cold.pop_back();
-                        host_res[(size_t) oi] = vs;
-                        host_res[(size_t) vi] = strata::core::kNotResident;
-                        ++moved;
-                    }
-                }
-                if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
-                ++kvg.evicted;
-            }
-        }
-        // a device-to-device cudaMemcpy does not wait for the copy: the moves still read the slots given up, and a
-        // chunk unmapped under a copy faults it (the error then sticks to whatever runs next)
-        if (gave > 0 && strata::core::device_sync() != cudaSuccess) {
-            std::fprintf(stderr, "saguaro: moving experts for the K/V failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-            return false;
-        }
-        {
-            const int64_t c0 = (int64_t) ((xcache.slot_offset(kvg.lo) + G - 1) / G);
-            const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-            if (strata::core::slot_give_guard_on())   // the whole region goes to the K/V: no other owner
-                strata::core::slot_give_guard(&xcache, {"kvg CUDA0", "unmaps the given slots' chunks for the K/V",
-                                                        kvg.lo, kvg.top, c0, c1}, s_loans, s_regions);
-            for (int64_t c = c0; c < c1; ++c)
-                if (r.mapped(c))
-                    if (const strata::core::VmmChunk h = r.unmap(c)) kvg.spare.push_back(h);
-        }
-        if (gave > 0 &&
-            cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
-            std::fprintf(stderr, "saguaro: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-            return false;
-        }
-        int64_t fresh = 0;
-        const bool ok = strata::core::qsa_kv_elastic_grow(target, [&]() -> strata::core::VmmChunk {
-            if (kvg.spare.empty()) { ++fresh; return 0; }   // the cache is at its floor: new memory
-            const strata::core::VmmChunk h = kvg.spare.back();
-            kvg.spare.pop_back();
-            return h;
-        });
-        kvg.fresh += fresh;
-        kvg.cells = strata::core::qsa_kv_elastic_cells();
-        ++kvg.grows;
-        std::fprintf(stderr, "saguaro: K/V grown to %lld cells (%.2f GiB); the expert cache gave %lld slots for it, "
-                             "%lld hotter experts moved to colder ones' slots (%lld of %lld slots hold experts)%s\n",
-                     (long long) kvg.cells, (double) strata::core::qsa_kv_elastic_mapped_bytes() / 1073741824.0,
-                     (long long) gave, (long long) moved, (long long) (kvg.lo + (xcache.slots() - kvg.top)),
-                     (long long) xcache.slots(),
-                     fresh > 0 ? " - and new VRAM, the cache being at its floor" : "");
-        if (!ok)
-            std::fprintf(stderr, "saguaro: the K/V could not grow to %lld cells (%s)\n", (long long) target,
-                         cudaGetErrorString(cudaGetLastError()));
-        return ok;
-    };
-    // A request that needs far fewer cells than the K/V holds gives the rest back: the slots refill with the
-    // profile's hottest experts the GPU does not hold.  Run on a quiet device (as kvg_ensure's `quiesce`).
-    auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool {   // `hold`: the cells a parked conversation could need
-        if (!kvg.on) return true;
-        // #1128: a parked conversation comes back through kvg_ensure's grow, so a K/V that fell to a short request's
-        // size is grown again (its experts shuffled again) after every short request in between: the K/V keeps the
-        // longest parked conversation's cells while it is parked
-        const int64_t want = std::max<int64_t>(cells, hold);
-        const int64_t target = std::max<int64_t>(kvg.step, (want + kvg.step - 1) / kvg.step * kvg.step);
-        if (kvg.cells < target + 2 * kvg.step || kvg.lo >= kvg.top) return true;
-        strata::core::qsa_kv_elastic_shrink(target, [&](strata::core::VmmChunk h) { kvg.spare.push_back(h); });
-        kvg.cells = strata::core::qsa_kv_elastic_cells();
-        strata::core::VmmRange& r = *xcache.vmm_range();
-        const uint64_t G = strata::core::vmm_granularity();
-        const int64_t c1 = (int64_t) (xcache.slot_offset(kvg.top) / G);
-        std::vector<strata::core::GiveLoan> s_loans;   // (SAGUARO_DEBUG_SLOT_GUARD)
-        std::vector<strata::core::GiveRegion> s_regions;
-        if (strata::core::slot_give_guard_on()) {
-            if (guard_loans) s_loans = guard_loans(&xcache);
-            if (guard_regions) s_regions = guard_regions(&xcache);
-        }
-        {   // one run from the lowest unmapped chunk, as long as the chunks handed back last (one access call)
-            const int64_t c0 = (int64_t) (xcache.slot_offset(kvg.lo) / G);
-            int64_t cend = c0, need = (int64_t) kvg.spare.size();
-            while (cend < c1 && need > 0) need -= r.mapped(cend++) ? 0 : 1;
-            if (strata::core::slot_give_guard_on())   // mapping back into slots another give-way holds is the crossing
-                strata::core::slot_give_guard(&xcache, {"kvg CUDA0", "takes chunks back from the K/V", kvg.lo,
-                                                        kvg.top, c0, cend}, s_loans, s_regions);
-            if (!r.map_range(c0, cend, [&]() -> strata::core::VmmChunk {
-                    if (kvg.spare.empty()) return 0;
-                    const strata::core::VmmChunk h = kvg.spare.back();
-                    kvg.spare.pop_back();
-                    return h;
-                }))
-                std::fprintf(stderr, "saguaro: the expert cache could not take its VRAM back from the K/V\n");
-        }
-        const int64_t lo0 = kvg.lo;
-        while (kvg.lo < kvg.top) {   // a slot whose chunks are all mapped again holds an expert again
-            const int64_t a = (int64_t) (xcache.slot_offset(kvg.lo) / G);
-            const int64_t b = (int64_t) ((xcache.slot_offset(kvg.lo + 1) + G - 1) / G);
-            bool all = true;
-            for (int64_t c = a; c < b && all; ++c) all = r.mapped(c);
-            if (!all) break;
-            ++kvg.lo;
-        }
-        // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert)
-        const auto& lay = strata::kernels::cpu::expert_layout();
-        std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
-        size_t pi = 0;
-        for (int64_t s = lo0; s < kvg.lo; ++s) {
-            const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
-            for (; pi < profile.size(); ++pi) {
-                const int32_t l = profile[pi].first, e = profile[pi].second;
-                const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
-                const uint8_t* b = srcp->blob_stable(l, e);
-                if (b == nullptr) continue;
-                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
-                                nullptr);
-                filled.emplace_back(i, (int32_t) s);
-                ++pi;
-                break;
-            }
-        }
-        if (strata::core::device_sync() != cudaSuccess) {
-            std::fprintf(stderr, "saguaro: refilling the expert cache failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-            return false;
-        }
-        for (const auto& [i, s] : filled) host_res[i] = s;
-        kvg.refilled += (int64_t) filled.size();
-        // res_put waits for its copy: the next reader can be a verify window (a non-blocking stream) right away
-        if (res_put(d_res) != cudaSuccess) return false;
-        if (strata::core::slot_give_guard_on())   // (the freed handles carry no slot: the region is the named range)
-            strata::core::slot_give_guard(&xcache, {"kvg CUDA0", "frees the K/V's leftover chunks to the driver",
-                                                    kvg.lo, kvg.top, -1, -1}, s_loans, s_regions);
-        for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
-        kvg.spare.clear();
-        ++kvg.trims;
-        std::fprintf(stderr, "saguaro: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
-                             "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
-        return true;
-    };
-    // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
-    // hold are copied from experts.bin into RAM once, so no decode or prompt step reads the file (the plain mmap
-    // mode reads them through the OS file cache, which a small-RAM PC keeps giving back to the SSD).  Built here,
-    // after the prompt path's lend plan is known: the slots it may lend (the cache's last ones) have their experts
-    // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows.  The
-    // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
-    // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
-    // --adapt-async (opt-in): where the asynchronous adaptive tier does not apply, the blocking tier runs, said once.
-    // It exchanges experts between the GPU caches and the resident RAM copy only (the copy is checked once it is
-    // built, below).  Beside the --batch slots it advances between their windows, never between a prompt's chunks;
-    // not with --batch-groups (pipelined slot groups), a peer tier or the helper GPUs' tier, which pick their swaps
-    // from the same table.  The pipelined decode loop (--pipeline-windows 2) has windows in flight at every tick:
-    // there the steps that overwrite something a window may still read wait for those windows (see adapt_tick);
-    // SAGUARO_PIPELINE_ADAPT_ASYNC=0 keeps the blocking tier beside it instead.
-    auto adapt_async_off = [&](const char* why) {
-        std::fprintf(stderr, "saguaro generate: --adapt-async 1 is off (%s): the blocking adaptive tier\n", why);
-        o.adapt_async = 0;
-    };
-    if (o.adapt_async) {
-        static const bool pl_async = [] {
-            const char* v = std::getenv("SAGUARO_PIPELINE_ADAPT_ASYNC");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
-        const char* why = !o.serve ? "it needs --serve"
-                        : o.adapt_every <= 0 || o.adapt_swaps <= 0 ? "the adaptive tier is off"
-                        : !o.resident_cpu_experts && srcp != &arena_src ? "it needs the resident RAM mode, --resident-experts, or the expert arena"
-                        : multi_gpu && srcp == &arena_src ? "not with a layer split in the arena mode"
-                        : o.pipeline_windows >= 2 && srcp == &arena_src ? "not with --pipeline-windows 2 in the arena mode"
-                        : o.batch > 0 && o.batch_groups > 1 ? "not with --batch-groups (the pipelined slot groups)"
-                        : peer.valid() ? "not with --peer-device"
-                        : remote_opt ? "not with --remote-expert-opt"
-                        : o.pipeline_windows >= 2 && !pl_async ? "not with --pipeline-windows 2 (SAGUARO_PIPELINE_ADAPT_ASYNC=0)"
-                        : nullptr;
-        if (why != nullptr) adapt_async_off(why);
-    }
+    // the elastic K/V (--kv-grow): models/qfn/qfn_kv_room.cpp, its state under the old names
+    saguaro::model::qfn::KvRoom kv_room(st);
+    auto& kvg = kv_room.kvg;
+    auto& guard_loans = kv_room.guard_loans;
+    auto& guard_regions = kv_room.guard_regions;
+    auto kvg_start = [&](int64_t top) { kv_room.start(top); };
+    auto kvg_ensure = [&](int64_t cells, const std::function<void()>& quiesce) -> bool { return kv_room.ensure(cells, quiesce); };
+    auto kvg_trim = [&](int64_t cells, int64_t hold) -> bool { return kv_room.trim(cells, hold); };
     // #340 / SAGUARO_SPLIT_RING: a layer split's streamed-ring override, decided from the stage caches' residency.  It
     // has to be in place BEFORE the split's lend regions are sized (Prefill::bytes_needed counts the ring): they were
     // sized with the default ring and the override applied afterwards, so a ring of 384 borrowed 5396 slots and the RAM
@@ -1512,300 +1061,10 @@ int main(int argc, char** argv) {
                                  "streamed ring %d slots\n", 100.0 * res_share, ring);
         }
     };
-    if (o.resident_cpu_experts) {
-        int64_t lend_from = -1;
-        if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {
-            int64_t chunk = o.prefill_chunk;
-            const int64_t k = strata::mem::plan_lend(chunk_plan, chunk);
-            if (k > 0) lend_from = xcache.slots() - k;
-        }
-        // a layer split: the experts every later stage's cache holds are left out of the RAM copy, as CUDA0's are
-        // (with them the copy keeps no lend region: pin_cache_complement turns the loan off)
-        // (true of the single lend region only: the stage_lend_regions block below hands every part's
-        // borrowed tail to the copy as well, so under a split the copy keeps a lend region per part again)
-        std::vector<std::pair<int32_t, int32_t>> stage_pairs;
-        for (auto& st : stages)
-            for (int64_t l = st->lb; l < st->le; ++l)
-                for (int64_t e = 0; e < g.n_expert; ++e)
-                    if (st->cache.slot_of(l, e) >= 0) stage_pairs.emplace_back((int32_t) l, (int32_t) e);
-        // A helper GPU's experts are left out of the RAM copy as a stage's are - the RAM
-        // that duplication would take goes to colder experts instead.
-        for (int r = 0; r < 3; ++r) {
-            if (o.expert_cache_remote[(size_t) r] <= 0) continue;
-            for (int64_t l = 0; l < g.n_layers; ++l)
-                for (int64_t e = 0; e < g.n_expert; ++e)
-                    if (remote_experts[(size_t) r].holds(l, (int32_t) e)) stage_pairs.emplace_back((int32_t) l, (int32_t) e);
-        }
-        // The split's lend regions.  The serve scan lends the tail slots of EVERY part's cache - CUDA0's own
-        // part first, then every stage (the `pf_parts` loop below) - and `lend_from` above is switched off in
-        // pin_cache_complement the moment `additional_gpu_pairs` is non-empty, so until now none of those experts
-        // were in the RAM copy: during a prompt they came back through page faults from the mapped files.
-        // Measured 2026-10-06 on an RTX 2000 Ada + 5060 Ti rig (17/48 split, IQ3_S mapped from the GGUF,
-        // --prefill auto, one 73K-token prompt): 3.7 GiB read from the NVMe for the one prompt (the arena
-        // mode reads 1.1 GiB), and one 8192-token chunk spent 1.5 s of its 3.9 s on host staging (arena:
-        // 0.37 s).  Size each part's region at the largest chunk the scan can ever pick - auto's ceiling, or an
-        // explicit --prefill, which the scan only walks down - take its tail slots with the scan's own
-        // arithmetic, and list the pairs from the highest slot down, as the borrowing takes them.  #340 is
-        // honoured the same way (the same free-VRAM test, at this startup moment): a part whose card can
-        // fund the bound chunk's buffers outright lends nothing at any pick, so it gets no region and no RAM
-        // is spent on it.  The single-GPU loan is untouched: without a split the lend region stays in
-        // pin_cache_complement's own path, and no regions are set.
-        std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lends;
-        decide_split_ring();   // the ring the prompt path really uses, BEFORE bytes_needed sizes the regions below
-        if (pf_borrow && d_res != nullptr && o.prefill_chunk > 0 && multi_gpu && !stages.empty()) {
-            const int64_t bound = o.prefill_auto ? auto_ceiling : o.prefill_chunk;
-            static const bool own_ok = [] {
-                const char* v = std::getenv("SAGUARO_SPLIT_OWN_BUFFERS");
-                return v == nullptr || v[0] != '0';
-            }();
-            for (size_t i = 0; i <= stages.size(); ++i) {   // the scan's part order: CUDA0, then every stage
-                strata::core::ExpertCache& xc = i == 0 ? xcache : stages[i - 1]->cache;
-                const strata::core::SessionState& ses = i == 0 ? ss : stages[i - 1]->ss;
-                const int64_t dev = i == 0 ? -1 : stages[i - 1]->dev;
-                const int64_t lb = i == 0 ? 0 : stages[i - 1]->lb;
-                const int64_t le = i == 0 ? split_at[0] : stages[i - 1]->le;
-                if (xc.slots() <= 0 || le <= lb) continue;
-                const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ses, bound);
-                if (own_ok) {   // the card funds its buffers at any chunk the scan can pick: nothing is lent
-                    const strata::core::OnDevice on(dev);
-                    size_t fb = 0, tb = 0;
-                    if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
-                        if ((uint64_t) fb >= need + (3ull << 29)) continue;
-                    } else (void) cudaGetLastError();
-                }
-                // its tail slots, as the scan's `cache_slots_for` counts them
-                int64_t k = strata::program::split_lend_slots(
-                    xc.slots(), xc.bytes(), xc.slot_offsets(),
-                    (uint64_t) strata::kernels::cpu::expert_layout().max_blob, need);
-                k = std::min(k, xc.slots() - 128);                       // the scan's 128-slot floor
-                if (o.prefill_auto) k = std::min(k, kAutoLendPct * xc.slots() / 100);   // the auto cap
-                if (k <= 0) continue;
-                std::vector<std::pair<int32_t, int32_t>> region;
-                for (int64_t l = lb; l < le; ++l)
-                    for (int64_t e = 0; e < g.n_expert; ++e)
-                        if (xc.slot_of(l, e) >= xc.slots() - k) region.emplace_back((int32_t) l, (int32_t) e);
-                std::sort(region.begin(), region.end(),
-                          [&](const std::pair<int32_t, int32_t>& a, const std::pair<int32_t, int32_t>& b) {
-                              return xc.slot_of(a.first, a.second) > xc.slot_of(b.first, b.second);
-                          });
-                if (!region.empty()) stage_lends.push_back(std::move(region));
-            }
-            src.stage_lend_regions(std::move(stage_lends));
-        }
-        {   // the pack's and the MTP head's files: read at start, their cache is given back by the complement's drop
-            std::vector<std::string> drop;
-            for (const std::string& d : {o.pack, o.mtp}) {
-                std::error_code ec;
-                if (d.empty()) continue;
-                if (std::filesystem::is_regular_file(d, ec)) { drop.push_back(d); continue; }
-                for (const auto& f : std::filesystem::directory_iterator(d, ec))
-                    if (f.is_regular_file(ec)) drop.push_back(f.path().string());
-            }
-            src.set_extra_drop_files(std::move(drop));
-        }
-        const std::vector<std::pair<int32_t, int32_t>>& rank_all = profile_all.empty() ? profile : profile_all;
-#if defined(__linux__)
-        // P124e: with the K/V host copy elastic, a GPU-registered page cannot be given back (relieve_ram skips the
-        // registered prefix), so a complement registered WHOLE leaves a growing conversation no RAM but swap (mortar:
-        // the 546K read stalled at 90 %).  Register only the hottest share and leave the rest as a releasable,
-        // page-locked tail.  paul-oom-140b6: the share is what the box has left BESIDE the K/V copies grown to
-        // --max-context and D-019's host reserve (host_grow::tier_register_cap) - the old max(budget/2, budget - ctx x
-        // 15.4 KiB - 2 GiB) registered half the budget whatever the K/V needed: Paul's 4.0 of 8.0 GiB, so its 5.69 GiB
-        // tier could give only 1.69 GiB and every later grow logged "gave 0.00 GiB back" into the OOM kill.  0 is a
-        // real answer: nothing registered, every tier byte can give way, its GPU copies go through the CPU (slower).
-        // Defaults only: a value the operator set wins.
-        if (o.serve && o.resident_pin && o.resident_budget > 0) {
-            const char* he = std::getenv("SAGUARO_KV_HOST_ELASTIC");
-            if (he == nullptr || std::atoi(he) != 0) {
-                const double gib = (double) o.resident_budget / 1073741824.0;
-                const auto rd = strata::core::sample_host_memory();
-                const uint64_t reserved = strata::core::qsa_kv_host_reserved_bytes();
-                const uint64_t backed = strata::core::qsa_kv_host_bytes();
-                // (round 2: + one turn's host image of the conversation at the whole context - the guarantee's term)
-                const uint64_t growth = (reserved > backed ? reserved - backed : 0) + kv_host_one_conv;
-                const uint64_t reserve = rd ? strata::core::host_grow::reserve_bytes(rd->limit) : 0;
-                const uint64_t cap = strata::core::host_grow::tier_register_cap(
-                        (uint64_t) o.resident_budget, rd ? std::optional<uint64_t>(rd->available) : std::nullopt,
-                        growth, reserve);
-                char v[32];
-                std::snprintf(v, sizeof v, "%.2f", (double) cap / 1073741824.0);
-                setenv("SAGUARO_PIN_GUARD", "2", 0);
-                setenv("SAGUARO_PARTIAL_PIN", "1", 0);
-                setenv("SAGUARO_PARTIAL_PIN_GIB", v, 0);
-                std::fprintf(stderr, "saguaro generate: elastic K/V host copy: the expert RAM tier registers its hottest %s "
-                                     "of %.1f GiB for the GPU: %.2f GiB of RAM available less the K/V copies' growth to "
-                                     "--max-context %lld with one turn's image (%.2f GiB) and the host reserve (%.2f GiB, D-019); the rest can "
-                                     "give way to the growing conversations (SAGUARO_PARTIAL_PIN_GIB sets it)%s\n",
-                             std::getenv("SAGUARO_PARTIAL_PIN_GIB"), gib, rd ? (double) rd->available / 1073741824.0 : 0.0,
-                             (long long) o.max_context, (double) growth / 1073741824.0, (double) reserve / 1073741824.0,
-                             cap == 0 && rd ? " - nothing registered: the tier's GPU copies go through the CPU (slower, "
-                                              "D-054), every byte of it can give way" : "");
-            }
-        }
-#endif
-        // bl30: the host-RAM plan's wants beside the tier's (host_ram_plan.hpp - the plan itself is made once
-        // inside pin_cache_complement): the PLE row cache as it was opened (--ple-row-cache rows of the
-        // geometry's row bytes), the conversation cache when it is explicit (the auto pool sizes itself from
-        // the RAM free at serve start - the park block below - so the load-time plan counts it as nothing),
-        // and the pinned extras' pin reserve (the same figures pin_budget.hpp holds: Windows CUDA 640 soft +
-        // its quarter as hard, at least 64; Linux holds none, and the staging / hand-off buffers size
-        // themselves at first use).
-        // PLAN-ple-auto-oom2: the PLE table's own bytes when the table is IN RAM (the --ple-io ram mode, or
-        // auto's choice): ram mode carries no row cache - the table itself is the PLE consumer's RAM - so the
-        // plan counts the table, not the cache, and keeps the sum of PLE-in-RAM + the tier + the room under the
-        // machine's available RAM by cutting from the bottom of the order: context first, the caches give way
-        // (the memory rule).  The decision above already counted the tier beside the table; whichever runs
-        // first, the sum stays under available.  Direct keeps the row cache's want, as before.
-        // PLAN-ple-locked-double-count: count the table ONLY when its bytes are NOT already out of the pin-time
-        // reading - an UNLOCKED Mmap table.  A LOCKED table (mlock OK, ram mode mlocks the mapping) has its pages
-        // unevictable, so MemAvailable - what pin_cache_complement re-reads - already excludes them; counting them
-        // as a want again double-counts and prints an over-committed "cut the PLE row cache" line on a machine
-        // with room (the review's LOW-1; the tier cut cannot fire there - the ple want absorbs the overage).  The
-        // table's own locked() flag says which; a locked table keeps the row cache's want, as Direct does.
-        strata::core::hostram::Wants ram_others;
-        ram_others.ple = ple_table.is_open() && ple_table.mode() == strata::kernels::PleIo::Mmap && !ple_table.locked()
-                             ? ple_table.rows() * (uint64_t) ple_table.row_bytes()
-                             : (uint64_t) std::max<int64_t>(o.ple_row_cache, 0) * (uint64_t) strata::kernels::PLE_ROW_BYTES;
-        ram_others.conversation = o.conversation_cache_mib > 0 ? ((uint64_t) o.conversation_cache_mib << 20) : 0;
-        {
-            const uint64_t soft_mib = strata::core::pin_detail::soft_reserve_default_mib();
-            ram_others.pinned =
-                soft_mib == 0 ? 0 : (soft_mib + (soft_mib / 4 > 64 ? soft_mib / 4 : 64)) << 20;
-        }
-        // PLAN-qfn-ram-tier-overcommit: the K/V the host copies commit - what the tier's DEFAULT sizing (no
-        // --resident-budget-gib: the what-fits clamp, the no-budget whole-complement check) yields its room to,
-        // the PLE room rule turned around.  The same figure the PLE decision above counts.
-        const uint64_t kv_committed = strata::core::resident::committed_kv_bytes(
-            strata::core::qsa_kv_host_bytes(), strata::core::qsa_kv_host_step_bytes());
-        bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
-                                                    o.resident_headroom, o.resident_budget, &rank_all, &ram_others,
-                                                    kv_committed);
-        std::string whole_err;
-        if (!resident_ok && o.resident_soft) {
-            // #467: the whole complement does not fit - keep what does, the hottest by the profile, through the #403
-            // budget path (sized by available memory) instead of none: the misses outside it read the same file bytes
-            // the mmap fallback reads, so the answers are unchanged.  Nothing pinned: the old fallback below.
-            whole_err = err;
-            resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, -1, o.resident_headroom,
-                                                   strata::core::FileExpertSource::kResidentWhatFits, &rank_all,
-                                                   nullptr, kv_committed);
-            if (resident_ok)
-                std::fprintf(stderr, "saguaro generate: WARNING: the whole resident RAM mode does not fit (%s); %.2f "
-                                     "GiB of the experts the GPU does not hold, the hottest by the expert profile, are "
-                                     "kept in RAM and the rest are read from the model folder through the OS file "
-                                     "cache\n",
-                             whole_err.c_str(), (double) src.resident_bytes() / 1073741824.0);
-            else
-                err = whole_err + "; " + err;
-        }
-        // the startup reads are done: the view of experts.bin back, the file tier as chosen above
-        bool startup_kept = false;
-        if (src.startup_unbuffered()) {
-            std::string why;
-            const auto end_t0 = std::chrono::steady_clock::now();
-            startup_kept = !src.end_startup_unbuffered(why);
-            if (startup_kept) std::fprintf(stderr, "saguaro generate: WARNING: %s\n", why.c_str());
-            else
-                std::fprintf(stderr, "saguaro generate: the startup reads are done: experts.bin mapped again (%.0f ms)\n",
-                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - end_t0).count());
-        }
-        // #669 / #765: a big chunk lends many cache slots to the prompt path, and each lent slot's expert is read back
-        // from the SSD whenever the RAM could not keep its copy (31 GB: auto:32768 read prompts ~3x slower than auto).
-        // Said, never capped: --prefill is the user's, and with the RAM for them it is the faster one (+21-35%).
-        // #1683: with a RAM budget the lend region is kept after the ranked experts, as far as the budget reaches, so
-        // the advice there is a larger budget, not a smaller chunk (the budget used to keep none of it whatever the chunk)
-        if (resident_ok && lend_from >= 0 && (o.prefill_chunk > 8192 || o.resident_budget > 0) && xcache.slots() > lend_from &&
-            src.resident_lent_slots() < xcache.slots() - lend_from)
-            std::fprintf(stderr, "saguaro generate: WARNING: a prompt chunk of %lld tokens lends %lld cache slots to the "
-                                 "prompt path, but only %lld of their experts fit in RAM: the others are read from the "
-                                 "SSD on every chunk, and prompts can read ~3x slower than with --prefill auto (#669). "
-                                 "%s keeps them all in RAM\n",
-                         (long long) o.prefill_chunk, (long long) (xcache.slots() - lend_from),
-                         (long long) src.resident_lent_slots(),
-                         o.resident_budget > 0 ? "A larger --resident-budget-gib (the lend region comes after the ranked experts), or a smaller --prefill,"
-                                               : "A smaller --prefill, or auto,");
-        if (resident_ok) {
-            // --adapt-async: twice the exchange buffers - the second half bounces the copies in whose source is not
-            // page-locked (an asynchronous copy instead of the driver's staged, synchronous one)
-            if (o.adapt_async && !src.reserve_exchanges(2 * std::min<int64_t>(o.adapt_swaps, 96), err,
-                                                        std::min<int64_t>(o.adapt_swaps, 96)))
-                adapt_async_off(err.c_str());
-            // pageable buffers would make every copy of a round synchronous (the driver stages them): that is the
-            // blocking tier's cost, so the asynchronous tier is not worth running - said, and the blocking tier stays
-            if (o.adapt_async && !src.exchange_pinned())
-                adapt_async_off("the exchange buffers could not be page-locked");
-            if (o.adapt_every > 0 && o.adapt_swaps > 0 &&
-                !src.reserve_exchanges(std::min<int64_t>(o.adapt_swaps, 96), err)) {
-                std::fprintf(stderr, "saguaro generate: CPU expert residency: %s\n", err.c_str());
-                return 1;
-            }
-            std::fprintf(stderr, "saguaro generate: resident RAM mode: %.2f GiB of experts in RAM (%s), %lld in the GPU "
-                                 "cache; adaptive swaps %s\n",
-                         (double) src.resident_bytes() / 1073741824.0,
-                         src.complement_pinned() ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
-                         (long long) xcache.resident(),
-                         o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
-                                                                : "off");
-        } else if (o.resident_soft) {
-            std::fprintf(stderr, "saguaro generate: WARNING: the resident RAM mode does not fit (%s); the experts the "
-                                 "GPU does not hold are read from the model folder through the OS file cache "
-                                 "(--mmap-experts), which is slower when the RAM cannot keep them\n", err.c_str());
-        } else if (o.resident_budget > 0) {
-            // #403: a RAM budget that cannot be kept is not a reason to stop - the experts it would have held are
-            // read from the files like the ones outside it (pin_cache_complement leaves nothing half-built)
-            std::fprintf(stderr, "saguaro generate: WARNING: the RAM budget (--resident-budget-gib) cannot be kept (%s); "
-                                 "every expert the GPU does not hold is read from the model files %s "
-                                 "(--mmap-experts), which is slower\n", err.c_str(),
-                         src.unbuffered() ? "with unbuffered I/O" : "through the OS file cache");
-        } else {
-            std::fprintf(stderr, "saguaro generate: CPU expert residency: %s\n", err.c_str());
-            return 1;
-        }
-        // #577: the unbuffered choice above was made before the RAM copy existed, from the budget asked for; now the
-        // copy is built, decide again from the RAM it really holds and the expert bytes outside it (on a 96 GB PC
-        // the file cache keeps those, and every refill after a prompt read the drive instead).  Windows and Linux: the
-        // unbuffered reads exist there
-#if defined(_WIN32) || defined(__linux__)
-        if (o.mmap_experts && o.resident_budget > 0 && !startup_kept) {
-            std::string why;
-            const bool was = src.unbuffered();
-            const bool ub = src.recheck_unbuffered(why);
-            std::fprintf(stderr, "saguaro generate: the file tier reads %s%s (%s)\n",
-                         ub ? "unbuffered" : "through the file cache", ub == was ? "" : " (changed)", why.c_str());
-            // MODEL-UPDATE round 2 (opt-in SAGUARO_PROMPT_DIRECT=1): the prompt path's batched reads unbuffered while
-            // decode keeps the file cache (z440, UD-Q4_K_XL, 39 GiB budget: all-unbuffered doubled the 6K prompt but
-            // cost decode 9-13%).  The same bytes either way.
-            if (!ub && [] { const char* v = std::getenv("SAGUARO_PROMPT_DIRECT"); return v != nullptr && v[0] == '1'; }()) {
-                std::string pw;
-                const bool pd = src.open_prompt_direct(pw);
-                std::fprintf(stderr, "saguaro generate: the prompt path's expert reads %s\n",
-                             pd ? "go unbuffered (SAGUARO_PROMPT_DIRECT=1)" : ("stay buffered: " + pw).c_str());
-            }
-        }
-#endif
-    }
-    // (the arena mode has no RAM copy to exchange with: its experts are always in RAM, the tier only copies them in)
-    if (o.adapt_async && !src.complement_ready() && srcp != &arena_src) adapt_async_off("the resident RAM mode is not running");
-    // pp-opt: with the file tier unbuffered, the mapped view of experts.bin is only a fallback from here on - and while
-    // it exists NTFS serves the unbuffered reads one at a time (drop_mapping).  SAGUARO_KEEP_MAPPING=1 keeps it (A/B).
-    if (srcp == &src && src.unbuffered() && std::getenv("SAGUARO_KEEP_MAPPING") == nullptr) {
-        std::string why;
-        const bool dropped = src.drop_mapping(why);
-        std::fprintf(stderr, "saguaro generate: the mapped view of the experts %s (%s)\n",
-                     dropped ? "is closed" : "stays open", why.c_str());
-        // --ple-io mmap / ram maps the PLE shard for the whole run; when that shard also holds experts, NTFS still runs
-        // the unbuffered reads of that one file one at a time (--ple-io direct keeps no mapping).  The resolved mode
-        // is what counts: --ple-io auto's choice (ple_auto.hpp) may have landed on a mapped read.
-        if (dropped && src.gguf_mode() && !o.ple_gguf.empty() && ple_table.mode() == strata::kernels::PleIo::Mmap) {
-            // (review N4: the resolved mode is what counts - under --ple-io auto the flag's value is "auto" while
-            //  the table reads mapped because the rule resolved ram; the provisional open under auto is Direct,
-            //  so the condition above can only hold there for a resolved ram)
-            const char* io_what = o.ple_io != "auto" ? o.ple_io.c_str() : "auto (resolved to ram)";
-            std::fprintf(stderr, "saguaro generate: note: --ple-io %s keeps %s mapped; if that shard holds experts, their "
-                                 "reads stay serialized (--ple-io direct keeps no mapping)\n",
-                         io_what, o.ple_gguf.c_str());
-        }
-    }
+    // the resident RAM mode (--resident-experts / --resident-cpu-experts / --resident-budget-gib): qfn_resident.cpp
+    saguaro::model::qfn::ResidentRam resident_ram(st, chunk_plan);
+    resident_ram.decide_split_ring = decide_split_ring;
+    if (const int rc = resident_ram.build(); rc != 0) return rc;
     // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
     // an explicit SAGUARO_PREFILL_CPU_SHARE (other than 0) is armed anyway, with a warning when memory is short.
     auto share_default_ok = [&]() -> bool {
@@ -1995,6 +1254,11 @@ int main(int argc, char** argv) {
             int64_t lent_chunk = 0;
             std::vector<std::pair<int32_t, int32_t>> lent;
             std::string gname;             // (SAGUARO_DEBUG_SLOT_GUARD) the loan's name in the crossing line
+            // PLAN-relief-fence-fix-142: the reader-fence holds of this part's QUEUED refill copies - taken
+            // before blob_stable in refill_issue and dropped once this part's sync_queued has landed them in
+            // refill_wait.  A loan is issued and waited per part (the #340 path issues every part's copies first),
+            // so the holds live with the loan, not in a side vector that a later part's wait would drop early.
+            std::vector<strata::core::reader_fence::AsyncHold> refill_holds;
         };
         // bytes -> slots for one cache: exact when it knows its per-slot offsets (a native pack's blobs differ
         // per layer), otherwise max_blob each.
@@ -2024,9 +1288,9 @@ int main(int argc, char** argv) {
         // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
         // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
         if (pf_borrow && d_res != nullptr) {
-            pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}, ""});
+            pf_parts.push_back({&xcache, &ss, &sp, -1, 0, multi_gpu ? split_at[0] : g.n_layers, -1, -1, 0, {}, "", {}});
             for (auto& st : stages)
-                pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}, ""});
+                pf_parts.push_back({&st->cache, &st->ss, &st->sp, st->dev, st->lb, st->le, -1, -1, 0, {}, "", {}});
             // The two tests plan_lend makes for CUDA0 alone, one participant at a time: a loan must leave the
             // 128-slot floor.  The percentage cap is an AUTO-chunk rule and only the auto scan applies it - an
             // explicit --prefill is the operator's number, and a loan of it only has to fit.  With one participant
@@ -2282,7 +1546,7 @@ int main(int argc, char** argv) {
         // Metal: the prompt path's buffers are the Metal window's own (a region of its expert arena, metal/src/engine/window.cpp) - there is
         // no loan of expert-cache slots.  Taking one anyway made short prompts end in `Prefill::relayout` ("a chunk of at most 0": the Metal
         // Prefill has no borrowed layout) and long ones refill "lent" slots through a copy into device allocations the Metal window had given back.
-        for (PfPart& p : pf_parts) { p.first = -1; p.first_now = -1; }
+        for (PfPart& p : pf_parts) { p.first = -1; p.first_now = -1; p.refill_holds.clear(); }
         lend_first = -1;
         borrow = nullptr;
         borrow_bytes = 0;
@@ -3634,6 +2898,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             uint64_t seq = 0;
             int64_t tokens = -1;            // the tokens of the last capture
             int64_t dirty = INT64_MAX;      // the first position written since (INT64_MAX: nothing reported = unknown)
+            strata::program::TurnBases bases;   // what still stands of the captures a save can continue
             std::vector<int32_t> ids;
             Clock::time_point retry{};
             int again = 0;                  // captures of the same turn whose save failed
@@ -3658,9 +2923,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             void adopt_clear() { strata::core::turn_captures().drop(std::exchange(adopt_id, 0)); adopt_ids.clear(); adopt_cvec = false; adopt_loop = 0; adopt_imgs = false; adopt_live = false; }
             void begin(int64_t at) {   // a request goes on in place from `at`
                 if (dir && track) dir->cancel_turn(track.get(), "went-on", true);   // (save-tuning: the write-behind save is stolen)
-                dirty = std::min(dirty, at); adopt_clear();
+                dirty = std::min(dirty, at); bases.wrote(at); adopt_clear();
             }
-            void forget() { track.reset(); tokens = -1; dirty = INT64_MAX; ids.clear(); seq = 0; }
+            void forget() { track.reset(); tokens = -1; dirty = INT64_MAX; bases.clear(); ids.clear(); seq = 0; }
             void reset() {   // another conversation, or the place starts over: what is queued lands now
                 if (dir && track) dir->land_turn(track);
                 forget();
@@ -3884,16 +3149,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // conversation went on or away, the budget ran out, the turn was too short) - the file holds
                     // only what landed, so the keep mask is capped at the landed save and the cells since are
                     // recaptured: this save lands as a delta onto the file's current commit instead of being
-                    // skipped and the one after it whole.  (Nothing ever landed: a whole capture to a new file,
-                    // which is where the skip-and-whole path led anyway.)
-                    const int64_t landed = h.track->saved_tokens.load();
-                    if (h.track->gapped.load() && landed < h.tokens) {
-                        if (landed < 0) {
+                    // skipped and the one after it whole.  Nothing landed yet: the first save, a whole capture, is still
+                    // on its way (turns that follow within the delay) and stands for the file.  Neither: whole again.
+                    if (h.track->gapped.load()) {
+                        const int64_t landed = h.track->saved_tokens.load();
+                        const uint64_t base = landed >= 0 ? h.track->written_seq.load() : h.dir ? h.dir->whole_on_its_way(h.track.get()) : 0;
+                        const int64_t stands = base > 0 ? h.bases.same_as(base) : -1;
+                        if (stands < 0) {
                             h.reset_for(f.ids);
                             lim = 0;
                         } else {
-                            lim = std::min(lim, landed);
+                            lim = std::min(lim, landed >= 0 ? std::min(landed, stands) : stands);
                             rebase = true;
+                            h.bases.settle(base);
                         }
                     }
                     while (same < lim && h.ids[(size_t) same] == f.ids[(size_t) same]) ++same;
@@ -3938,6 +3206,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 h.ids.assign(f.ids.begin(), f.ids.end());
                 h.tokens = (int64_t) f.ids.size();
                 h.dirty = INT64_MAX;
+                h.bases.settle(h.track->written_seq.load());
+                h.bases.captured(h.seq, h.tokens);
                 // PLAN-p124a2: only a whole capture holds every K/V byte and the whole running state the next park
                 // would copy, and it is held (strongly, review of 2026-11-26: the slow parks are the ones right after
                 // the writer finished) until that park consumes it or a request/rewrite clears it.
@@ -4983,161 +4253,29 @@ vs.d_skip_usage = gs.d_skip_usage;
             strata::core::FileExpertSource* src;
             ~FsDetach() { la->set_foresight(nullptr); src->set_foresight_swap(nullptr); }
         } fs_detach{&lookahead, &src};
-        drive.d.pcie_num = std::max(0, std::min(256, (int) (o.pcie_frac * 256.0 + 0.5)));
-        const bool all_experts_resident = !host_res.empty() &&
-            std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
-        // SAGUARO_ROUTE_TAIL_SKIP=<rank>: OFF by default on every build (D-064): it leaves out experts, which is only ever an explicit
-        // choice.  =7: a missed expert that every token of a verify window routes at rank 7 or lower is neither copied nor
-        // computed (KL ~0.003-0.006, 0.035 with NVFP4 experts; docs/DETAILS.md).
-        if (strata::core::tail_skip_rank() > 0 && !all_experts_resident)
-            std::fprintf(stderr, "saguaro serve: SAGUARO_ROUTE_TAIL_SKIP=%d is ON: a missed expert that every token of a verify window routes at rank %d or "
-                                 "lower is skipped (faster on cards that miss experts, the answers differ slightly); "
-                                 "take the switch out to turn it off\n", strata::core::tail_skip_rank(), strata::core::tail_skip_rank());
-        if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
-            drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
-        PcieAuto pcie_auto;
-        // PLAN-solo-loop-removal step 3: --batch 1 keeps the automatic share (one slot's window carries one request,
-        // as the solo loop's did); --batch 2+ stays off it (a mixed window's per-miss timing is not one request's)
-        if (o.pcie_frac_auto && !all_experts_resident && o.batch <= 1 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
-            const auto& pl = strata::kernels::cpu::expert_layout();
-            double sum = 0.0;
-            for (int64_t l = 0; l < g.n_layers; ++l) sum += (double) pl.blob_bytes(l);
-            pcie_auto.on = true;
-            pcie_auto.link_gbps = o.pcie_probe_gbps;
-            pcie_auto.blob_bytes = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
-        }
-        // PcieAuto after a decode window (the serial loop, 0.1.44 the pipelined one at every verdict, and PLAN-solo-loop-
-        // removal step 3 the single slot's batch windows in the pump): the share, refined from the CPU pool's speed.  A layer split: every later stage takes the share its own probed link gives against the same pool
-        // rate, on both parities' routing (the pipelined loop's second verifier).
-        auto pcie_auto_step = [&](double& req_pcie_frac) {
-            if (!pcie_auto.on) return;
-            double tc_us = 0.0, rate = 0.0;
-            const double nf = req_pcie_frac == o.pcie_frac
-                                  ? pcie_auto.window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate)
-                                  : (pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses), -1.0);
-            if (nf < 0.0) return;
-            std::fprintf(stderr, "saguaro serve: PCIe share: the CPU pool takes %.0f us per missed expert (%.1f GB/s of expert bytes), "
-                                 "the link %.1f GB/s -> pcie_frac %.2f (was %.2f; --pcie-frac N fixes it, "
-                                 "SAGUARO_PCIE_FRAC_DEFAULT=old keeps the start-up rule)\n",
-                         tc_us, rate, pcie_auto.link_gbps, nf, o.pcie_frac);
-            o.pcie_frac = nf;
-            req_pcie_frac = nf;
-            const auto num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
-            drive.d.pcie_num = num_of(nf);
-            split_drive.pcie_num[0] = drive.d.pcie_num;
-            split_drive_b.pcie_num[0] = drive.d.pcie_num;
-            for (int st = 1; st < n_stages; ++st) {
-                GpuStage& gs = *stages[(size_t) st - 1];
-                if (!(gs.link_gbps > 0.0)) continue;
-                gs.pcie_frac = std::min(0.60, std::max(0.10, std::round(gs.link_gbps / (gs.link_gbps +
-                                   PcieAuto::kPoolFactor * rate) * 20.0) / 20.0));
-                split_drive.pcie_num[st] = num_of(gs.pcie_frac);
-                split_drive_b.pcie_num[st] = split_drive.pcie_num[st];
-                std::fprintf(stderr, "saguaro serve: PCIe share: stage %d (link %.1f GB/s) -> pcie_frac %.2f\n", st + 1,
-                             gs.link_gbps, gs.pcie_frac);
-            }
+        // the adaptive expert tier and the automatic PCIe share: qfn_tier.cpp, its state under the old names
+        saguaro::model::qfn::AdaptTier tier(st, ver);
+        tier.fold_skip_usage_fn = [&] { fold_skip_usage(); };
+        tier.ram_upload_fn = [&] { (void) ram_upload(); };
+        tier.helper_holds_fn = [&](int64_t l, int32_t e) { return helper_holds(l, e); };
+        tier.on_stage_share = [&](int stage, int num) {
+            split_drive.pcie_num[stage] = num;
+            split_drive_b.pcie_num[stage] = num;
         };
-        // #477 --expert-profile-save: what the adaptive tier learned, kept across restarts (opt-in; off: `heat` stays
-        // empty and nothing below runs).  It needs the adaptive tier's counts and the residency table.
-        std::vector<double> heat;
-        if (!o.expert_profile_save.empty() && !all_experts_resident) {
-            if (drive.d.usage.empty() || host_res.empty())
-                std::fprintf(stderr, "saguaro serve: --expert-profile-save needs the adaptive tier (--adapt-every and "
-                                     "--adapt-swaps above 0) and --expert-profile: nothing will be saved\n");
-            else
-                heat.assign(drive.d.usage.size(), 0.0);
-        }
-        Clock::time_point profile_saved_at = Clock::now();
-        cudaStream_t adapt_stream = nullptr;
-        if (cudaStreamCreateWithFlags(&adapt_stream, cudaStreamNonBlocking) != cudaSuccess) {
-            std::fprintf(stderr, "saguaro serve: cannot create the refill stream\n");
-            return 1;
-        }
-        // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
-        std::vector<std::pair<int32_t, int32_t>> pending;
-        int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
-        std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
-        cudaEvent_t adapt_ev = nullptr;
-        cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
-        // 0.1.43 SAGUARO_ADAPT_OVERLAP=1 (adapt_overlap above): the single-GPU, plain-RAM-arena decode loop only
-        strata::core::AdaptGate agate;
-        bool aflipped = false;   // the pending swaps are in the tables and their copies may still be landing
-        bool aov = false;
-        int64_t aov_flips = 0;
-        // #2010: the overlap is opt-in on every backend now, so the off state is the default and has to be visible too.
-        // The predicates are side-effect free, so they are read in both states: they name why it could not run.
-        const bool aov_want = strata::obs::adapt_overlap();
-        const char* aov_why = multi_gpu || !stages.empty() ? "not on a layer split"
-                              : peer.valid() ? "not with --peer-device"
-                              : remote_opt ? "not with --remote-expert-opt"
-                              : o.adapt_async ? "not with --adapt-async"
-                              : o.pipeline_windows > 0 ? "not with --pipeline-windows"
-                              : pin_blobs_on() ? "not with page-locked swap sources"
-                              : strata::core::dma_batch_mode() != 0 ? "not with SAGUARO_DMA_BATCH"
-                              : strata::obs::adapt_lag() != 1 || strata::obs::adapt_nowait() ? "not with SAGUARO_ADAPT_LAG / SAGUARO_ADAPT_NOWAIT"
-                              // the resident RAM mode is exact too (soft_commit_exchanges) but not a win everywhere: RTX A4000 +7.0%
-                              // (5/5 pairs), RTX 3060 on a 46 GB box -2.6% (0/5; the CPU experts and the copies share the RAM bandwidth)
-                              : src.complement_ready() && !(std::getenv("SAGUARO_ADAPT_OVERLAP_RESIDENT") &&
-                                                            std::getenv("SAGUARO_ADAPT_OVERLAP_RESIDENT")[0] == '1')
-                                    ? "not in the resident RAM mode unless SAGUARO_ADAPT_OVERLAP_RESIDENT=1"
-                              : drive.d.usage.empty() ? "the adaptive tier is off"
-                              : nullptr;
-        if (aov_want) {
-            if (aov_why == nullptr) {
-                agate.ticks.resize((size_t) g.n_layers + 1);
-                for (int64_t l = 0; l <= g.n_layers; ++l) agate.ticks[(size_t) l] = {&agate, (int32_t) l};
-                agate.has.assign((size_t) g.n_layers, 0);
-                if (!ver.set_adapt_gate(&agate)) aov_why = "the device-planned layers (SAGUARO_VERIFY_DEVICE_PLAN) are on";
-                // #2188: on Windows the default is the host function.  Under WDDM a stream's work sits in the driver's
-                // command buffer until something flushes it, and nothing does while the host only spins on the pinned
-                // int: the first request stopped with "copies for layer 45 never landed".  SAGUARO_ADAPT_SIGNAL=copy asks
-                // for the stream-ordered copy there too (the enqueue then flushes the stream), =host everywhere.
-                const char* asig = std::getenv("SAGUARO_ADAPT_SIGNAL");
-#if defined(_WIN32)
-                const bool sig_copy = asig != nullptr && asig[0] == 'c';
-#else
-                const bool sig_copy = !(asig != nullptr && asig[0] == 'h');
-#endif
-                if (aov_why == nullptr && !sig_copy)
-                    std::fprintf(stderr, "saguaro serve: adaptive overlap signal: host functions%s\n",
-                                 asig == nullptr ? " (the Windows default, #2188; SAGUARO_ADAPT_SIGNAL=copy: a stream-ordered copy)" : "");
-                if (aov_why == nullptr && sig_copy) {
-                    // the landing of each layer's copies is told by a stream-ordered D2H copy of the layer number into pinned memory
-                    // (SAGUARO_ADAPT_SIGNAL=host: a host function instead). No callback thread has to be scheduled while the pool's workers spin on every other CPU
-                    int32_t* vals = nullptr; void* hp = nullptr;
-                    std::vector<int32_t> iota((size_t) g.n_layers + 1);
-                    for (size_t i = 0; i < iota.size(); ++i) iota[i] = (int32_t) i;
-                    if (strata::mem_route::routed_cudaMalloc((void**) &vals, iota.size() * 4) == cudaSuccess &&
-                        cudaMemcpy(vals, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess &&
-                        strata::mem_route::routed_cudaHostAlloc(&hp, 64, cudaHostAllocPortable) == cudaSuccess) {
-                        *(volatile int32_t*) hp = -1;
-                        agate.hland = (volatile int32_t*) hp;
-                        agate.dvals = vals;
-                        std::fprintf(stderr, "saguaro serve: adaptive overlap signal: stream-ordered copies (SAGUARO_ADAPT_SIGNAL=host: a host function)\n");
-                    } else { (void) cudaGetLastError(); }
-                }
-            }
-            aov = aov_why == nullptr;
-            if (aov)
-                std::fprintf(stderr, "saguaro serve: adaptive overlap (SAGUARO_ADAPT_OVERLAP=0 turns it off): the adaptive tier's copies land while the next window runs "
-                                     "(same tokens, a layer waits for its own copies)\n");
-            else if (std::getenv("SAGUARO_ADAPT_OVERLAP") != nullptr)   // the env var was set: say what stopped it
-                std::fprintf(stderr, "saguaro serve: SAGUARO_ADAPT_OVERLAP=1 is off: %s\n", aov_why);
-        } else
-            std::fprintf(stderr, "saguaro serve: adaptive overlap: off%s%s\n",
-                         aov_why ? ": " : " (SAGUARO_ADAPT_OVERLAP=1 turns it on)", aov_why ? aov_why : "");
-        // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
-        auto res_upload = [&]() -> cudaError_t {   // the first error, every table tried
-            cudaError_t r = d_res != nullptr ? res_put(d_res) : cudaSuccess;
-            for (auto& st : stages) {
-                const strata::core::OnDevice on(st->dev);
-                const cudaError_t e = res_put(st->d_res);
-                if (r == cudaSuccess) r = e;
-            }
-            const cudaError_t rr = ram_upload();   // PLAN-turbo-live: the RAM tier's mirror follows the same
-            (void) rr;                             // windows, but its copy is said-once-stale, not this error
-            return r;
-        };
+        if (!tier.init()) return 1;
+        PcieAuto& pcie_auto = tier.pcie_auto;
+        std::vector<double>& heat = tier.heat;
+        Clock::time_point& profile_saved_at = tier.profile_saved_at;
+        cudaStream_t& adapt_stream = tier.adapt_stream;
+        std::vector<std::pair<int32_t, int32_t>>& pending = tier.pending;
+        int& pending_age = tier.pending_age;
+        cudaEvent_t& adapt_ev = tier.adapt_ev;
+        strata::core::AdaptGate& agate = tier.agate;
+        bool& aflipped = tier.aflipped;
+        const bool aov = tier.aov;
+        int64_t& aov_flips = tier.aov_flips;
+        auto pcie_auto_step = [&](double& req_pcie_frac) { tier.pcie_auto_step(req_pcie_frac); };
+        auto res_upload = [&]() -> cudaError_t { return tier.res_upload(); };
         // SAGUARO_SHORT_READS: the prompt path's lent slots copied back on a stream per participant while the reply
         // decodes (refill_lazy in the request); an expert is resident again only once its participant's copies landed
         struct LazyRefill {
@@ -5182,303 +4320,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return cudaEventQuery(lazy_ev[f.part]) != cudaErrorNotReady;
             });
         };
-        auto apply_pending = [&](bool wait) {
-            if (peer.valid()) peer.apply_pending(wait);
-            if (pending.empty()) return;
-            if (wait) cudaEventSynchronize(adapt_ev);
-            else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
-            for (auto& st : stages)
-                if (st->adapt_live) {
-                    if (wait) cudaEventSynchronize(st->adapt_ev);
-                    else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
-                }
-            for (auto& st : stages) st->adapt_live = false;
-            unpin_blobs(pin_live);
-            src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
-            for (const auto& [i, slot] : pending) {
-                host_res[(size_t) i] = slot;
-                srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
-            }
-            if (drive.d.evict_sync) {   // a failed upload leaves them to the pre-launch hook
-                for (const auto& pr : pending) drive.d.res_dirty_idx.push_back(pr.first);
-                drive.d.res_dirty = true;
-            }
-            pending.clear();
-            pending_age = 0;
-            agate.active.store(false, std::memory_order_release);   // 0.1.43: the copies have landed (SAGUARO_ADAPT_OVERLAP)
-            aflipped = false;
-            if (res_upload() == cudaSuccess) {   // the whole table: the hook has nothing left
-                drive.d.res_dirty = false;
-                drive.d.res_dirty_idx.clear();
-            }
-        };
-        // Where the tier does not wait for its copies (SAGUARO_ADAPT_NOWAIT=1, SAGUARO_ADAPT_LAG > 1), its evictions reach
-        // the device's tables before the next window: adapt() marks them non-resident at once, apply_pending uploads
-        // only when the round's copies land - a window or more later, and until then doorbell_publish_res skips the
-        // activation of a layer whose routed experts all look resident, while the pool computes an evicted one from the
-        // activation published before.  The hook runs at each verifier's launch; the serial windows (one at a time,
-        // the batch windows included, a layer split's stages one after another) take it.
-        //   --batch-groups with a layer split launches a group while another is in flight on the other stage, which
-        //   waits on this thread: a synchronous upload there could wait on that window, so those verifiers publish
-        //   every activation instead (set_always_publish; the device table then decides nothing a stale entry breaks).
-        //   --pipeline-windows is exempt: its verifiers always publish, and the tier fences the windows in flight
-        //   before it overwrites a slot (adapt_fence).  --adapt-async uploads at each of its steps.
-        // SAGUARO_ADAPT_CHECKRES=1 reads the tables back at each launch and compares them with the host's.
-        const bool serial_windows = !pipe && !grouped;
-        const bool tier_lags = !drive.d.usage.empty() && (strata::obs::adapt_nowait() || strata::obs::adapt_lag() > 1);
-        drive.d.evict_sync = serial_windows && tier_lags && strata::obs::adapt_evict_sync();
-        if (grouped && tier_lags && strata::obs::adapt_evict_sync()) {
-            ver.set_always_publish(true);
-            for (auto& st : stages) st->ver.set_always_publish(true);
-        }
-        const bool res_checking = std::getenv("SAGUARO_ADAPT_CHECKRES") != nullptr && serial_windows;
-        std::vector<int32_t> res_back;
-        int64_t res_windows = 0, res_bad = 0, res_bad_windows = 0;
-        if (res_checking) {
-            res_back.assign(host_res.size(), 0);
-            drive.d.dres_check = res_back.data();
-        }
-        // The changed entries go up by a kernel on each card's verifier stream, reading them from mapped memory: a
-        // synchronous upload waits for the copy engine, which the tier's swaps of the round before still hold (~4 ms
-        // on 33 swaps; measured +0.9 ms a chat round).  Too many changes, or no mapped memory: the whole table.
-        constexpr size_t kResPatchCap = 16384;
-        std::vector<int> res_devs{-1};
-        for (auto& st : stages) res_devs.push_back(st->dev);
-        int32_t* res_pairs = drive.d.evict_sync ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
-        auto res_sync = [&](bool check, std::string& e) -> bool {
-            (void) ram_upload();   // PLAN-turbo-live: the RAM tier's mirror for skip=ssd (a failed copy is said
-                                   // once inside ram_upload and never fails the window: it is not its business)
-            if (drive.d.res_dirty) {
-                const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
-                cudaError_t r = cudaSuccess;
-                if (n >= 0) {
-                    if (d_res != nullptr) {
-                        strata::kernels::res_patch(d_res, res_pairs, (int) n, ver.stream());
-                        r = cudaGetLastError();
-                    }
-                    for (size_t k = 0; k < stages.size() && r == cudaSuccess; ++k) {
-                        const strata::core::OnDevice on(stages[k]->dev);
-                        strata::kernels::res_patch(stages[k]->d_res, res_pairs, (int) n, stages[k]->ver.stream());
-                        r = cudaGetLastError();
-                    }
-                } else {
-                    r = res_upload();
-                }
-                if (r != cudaSuccess) {
-                    e = std::string("the residency table update failed: ") + cudaGetErrorString(r);
-                    return false;
-                }
-                drive.d.res_dirty = false;
-                drive.d.res_dirty_idx.clear();
-            }
-            if (!check) return true;
-            cudaStreamSynchronize(ver.stream());   // the patches landed (the verifier streams do not block the read)
-            for (auto& st : stages) {
-                const strata::core::OnDevice on(st->dev);
-                cudaStreamSynchronize(st->ver.stream());
-            }
-            int64_t bad = 0;
-            for (auto& st : stages) {   // the later stages' copies first: res_back ends with CUDA0's (the pool's check)
-                const strata::core::OnDevice on(st->dev);
-                bad += res_check(st->d_res, host_res, res_back, g.n_expert, res_windows);
-            }
-            bad += res_check(d_res, host_res, res_back, g.n_expert, res_windows);
-            ++res_windows;
-            res_bad += bad;
-            res_bad_windows += bad > 0;
-            if ((res_windows & 255) == 0 || (bad > 0 && res_bad_windows <= 4))
-                std::fprintf(stderr, "saguaro serve: res check: %lld windows, %lld with mismatches (%lld entries), "
-                                     "%lld layer-windows with CPU experts and no activation published\n",
-                             (long long) res_windows, (long long) res_bad_windows, (long long) res_bad,
-                             (long long) drive.d.stale_x);
-            return true;
-        };
-        struct PreLaunchOff {   // the hooks' captures die before the verifiers
-            strata::core::Verifier& v;
-            std::vector<std::unique_ptr<GpuStage>>& stages;
-            strata::core::ExpertDispatch& d;
-            int32_t* pairs;
-            ~PreLaunchOff() {
-                v.set_pre_launch(nullptr);
-                for (auto& st : stages) st->ver.set_pre_launch(nullptr);
-                d.dres_check = nullptr;
-                if (pairs != nullptr) (void) cudaFreeHost(pairs);
-            }
-        } pre_launch_off{ver, stages, drive.d, res_pairs};
-        if (drive.d.evict_sync || res_checking) {
-            ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
-            for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
-            if (drive.d.evict_sync)
-                std::fprintf(stderr, "saguaro serve: the adaptive tier's evictions reach the device's table before the next "
-                                     "window (SAGUARO_ADAPT_EVICT_SYNC=0: when its copies land)\n");
-        }
-        // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
-        std::function<void()> adapt_fence;
-        int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
-        // the VRAM tier follows the conversation (the same rule as the speculative loop below)
-        auto adapt = [&]() -> bool {
-            if (!pending.empty()) return true;   // the previous swaps are still in flight
-            if (!lazy_fly.empty()) return true;  // lent slots still landing: their experts are not candidates
-            fold_skip_usage();   // PLAN-turbo-live: what a skipping request asked for counts too (the tier must not freeze)
-            if (remote_opt && !remote_opt->adapt(drive.d.usage, host_res, pending, o.adapt_swaps, *srcp)) return false;
-            struct Swap { float gain; int32_t layer, in, out; };
-            std::vector<Swap> swaps;
-            std::vector<std::pair<float, int32_t>> cand, vict;
-            for (int64_t l = 0; l < g.n_layers; ++l) {
-                cand.clear();
-                vict.clear();
-                const float* u = drive.d.usage.data() + l * g.n_expert;
-                const int32_t* r = host_res.data() + l * g.n_expert;
-                for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e)) cand.emplace_back(u[e], e); }
-                    else vict.emplace_back(u[e], e);
-                }
-                if (cand.empty() || vict.empty()) continue;
-                std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-                const size_t nc = std::min(cand.size(), vict.size());
-                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
-                for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
-                }
-            }
-            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
-            if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
-                std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
-                agate.landed.store(-1, std::memory_order_release);
-                if (agate.hland != nullptr) *agate.hland = -1;
-                agate.has.assign((size_t) g.n_layers, 0);
-                for (const Swap& s : swaps) agate.has[(size_t) s.layer] = 1;
-            }
-            // the copies back read the cache of the card that owns each layer (see resident_stage_swaps)
-            auto home_of = [&](int64_t layer) -> SwapHome {
-                const int stn = multi_gpu ? strata::exec::stage_of(split_search_state, layer) : 0;
-                if (stn > 0) {
-                    GpuStage* gs = stages[(size_t) stn - 1].get();
-                    return {&gs->cache, gs->adapt_stream, gs->dev};
-                }
-                return {&xcache, adapt_stream, -1};
-            };
-            if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of)) return false;
-            adapt_nswaps += (int64_t) swaps.size();   // (read after the thread's join)
-            if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
-                std::vector<std::pair<uintptr_t, uintptr_t>> spans;
-                for (const Swap& s : swaps)
-                    if (const uint8_t* b = srcp->blob_stable(s.layer, s.in))
-                        spans.emplace_back((uintptr_t) b,
-                                           (uintptr_t) b + strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
-                pin_blobs(std::move(spans), pin_live);
-            }
-            // --pipeline-windows: windows are in flight while the tier adapts.  The evicted experts stop being planned
-            // for the GPU first (the pool computes them on the CPU from the rows every layer publishes, see
-            // Verifier::set_always_publish); then every copy into their slots waits until all the work the stages'
-            // streams hold now has completed: any window that may still read those slots was launched before this.
-            std::vector<int32_t> fenced_slots;
-            if (adapt_fence && !swaps.empty()) {
-                for (const Swap& s : swaps) {
-                    const size_t out = (size_t) s.layer * g.n_expert + s.out;
-                    fenced_slots.push_back(host_res[out]);
-                    host_res[out] = strata::core::kNotResident;
-                }
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                adapt_fence();
-            }
-            bool main_live = false;
-            // SAGUARO_DMA_BATCH (F12): the main device's copies as one cudaMemcpyBatchAsync (mode 0: one each)
-            const int dma_mode = multi_gpu ? 0 : strata::core::dma_batch_mode();
-            std::vector<void*> cp_dst;
-            std::vector<const void*> cp_src;
-            std::vector<size_t> cp_bytes;
-            for (size_t si = 0; si < swaps.size(); ++si) {
-                const Swap& s = swaps[si];
-                if (aov && (si == 0 || swaps[si - 1].layer != s.layer)) {
-                    // test hook (SAGUARO_ADAPT_OVERLAP_SLOW_US=N): a slow link, to make the windows wait for the copies
-                    static const int slow_us = [] { const char* e = std::getenv("SAGUARO_ADAPT_OVERLAP_SLOW_US"); return e ? std::atoi(e) : 0; }();
-                    static int slow_arg = slow_us;
-                    if (slow_us > 0)
-                        cudaLaunchHostFunc(adapt_stream, [](void* p) { std::this_thread::sleep_for(std::chrono::microseconds(*(int*) p)); }, &slow_arg);
-                }
-                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
-                const int32_t slot = fenced_slots.empty() ? host_res[out] : fenced_slots[si];
-                const uint8_t* b = srcp->blob_stable(s.layer, s.in);
-                const int stn = multi_gpu ? strata::exec::stage_of(split_search_state, s.layer) : 0;   // the swap stays in the layer's own cache
-                GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
-                const strata::core::OnDevice on(gs ? gs->dev : -1);
-                if (dma_mode != 0 && slot >= 0 && b != nullptr) {
-                    cp_dst.push_back(xcache.device_slot(slot));
-                    cp_src.push_back(b);
-                    cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
-                    main_live = true;
-                    host_res[out] = strata::core::kNotResident;
-                    srcp->prefetch(s.layer, s.out);
-                    pending.emplace_back((int32_t) in, slot);
-                    continue;
-                }
-                if (slot < 0 || b == nullptr ||
-                    adapt_copy_h2d(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b,
-                                   (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer),
-                                   gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
-                    std::fprintf(stderr, "saguaro serve: adaptive swap copy failed (layer %d, slot %d, pinned %d): %s\n",
-                                 (int) s.layer, (int) slot, pin_live.empty() ? 0 : 1, cudaGetErrorString(cudaGetLastError()));
-                    return false;
-                }
-                if (gs) gs->adapt_live = true;
-                else main_live = true;
-                host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
-                srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
-                pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
-                if (aov && (si + 1 == swaps.size() || swaps[si + 1].layer != s.layer) &&
-                    (agate.hland != nullptr
-                         ? cudaMemcpyAsync((void*) agate.hland, agate.dvals + s.layer, 4, cudaMemcpyDeviceToHost, adapt_stream)
-                         : cudaLaunchHostFunc(adapt_stream, [](void* p) {
-                        auto* t = (strata::core::AdaptGate::Tick*) p;
-                        int32_t cur = t->gate->landed.load(std::memory_order_relaxed);
-                        while (cur < t->layer && !t->gate->landed.compare_exchange_weak(cur, t->layer, std::memory_order_release)) {}
-                    }, &agate.ticks[(size_t) s.layer])) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    cudaStreamSynchronize(adapt_stream);   // no callback: wait here, the gate opens at once
-                    agate.landed.store((int32_t) g.n_layers, std::memory_order_release);
-                }
-            }
-            if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
-                drive.d.res_dirty = true;
-            }
-            if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
-                                                            adapt_stream, dma_mode) != cudaSuccess) {
-                std::fprintf(stderr, "saguaro serve: adaptive swap copy failed (batched): %s\n",
-                             cudaGetErrorString(cudaGetLastError()));
-                return false;
-            }
-            if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
-            // #2188: hand the copies and their landing signals to the GPU now.  WDDM batches a stream's work until a
-            // driver call flushes it, and the verify window only spins on the pinned int (Linux submits at once: no-op)
-            if (aov && agate.hland != nullptr && !swaps.empty()) (void) cudaStreamQuery(adapt_stream);
-            (void) main_live;
-            for (auto& st : stages)
-                if (st->adapt_live) {
-                    const strata::core::OnDevice on(st->dev);
-                    cudaEventRecord(st->adapt_ev, st->adapt_stream);
-                }
-            // #477: the routing counted since the start (each count adds up to 1 / (1 - --adapt-decay) over its
-            // decays: the sum is proportional to the routing itself) - only with --expert-profile-save, else `heat`
-            // is empty
-            for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
-            if (peer.valid()) {                   // multi-GPU: the peer takes the next most-routed CPU misses
-                std::vector<int32_t> r0 = host_res;
-                for (const auto& [i, slot] : pending) r0[(size_t) i] = slot;   // swapped into the primary already
-                std::string perr;
-                if (!peer.adapt(drive.d.usage.data(), r0.data(),
-                                o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps, perr)) {
-                    std::fprintf(stderr, "saguaro serve: %s\n", perr.c_str());
-                    return false;
-                }
-            }
-            for (float& v : drive.d.usage) v *= o.adapt_decay;
-            return true;
-        };
+        tier.lent_landing = [&] { return !lazy_fly.empty(); };
+        auto apply_pending = [&](bool wait) { tier.apply_pending(wait); };
+        tier.init_evict_sync(!pipe && !grouped);
+        int64_t& adapt_nswaps = tier.adapt_nswaps;
+        auto adapt = [&]() -> bool { return tier.adapt(); };
         // ---- --adapt-async 1: the asynchronous adaptive tier (opt-in; the resident RAM mode, see the checks where
         // the RAM copy is built).  adapt() runs a whole round - choose, copy the evicted slots back with a stream sync,
         // copy the new experts in from the RAM copy - on a thread the decode loop joins after the draft: ~24 ms every
@@ -5533,7 +4379,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         // read the expert cache - so a slot whose expert was marked non-resident here may be overwritten right away;
         // and the job thread never touches host_res or drive.d.usage (it works on the snapshots a_usage / a_res).
         // Anything that gives a slot to something else (kvg_ensure's quiesce, a prompt's lend) calls adapt_quiesce first.
-        struct ASwap { int32_t layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from; };
+        struct ASwap { int32_t layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from;
+                       uint64_t hold_epoch = 0; bool hold = false; };   // reader-fence async hold for a resident_blob `from`
         struct AHome { strata::core::ExpertCache* cache; cudaStream_t stream; cudaEvent_t ev; int dev; bool used; };
         enum class AState { Idle, Pick, CopyBack, SwapIn, RamFence, Commit };
         AState astate = AState::Idle;
@@ -5610,6 +4457,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }
             std::sort(all.begin(), all.end(), [](const C& a, const C& b) { return a.gain > b.gain; });
+            for (ASwap& w : aswaps)   // a new round: no previous round's hold may survive it
+                if (w.hold) {
+                    strata::core::reader_fence::global().release_async_hold(w.hold_epoch);
+                    w.hold = false;
+                }
             aswaps.clear();
             for (const C& c : all) {
                 if ((int64_t) aswaps.size() >= a_cap) break;
@@ -5641,7 +4493,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             if (any) a_mark(h);
         };
-        auto a_from = [&](const ASwap& w) -> const uint8_t* {   // step 2: where `in` is copied from (host work)
+        auto a_from = [&](ASwap& w) -> const uint8_t* {   // step 2: where `in` is copied from (host work)
             if (a_arena) {   // the arena's blob, pinned or not (a pageable one blocks the job thread, not the host)
                 const uint8_t* b = arena_src.blob_at(w.layer, w.in);   // (blob() counts reads_: not from this thread)
                 if (b == nullptr) {
@@ -5651,8 +4503,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 return b;
             }
-            if (src.pinned(w.layer, w.in))
-                if (const uint8_t* b = src.resident_blob(w.layer, w.in)) return b;
+            if (src.pinned(w.layer, w.in)) {
+                // The pointer outlives this call (a_in_one / a_in issues the async copy later): mark BEFORE
+                // latching and keep the hold, owned by the ASwap, until the home's event lands (a_ready) - a
+                // relief flipping the offset meanwhile waits instead of discarding under the pending DMA
+                auto hold = src.mark_reads_async();
+                if (const uint8_t* b = src.resident_blob(w.layer, w.in)) {
+                    w.hold_epoch = hold.epoch(); w.hold = true; hold.detach();
+                    return b;
+                }
+            }
             // pageable, or not in the RAM copy: through a bounce buffer (an async copy)
             uint8_t* bb = src.exchange_buffer(a_cap + w.j);
             if (bb == nullptr || !src.copy_blob(w.layer, w.in, bb)) {
@@ -5682,7 +4542,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto a_copy_in = [&]() {   // step 2 on the job thread (the serial loop): each source read, then copied in
             std::vector<uint8_t> used(ahomes.size(), 0);
             for (size_t i = a_lo; i < a_hi; ++i) {   // (the batch; all the round's swaps unless the arena caps it)
-                const ASwap& w = aswaps[i];
+                ASwap& w = aswaps[i];
                 if (const uint8_t* b = a_from(w)) {
                     a_in_one(w, b);
                     used[(size_t) w.home] = 1;
@@ -5712,13 +4572,20 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto a_ready = [&](bool wait) -> bool {   // the job and its copies are done
             if (wait) ajob->wait();
             else if (!ajob->idle()) return false;
-            for (AHome& h : ahomes)
-                if (h.used) {
-                    const strata::core::OnDevice on(h.dev);
-                    if (wait) { if (cudaEventSynchronize(h.ev) != cudaSuccess) a_err = true; }
-                    else if (const cudaError_t q = cudaEventQuery(h.ev); q == cudaErrorNotReady) return false;
-                    else if (q != cudaSuccess) a_err = true;
-                }
+            for (size_t hi = 0; hi < ahomes.size(); ++hi) {
+                AHome& h = ahomes[hi];
+                if (!h.used) continue;
+                const strata::core::OnDevice on(h.dev);
+                if (wait) { if (cudaEventSynchronize(h.ev) != cudaSuccess) a_err = true; }
+                else if (const cudaError_t q = cudaEventQuery(h.ev); q == cudaErrorNotReady) return false;
+                else if (q != cudaSuccess) a_err = true;
+                // the home's copies have landed: its swaps' resident_blob holds may drop
+                for (ASwap& w : aswaps)
+                    if (w.hold && w.home == (int) hi) {
+                        strata::core::reader_fence::global().release_async_hold(w.hold_epoch);
+                        w.hold = false;
+                    }
+            }
             return true;
         };
         // --pipeline-windows 2: stage `st` has no window in flight (see above) - the copies due on its card are queued
@@ -5870,6 +4737,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (a_err.load()) return false;
                     if (!a_arena) src.commit_flip();
                     a_ms += std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
+                    for (ASwap& w : aswaps)   // safety net: a_ready above already landed every home's copies
+                        if (w.hold) {
+                            strata::core::reader_fence::global().release_async_hold(w.hold_epoch);
+                            w.hold = false;
+                        }
                     aswaps.clear();
                     astate = AState::Idle;
                     continue;   // a round due now starts at this same boundary
@@ -5888,25 +4760,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::core::device_sync();
             }
         };
-        // #477: write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).
-        // A swap still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
-        auto save_profile = [&](const char* why) {
-            if (heat.empty()) return;
-            std::vector<uint8_t> resident(host_res.size(), 0);
-            for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
-            for (const auto& p : pending) resident[(size_t) p.first] = 1;
+        tier.async_resident = [&](std::vector<uint8_t>& resident) {
             if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
                 for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
-            std::string e;
-            const auto ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
-                                                                   profile_loaded);
-            if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
-                std::fprintf(stderr, "saguaro serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(),
-                             why);
-            else
-                std::fprintf(stderr, "saguaro serve: the expert profile was not saved: %s\n", e.c_str());
-            profile_saved_at = Clock::now();
         };
+        auto save_profile = [&](const char* why) { tier.save_profile(why); };
         // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
         // away, or pressed Esc): the flag is checked between prompt chunks and between verify windows.
         // 0.1.44: the reader is detached and may sit in read(2) past QUIT (the server writes more, or closes stdin, while
@@ -6767,6 +5625,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::string ferr;
                 std::vector<std::pair<int32_t, int32_t>> keep_out;
                 std::vector<uint8_t> bounce;   // a file read, when the source has no stable pointer for one
+                // PLAN-relief-fence-fix-142: one hold per queued refill, taken BEFORE blob_stable and dropped
+                // once sync_queued below has landed the copies (this command runs on the serve loop's thread; a
+                // K/V grow's give-way runs on whichever thread grew - layer.cpp:1361/1739/1878)
+                std::vector<strata::core::reader_fence::AsyncHold> refill_holds;
                 for (const auto& [i, slot] : vram_evicted) {
                     // a failed entry keeps its place in vram_evicted for the next grow, like a slot whose
                     // segment is not remapped yet - and so do the ones after it, whatever the failure was
@@ -6788,6 +5650,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // the resident low-RAM mode (F1): an evicted expert the RAM copy does not hold is read from
                     // the file here (blob_stable: the mapping or an assembled stage buffer, the bytes the pack
                     // holds); one the copy holds (the lend region's) is read from it - the same file bytes
+                    refill_holds.push_back(srcp->mark_reads_async());   // PLAN-relief-fence-fix-142: before the latch
                     const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
                     if (b == nullptr) {   // the file tier with the mapping closed (Windows, SAGUARO_TEST_UNMAP_GGUF):
                         bounce.resize((size_t) bytes);   // read_direct through a bounce.  Pageable: fill_slot_queued
@@ -6811,6 +5674,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // view must not lag the host's (a verify window reads d_res, and a row the host already moved
                 // while the device still says kNotResident would be decoded from the file, not from its slot)
                 if (!xcache.sync_queued(ferr) && e.empty()) e = "VRAM: " + ferr;
+                refill_holds.clear();   // the queued copies have landed: the holds release now
                 res_upload();
                 if (!e.empty()) return false;
             }
@@ -7640,6 +6504,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             };
             pl.evicted = [&srcp](int64_t l, int64_t e) { srcp->prefetch(l, e); };
             pl.blob_stable = [&srcp](int64_t l, int64_t e) { return srcp->blob_stable(l, e); };
+            // PLAN-relief-fence-fix-142: the take-back refill's hold (taken before blob_stable, dropped once
+            // plumbing_.synced has landed the queued copy) - see evict_experts.hpp's VramPlumbing::mark_reads
+            pl.mark_reads = [srcp] { return srcp->mark_reads_async(); };
             pl.residency_uploaded = [&give_upload, &gv, kk] { return give_upload(gv[kk]); };
             pl.synced = [] { return strata::core::device_sync() == cudaSuccess; };
             pl.blob_bytes = [](int64_t l) { return (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l); };
@@ -8139,6 +7006,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     return std::min<uint64_t>(strata::core::model_step().window_unified_free(), uregrow_limit);
                 });
             ubroker->add(uarena_ev.get());
+            ubroker->add_slot(saguaro::mem::Where::unified, 0);   // (the arena also gives past the broker: a read's room)
         }
 #endif
         // The request queue: the pressure thread posts, the serve loop drains (the settle for the cards,
@@ -9226,13 +8094,6 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto slot_admit_fit = [&](int b, int64_t upto, std::string& e, int keep = -1) -> bool {
             strata::obs::BatchStallPhase _stp(stall_watch, "admission's slot fit");   // PLAN-no-hard-stalls: phase marker
             room_ram = room_later = false;
-#if defined(SAGUARO_GPU_METAL)
-            // 1.3.11: the slot's K/V trimmed to the conversation it takes (window.cpp kv_take - kv_room's trim, which
-            // only the solo window had: the 1.3.10 long-ctx step's batch slot took a 259-token conversation and kept
-            // the earlier one's 262144 cells)
-            for (size_t k = 0; k < bslot_ss.size(); ++k)
-                strata::core::model_step().window_kv_take(bslot_ss[k][(size_t) b].get(), upto + 1);
-#endif
             if (!efit_on) return true;   // (P124e: elastic VRAM ring OR elastic host copies - the slots' memory follows
                                          // their conversations in both kinds; pinned-whole slots keep the old fast return)
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -11326,6 +10187,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     host_res[(size_t) i] = slot;
                     continue;
                 }
+                // PLAN-relief-fence-fix-142: the hold is taken BEFORE the latch and kept until this part's
+                // sync_queued has landed the copy (refill_wait).  The blocking knob copies on this thread, but a
+                // relief on ANOTHER thread (a K/V grow's give-way: layer.cpp:1361/1739/1878) can still flip the
+                // offsets and discard under that memcpy, so both shapes are held.
+                p.refill_holds.push_back(srcp->mark_reads_async());
                 const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
                 if (b == nullptr || !(refill_blocking() ? p.cache->fill_slot_blocking(slot, b, e, nb)
@@ -11339,6 +10205,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto refill_wait = [&](PfPart& p, std::string& e) -> bool {
             const strata::core::OnDevice on(p.dev);
             if (!p.cache->sync_queued(e)) return false;
+            p.refill_holds.clear();   // this part's queued copies have landed: its holds release now
 #if defined(_WIN32)
             // The copies have landed: the file pages touched by the loan need not stay in the working set.
             for (const auto& [i, slot] : p.lent)
@@ -12791,13 +11658,26 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const bool continues = strata::program::slot_ids_continue(next, sl.ids) && own_pics(sl.imgs, sl.ids.size());
                 j.other_conv = from_at > 0 && sl.cached && !continues &&
                                strata::program::slot_leaves_conversation((int64_t) sl.ids.size(), from_at);
-                const bool from_this = from_at > 0 && !j.other_conv;
-                if (sl.cached && !sl.active && !from_this && !continues) {
+                // Resuming from a checkpoint prefix is not a continuation: `next` may diverge just past it
+                // (a shared opening), and the K/V cut then drops the held tail beyond the checkpoint.  Persist
+                // whenever `next` does not continue (tokens and pictures) what the slot holds; persist_slot's own wanted /
+                // already-saved checks still skip a save that is not needed.  An engine too busy to save makes the
+                // request wait; a save that failed does not (slot_take_after_save).
+                if (sl.cached && !sl.active && !continues) {
                     if (!pipe_drain()) return AdmEnd::fatal;
                     if (saved.serial != 0) conversations.guard(saved.serial);   // (it must not make room for this one)
-                    persist_slot(b, from_this, next, false, "another conversation takes the slot", true, false, false,
-                                 false, nullptr, nullptr, &j.imgs);
+                    bool busy = false;
+                    const bool ok = persist_slot(b, false, next, false, "another conversation takes the slot", true, false,
+                                                 false, false, nullptr, &busy, &j.imgs);
                     if (saved.serial != 0) conversations.unguard();
+                    const strata::program::SlotTake take = strata::program::slot_take_after_save(ok, busy);
+                    if (take == strata::program::SlotTake::wait) {
+                        room_ram = room_later = true;
+                        return no_room("the engine is busy with the slot's old conversation, which is not saved yet");
+                    }
+                    if (take == strata::program::SlotTake::go_unsaved)
+                        std::fprintf(stderr, "saguaro batch: slot %d: its old conversation (%zu tokens) goes unsaved, the new one "
+                                             "runs; the old one is read again if it comes back\n", b, sl.ids.size());
                 }
             }
             // SAGUARO_ELASTIC_SLOTS: the slot backed for the whole prompt before the read writes it; when the budget is short,
@@ -12936,6 +11816,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 strata::program::conv_cache::history_rewrite_note(
                     ("batch slot " + std::to_string(b)).c_str(), j.r.ids, sl.ids, j.resume);
             j.at = j.resume;
+            // the slot's K/V trimmed to the conversation it takes, at its first step (Metal: window.cpp kv_take; CUDA and
+            // HIP slots are trimmed at the quiet settle, elastic_idle, and this does nothing there)
+            for (size_t k = 0; k < bslot_ss.size(); ++k)
+                strata::core::model_step().window_kv_take(bslot_ss[k][(size_t) b].get(), n + 1);
             // kept-read-plan-141 (step 1): a read this slot kept at a stop (G10, keep_stopped_read) goes on with
             // the SAME chunk plan the uninterrupted read of this prompt would have used - the segment's PromptPlan
             // the keep left in the slot (sl.partial_plan), the mechanism the request path's resume_plan and its
@@ -15156,6 +14040,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // Only then does macOS hold the arena's pages and its available share mean anything (unified_drain.hpp).
         bool urunning = false;
         double ustep_s = 0.0;
+        uint64_t ukv_taken = 0;
         auto urunning_look = [&] {
             double dec = 0.0, pre = 0.0;
             strata::metal_engine::window_step_facts(&dec, &pre, nullptr);
@@ -15237,6 +14122,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto foreign_unified_tick = [&]() {
             if (udrain == nullptr) return;
             urunning_look();
+            if (const uint64_t t = strata::metal_engine::window_kv_taken(); t != ukv_taken) {   // (a slot's K/V shrank to its new chat)
+                ukv_taken = t;
+                udrain->kv_gave();
+            }
             std::vector<saguaro::mem::PressureRequest> reqs;
             {
                 std::lock_guard<std::mutex> lk(fp_mu);
@@ -21223,7 +20112,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
+            // PLAN-relief-fence-fix-142: one hold per refill, taken BEFORE blob_stable and dropped once
+            // sync_queued below has landed the copies (this is the generate tool's own thread; a K/V grow's
+            // give-way runs on whichever thread grew - layer.cpp:1361/1739/1878)
+            std::vector<strata::core::reader_fence::AsyncHold> refill_holds;
             for (const auto& [i, slot] : lent) {   // D-4: queued, one wait (SAGUARO_REFILL_BLOCKING=1: each)
+                refill_holds.push_back(srcp->mark_reads_async());
                 const uint8_t* b = srcp->blob_stable(i / g.n_expert, i % g.n_expert);
                 const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(i / g.n_expert);
                 if (b == nullptr || !(refill_blocking() ? xcache.fill_slot_blocking(slot, b, err, nb)
@@ -21238,6 +20132,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::fprintf(stderr, "saguaro generate: refilling the lent slots failed: %s\n", err.c_str());
                 return 1;
             }
+            refill_holds.clear();   // the queued copies have landed: the holds release now
 #if defined(_WIN32)
             for (const auto& [i, slot] : lent)
                 srcp->release(i / g.n_expert, i % g.n_expert);
@@ -21690,6 +20585,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::vector<std::pair<int32_t, int32_t>> pending;
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
+        // PLAN-relief-fence-fix-142: as the serve loop's tier - one hold per swap latched here and copied later,
+        // taken before blob_stable and dropped once adapt_ev has landed the round's copies
+        std::vector<strata::core::reader_fence::AsyncHold> adapt_holds;
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
@@ -21706,6 +20604,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             if (trace_pending)
                 std::fprintf(stderr, "saguaro: PENDING landed, %zu experts become resident\n", pending.size());
+            adapt_holds.clear();   // the round's copies have landed: its reader-fence holds may drop
             unpin_blobs(pin_live);
             src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
             for (const auto& [i, slot] : pending) {
@@ -21739,6 +20638,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                  (long long) adapt_rounds, pending.size());
                 return true;   // the previous swaps are still in flight
             }
+            adapt_holds.clear();   // (a new round: no previous round's hold may survive it - apply_pending drops them)
             if (trace_adapt) std::fprintf(stderr, "saguaro: ADAPT round=%lld considering\n", (long long) adapt_rounds);
             struct Swap { float gain; int32_t layer, in, out; };
             std::vector<Swap> swaps;
@@ -21786,6 +20686,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (const Swap& s : swaps) {
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
+                // PLAN-relief-fence-fix-142: hold BEFORE the latch - the copy is issued below (adapt_copy_h2d or
+                // the copy_blobs batch), and this round runs on the "saguaro-adapt" thread beside a relief that
+                // a K/V grow started on whichever thread grew
+                adapt_holds.push_back(srcp->mark_reads_async());
                 const uint8_t* b = srcp->blob_stable(s.layer, s.in);
                 const size_t blob_n = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
                 // asynchronous: the copies run while the MTP drafts; the next window waits for them
