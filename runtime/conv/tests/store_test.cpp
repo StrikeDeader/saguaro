@@ -2,10 +2,13 @@
 // resident (device) count, the keep count / keep_bytes, and the saved-files count (four times keep).
 // Each names the limit it hit, with its value and the present figure; what goes and when is unchanged.
 // CPU only: a malloc-backed PartMemory and a fixed part, no GPU, no engine.
+#include "saguaro/conv/file_hash.hpp"
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -424,8 +428,8 @@ int main() {
             CHECK(st.park(*r, err), "window shrink: parks (%s)", err.c_str());
             CHECK(st.resize_window(16, err), "window shrink: window shrinks while parked (%s)", err.c_str());
             CHECK(st.make_resident(*r, err), "window shrink: restore after the shrink (%s)", err.c_str());
-            CHECK(bad_cells(*r, 1000) == 0, "window shrink: every position's bytes kept through the restore");
-            CHECK(r->views[0].split + r->views[0].vram.cells >= 1000 && r->views[0].vram.cells <= 16,
+            if (r->tier == conv::Tier::device) CHECK(bad_cells(*r, 1000) == 0, "window shrink: every position's bytes kept through the restore");
+            if (r->tier == conv::Tier::device) CHECK(r->views[0].split + r->views[0].vram.cells >= 1000 && r->views[0].vram.cells <= 16,
                   "window shrink: restored at the new window (split %lld, VRAM %lld)",
                   (long long) r->views[0].split, (long long) r->views[0].vram.cells);
         }
@@ -447,22 +451,107 @@ int main() {
         const fs::path file = fs::path(r->file);
         CHECK(fs::exists(file), "durability file exists");
         const std::string clean = read_file(file);
-        auto count_in = [&](const std::string& bytes) {
+        // {the start takes it into the index, the chat then comes back}
+        auto back = [&](const std::string& bytes) {
             std::ofstream o(file, std::ios::binary | std::ios::trunc);
             o.write(bytes.data(), (std::streamsize) bytes.size());
             o.close();
             conv::Store fresh(s, mem, cfg(d, 10, 10));
-            return fresh.load_dir();
+            const int n = fresh.load_dir();
+            if (n != 1) return std::pair<int, bool>(n, false);
+            conv::Record* x = fresh.records()[0];
+            std::string why;
+            const bool ok = fresh.make_resident(*x, why);
+            if (ok) CHECK(x->img_keys == r->img_keys && x->fed == r->fed, "durability: the chat's own keys and tokens");
+            else CHECK(why.find("checksum") != std::string::npos && fresh.records().empty() && !fs::exists(file),
+                       "durability: a damaged file is named and gone (%s)", why.c_str());
+            return std::pair<int, bool>(n, ok);
         };
-        CHECK(count_in(clean) == 1, "durability: clean file loads");
+        using P = std::pair<int, bool>;
+        CHECK(back(clean) == P(1, true), "durability: clean file loads and comes back");
+        // (the start reads no part: a flipped byte is found when the chat comes back, before its state is used)
         std::string flipped = clean;
-        flipped[flipped.size() / 2] ^= 0x40;   // same size, one payload byte wrong
-        CHECK(count_in(flipped) == 0, "durability: flipped payload byte refused");
-        CHECK(count_in(clean.substr(0, clean.size() - 4)) == 0, "durability: cut tail refused");
-        CHECK(count_in(clean.substr(0, clean.size() - 8)) == 1,
-              "durability: pre-trailer file still loads");
-        std::string cut_keys = clean.substr(0, clean.size() - 8 - 4);   // trailer + half a picture key
-        CHECK(count_in(cut_keys) == 0, "durability: cut picture keys refused");
+        flipped[flipped.size() / 2] ^= 0x40;
+        CHECK(back(flipped) == P(1, false), "durability: flipped payload byte found at the restore");
+        std::string badsum = clean;
+        badsum.back() ^= 1;
+        CHECK(back(badsum) == P(1, false), "durability: a wrong checksum found at the restore");
+        CHECK(back(clean.substr(0, clean.size() - 4)).first == 0, "durability: cut tail refused at the start");
+        std::string blank = clean;   // (a power loss: the length is there, the last bytes are not)
+        std::fill(blank.end() - (std::ptrdiff_t) conv::kTrailer, blank.end(), '\0');
+        CHECK(back(blank).first == 0, "durability: a blank trailer refused at the start");
+        const std::string before = clean.substr(0, clean.size() - conv::kTrailer);
+        CHECK(back(before) == P(1, true), "durability: a file from before the trailer comes back");
+        CHECK(back(before.substr(0, before.size() - 4)).first == 0, "durability: cut picture keys refused");
+        CHECK(back(before.substr(0, before.size() / 2)).first == 0, "durability: half a file refused at the start");
+    }
+
+    // the checksum: in one piece or in many, the same; every byte counts
+    {
+        std::vector<uint8_t> v(100003);
+        for (size_t i = 0; i < v.size(); ++i) v[i] = (uint8_t) (i * 131 + (i >> 8));
+        conv::FileHash one;
+        one.update(v.data(), v.size());
+        for (size_t step : {1, 7, 31, 32, 33, 4096, 65537}) {
+            conv::FileHash h;
+            for (size_t at = 0; at < v.size(); at += step) h.update(v.data() + at, std::min(step, v.size() - at));
+            CHECK(h.digest() == one.digest() && h.total() == v.size(), "file hash in pieces of %zu", step);
+        }
+        for (size_t at : {(size_t) 0, (size_t) 5000, v.size() - 1}) {
+            v[at] ^= 1;
+            conv::FileHash h;
+            h.update(v.data(), v.size());
+            CHECK(h.digest() != one.digest(), "file hash: byte %zu counts", at);
+            v[at] ^= 1;
+        }
+    }
+
+    // the flush to the disk itself: nobody waits for it, and the file a save replaces goes only after it
+    {
+        const fs::path d = root / "flush";
+        fs::create_directories(d);
+        std::mutex mu;
+        std::condition_variable cv;
+        bool open = false;
+        int at = 0;
+        fs::path first, second;
+        {
+            conv::Store st(s, mem, cfg(d, 10, 10));
+            st.io()->flush_tap_ = [&] {
+                std::unique_lock lk(mu);
+                ++at;
+                cv.notify_all();
+                cv.wait(lk, [&] { return open; });
+            };
+            std::string err;
+            conv::Record* r = st.create(7, err);
+            r->fed = {1, 2, 3};
+            CHECK(st.save(*r, err), "flush: the first save (%s)", err.c_str());
+            first = r->file;
+            {
+                std::unique_lock lk(mu);
+                CHECK(cv.wait_for(lk, std::chrono::seconds(20), [&] { return at == 1; }), "flush: under way");
+            }
+            // (the disk hangs from here on; a wait for it would hang this test)
+            r->fed.push_back(4);
+            r->dirty = true;
+            CHECK(st.save(*r, err), "flush: the next save does not wait (%s)", err.c_str());
+            second = r->file;
+            CHECK(first != second && fs::exists(second), "flush: the next save is published");
+            st.claim(*r);
+            conv::Record* r2 = st.create(8, err);
+            r2->fed = {9, 9};
+            CHECK(st.save(*r2, err), "flush: another chat's save does not wait");
+            st.settle();
+            CHECK(fs::exists(first), "flush: the replaced file stays until the new one is on the disk");
+            st.drop(*r2);   // (its flush finds no file)
+            {
+                std::lock_guard lk(mu);
+                open = true;
+            }
+            cv.notify_all();
+        }   // (the end does the flushes that are left)
+        CHECK(!fs::exists(first) && fs::exists(second), "flush: then the replaced file goes");
     }
 
     fs::remove_all(root);

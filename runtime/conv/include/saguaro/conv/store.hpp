@@ -337,11 +337,10 @@ private:
     void release_kept(Record& r);
     bool fill_views(Record& r, const std::vector<std::vector<uint8_t>>& bytes, std::string& err);
     size_t part_bytes(size_t i, int64_t used) const;
-    bool read_file(const std::string& path, Record& r, bool header_only, std::vector<std::vector<uint8_t>>* bytes,
+    // index_only: what load_dir / adopt ask - the header, every length and the trailer's form, no part read; else all of
+    // it, and its hash over the bytes as they are read.
+    bool read_file(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes,
                    std::string& err) const;
-    // A file for the index (load_dir / adopt): its header, and whole - a valid trailer, or, for a file from
-    // before the trailer, a full parse that ends exactly at its end.  Fills `r` from the header.
-    bool file_whole(const std::string& path, Record& r, std::string& err) const;
     void forget(Record& r);
 
     model::ModelSpec spec_;

@@ -1,5 +1,6 @@
 // runtime/conv/include/saguaro/conv/session_io.hpp - the session folder's threads: one writer, a few readers (QFN's
-// SessionDir writer and fetch pool, engines/qfn/src/core/session_dir.cpp).  The sched thread never waits for the disk:
+// SessionDir writer and fetch pool, engines/qfn/src/core/session_dir.cpp), and one that flushes the written files to the
+// disk itself.  The sched thread never waits for the disk:
 // it queues a file, hands over the card bytes in pieces (feed) and learns the end (Save::state, Fetch::state).
 //
 // A Save writes from the record's own host memory: whoever changes or frees that memory first calls stop(), which
@@ -66,11 +67,13 @@ public:
     void wait_change(double seconds);   // until a job ends or the writer wants bytes
     uint64_t owed() const;              // the bytes queued saves still have to write
     bool writing() const;
+    std::function<void()> flush_tap_;   // tests: before each flush (set before the first save)
     double rate() const { return rate_.load(); }   // the disk's measured bytes a second (0: not yet)
 
 private:
     void writer();
     void reader();
+    void flusher();
     void run(Save& s);
     void tell();
 
@@ -86,7 +89,12 @@ private:
     std::deque<std::shared_ptr<Fetch>> fetches_;
     std::vector<std::vector<uint8_t>> spare_;   // the card pieces' buffers, used again
     std::atomic<double> rate_{0};
-    std::thread writer_;
+    struct Flush {
+        std::string path, old;   // `old`: the file it replaces, deleted once `path` is on the disk ("": none)
+    };
+    std::deque<Flush> flushes_;
+    bool end_flush_ = false;
+    std::thread writer_, flusher_;
     std::vector<std::thread> readers_;
 };
 

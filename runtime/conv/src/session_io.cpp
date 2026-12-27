@@ -1,7 +1,10 @@
 // runtime/conv/src/session_io.cpp - the session folder's threads (session_io.hpp has the design).
 #include "saguaro/conv/session_io.hpp"
 
+#include "saguaro/conv/file_hash.hpp"
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -28,49 +31,42 @@ namespace saguaro::conv {
 namespace {
 constexpr size_t kBlock = 16u << 20;    // a write's unit: stop() waits for one at most
 constexpr size_t kAhead = 128u << 20;   // card bytes held for the writer at most
+constexpr double kEndFlushS = 10.0;     // the engine ends: no flush begins after this
 using Clock = std::chrono::steady_clock;
 
-// The trailer's hash (store.cpp's read_file recomputes it): FNV-1a over every file byte before the trailer.
-// A save publishes only a file whose hash is there, so a reader can refuse a file torn or bit-rotted after its
-// sizes still add up - QFN's payload checksum (engines/qfn/src/core/conversation_file.cpp:1541-1545).
-uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
-    const auto* b = static_cast<const uint8_t*>(p);
-    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
-    return h;
-}
-
-// Flush a file's data to disk before the rename, and (POSIX) its folder after it: without both, a power loss can
-// publish a short or stale file, or lose the rename - QFN's Publisher (conversation_file.cpp:494-513). Windows
-// has no folder flush; the file's data was flushed and the move is write-through, as there.
-bool sync_file(const std::string& path) {
+// A file's data, and (POSIX) its folder's names, on the disk itself.  1: done, 0: the file is gone, -1: failed.
+int flush_file(const std::string& path) {
 #ifndef _WIN32
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
     const bool ok = ::fsync(fd) == 0;
     ::close(fd);
-    return ok;
+    return ok ? 1 : -1;
 #else
-    const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-    if (n <= 0) return false;
-    std::wstring w((size_t) n, L'\0');
-    if (MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), n) != n) return false;
-    HANDLE h = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    const std::wstring w = std::filesystem::path(path).wstring();
+    // (FlushFileBuffers asks for write access; the shares let the file be read or deleted meanwhile)
+    HANDLE h = CreateFileW(w.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? 0 : -1;
+    }
     const bool ok = FlushFileBuffers(h) != 0;
     CloseHandle(h);
-    return ok;
+    return ok ? 1 : -1;
 #endif
 }
 
-bool sync_dir(const std::string& path) {
+bool flush_folder_of(const std::string& path) {
 #ifndef _WIN32
-    const std::string dir = path.substr(0, path.find_last_of("/\\"));
+    const std::string dir = std::filesystem::path(path).parent_path().string();
     const int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return false;
-    const bool ok = ::fsync(fd) == 0;
+    const bool ok = ::fsync(fd) == 0 || errno == EINVAL;   // (EINVAL: a file system without it)
     ::close(fd);
     return ok;
 #else
+    (void) path;
     return true;   // (no folder flush on Windows)
 #endif
 }
@@ -87,6 +83,12 @@ SessionIo::~SessionIo() {
     }
     cv_.notify_all();
     if (writer_.joinable()) writer_.join();
+    {
+        std::lock_guard lk(mu_);
+        end_flush_ = true;   // (the writer's last file is in the queue)
+    }
+    cv_.notify_all();
+    if (flusher_.joinable()) flusher_.join();
     for (std::thread& t : readers_) t.join();
 }
 
@@ -228,7 +230,7 @@ void SessionIo::run(Save& s) {
     bool ok = true;
     try {
         std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
-        uint64_t hash = 1469598103934665603ull;   // every byte handed to the file, in file order
+        FileHash hash;   // every byte handed to the file, in file order
         auto put = [&](const uint8_t* p, size_t n) {
             for (size_t at = 0; at < n && ok && !s.stop;) {
                 const size_t k = std::min(n - at, kBlock);
@@ -237,7 +239,7 @@ void SessionIo::run(Save& s) {
                 ok = (bool) o.write(reinterpret_cast<const char*>(p) + at, (std::streamsize) k);
                 busy_s += std::chrono::duration<double>(Clock::now() - t0).count();
                 if (ok) {
-                    hash = fnv(p + at, k, hash);
+                    hash.update(p + at, k);
                     at += k;
                     s.written += k;
                 }
@@ -274,23 +276,29 @@ void SessionIo::run(Save& s) {
                 left -= k;
             }
         }
-        if (ok && !s.stop) o.write(reinterpret_cast<const char*>(&hash), 8);   // the trailer
+        if (ok && !s.stop) {   // the trailer
+            const uint64_t v[2] = {hash.total(), hash.digest()};
+            o.write(kTrailerMark, 8);
+            o.write(reinterpret_cast<const char*>(v), 16);
+        }
         const auto t0 = Clock::now();
         o.close();   // (the last flush's failure counts too)
         busy_s += std::chrono::duration<double>(Clock::now() - t0).count();
         ok = ok && !o.fail();
-        if (ok && !s.stop && !sync_file(tmp)) ok = false;   // (the data is on disk before the rename)
     } catch (const std::exception&) {
         ok = false;
     }
     if (ok && !s.stop) {
         fs::rename(tmp, s.path, ec);
         if (!ec) {
-            // (the new name survives a power loss; the file's data was flushed before the rename, so a folder
-            // flush that fails is said and the save still stands, as QFN's published flag does)
-            if (!sync_dir(s.path))
-                std::fprintf(stderr, "[host] conv: flushing the session folder after %s failed\n", s.path.c_str());
-            if (!s.old.empty() && s.old != s.path) fs::remove(s.old, ec);
+            // (published now, on the disk itself later: nobody waits for the flush.  A power loss before it can
+            //  leave the file torn - its trailer tells - and the file it replaces is still there)
+            {
+                std::lock_guard lk(mu_);
+                flushes_.push_back({s.path, s.old != s.path ? s.old : std::string()});
+                if (!flusher_.joinable()) flusher_ = std::thread([this] { flusher(); });
+            }
+            cv_.notify_all();
             if (s.bytes >= kBlock && busy_s > 0) {
                 const double now = (double) s.bytes / busy_s, was = rate_;
                 rate_ = was > 0 ? 0.5 * (was + now) : now;
@@ -307,6 +315,34 @@ void SessionIo::run(Save& s) {
     }
     if (s.err.empty()) s.err = "conv: writing " + tmp + " failed";
     s.state = IoState::failed;
+}
+
+// The saved files reach the disk itself, one after another; the file each one replaces goes only then.
+void SessionIo::flusher() {
+    std::unique_lock lk(mu_);
+    Clock::time_point end{};
+    for (;;) {
+        cv_.wait(lk, [&] { return end_flush_ || !flushes_.empty(); });
+        if (flushes_.empty()) return;
+        if (end_flush_) {
+            if (end == Clock::time_point{}) end = Clock::now() + std::chrono::duration_cast<Clock::duration>(
+                                                                     std::chrono::duration<double>(kEndFlushS));
+            if (Clock::now() > end) return;   // (the system writes them out; the replaced files stay)
+        }
+        const Flush f = std::move(flushes_.front());
+        flushes_.pop_front();
+        lk.unlock();
+        if (flush_tap_) flush_tap_();
+        const int got = flush_file(f.path);   // (0: dropped meanwhile, or handed to another engine)
+        if (got < 0 || (got > 0 && !flush_folder_of(f.path))) {
+            std::fprintf(stderr, "[host] conv: %s could not be flushed to the disk%s\n", f.path.c_str(),
+                         f.old.empty() ? "" : " - the file it replaces stays");
+        } else if (!f.old.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(f.old, ec);
+        }
+        lk.lock();
+    }
 }
 
 void SessionIo::reader() {

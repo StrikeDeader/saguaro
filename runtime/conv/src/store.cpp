@@ -1,6 +1,8 @@
 // runtime/conv/src/store.cpp - conv::Store (store.hpp has the design).
 #include "saguaro/conv/store.hpp"
 
+#include "saguaro/conv/file_hash.hpp"
+
 #include <algorithm>
 #include <map>
 #include <future>
@@ -66,8 +68,6 @@ bool copy_cells(mem::PartMemory& m, const model::StatePart& p, const model::Part
     }
     return true;
 }
-
-bool get_u64(std::ifstream& in, uint64_t& v) { return (bool) in.read(reinterpret_cast<char*>(&v), 8); }
 
 }  // namespace
 
@@ -1281,142 +1281,130 @@ bool Store::save(Record& r, std::string& err) {
     return s->state == IoState::done;
 }
 
-bool Store::read_file(const std::string& path, Record& r, bool header_only, std::vector<std::vector<uint8_t>>* bytes,
+namespace {
+// A saved file read front to back: its place in the file, and the hash of what was read.
+struct FileIn {
+    std::ifstream f;
+    uint64_t size = 0, pos = 0;
+    FileHash hash;
+    uint64_t left() const { return size - pos; }
+    bool read(void* dst, uint64_t n) {
+        if (n > left()) return false;
+        auto* d = static_cast<uint8_t*>(dst);
+        for (uint64_t at = 0; at < n;) {   // (hashed while it is still in the cache)
+            const size_t k = (size_t) std::min<uint64_t>(n - at, 1u << 20);
+            if (!f.read(reinterpret_cast<char*>(d + at), (std::streamsize) k)) return false;
+            hash.update(d + at, k);
+            at += k;
+        }
+        pos += n;
+        return true;
+    }
+    bool u64(uint64_t& v) { return read(&v, 8); }
+    bool skip(uint64_t n) {   // (the hash is void after it)
+        if (n > left() || !f.seekg((std::streamoff) n, std::ios::cur)) return false;
+        pos += n;
+        return true;
+    }
+};
+}  // namespace
+
+bool Store::read_file(const std::string& path, Record& r, bool index_only, std::vector<std::vector<uint8_t>>* bytes,
                       std::string& err) const {
     std::error_code ec;
-    const uint64_t size = fs::file_size(path, ec);
-    std::ifstream in(path, std::ios::binary);
+    FileIn in;
+    in.size = fs::file_size(path, ec);
+    if (ec) in.size = 0;
+    in.f.open(path, std::ios::binary);
     char magic[8];
     uint64_t n = 0;
-    if (ec || !in.read(magic, 8) || std::memcmp(magic, kMagic, 8) != 0 || !get_u64(in, n) || n > (1u << 20)) {
+    if (!in.read(magic, 8) || std::memcmp(magic, kMagic, 8) != 0 || !in.u64(n) || n > (1u << 20)) {
         err = "conv: " + path + " is not a saved conversation of this version";
         return false;
     }
     // every length the file names is bounded by what is left of it: a corrupt length fails here, never as an
     // allocation of its size
-    auto left = [&] { return size - std::min<uint64_t>(size, (uint64_t) in.tellg()); };
-    if (n > left()) {
+    if (n > in.left()) {
         err = "conv: " + path + " is truncated";
         return false;
     }
     std::string ident(n, '\0');
-    in.read(ident.data(), (std::streamsize) n);
-    if (ident != cfg_.identity) {
+    if (!in.read(ident.data(), n) || ident != cfg_.identity) {
         err = "conv: " + path + " was saved by another model or layout";
         return false;
     }
     uint64_t hint = 0;
-    get_u64(in, hint);
+    in.u64(hint);
     r.hint = (int64_t) hint;
     auto ints = [&](std::vector<int32_t>& v) {
         uint64_t k = 0;
-        if (!get_u64(in, k) || k > left() / 4) return false;
+        if (!in.u64(k) || k > in.left() / 4) return false;
         v.resize(k);
-        return (bool) in.read(reinterpret_cast<char*>(v.data()), (std::streamsize) (k * 4));
+        return in.read(v.data(), k * 4);
     };
     if (!ints(r.fed) || !ints(r.ckpt_tokens)) {
         err = "conv: " + path + " is truncated or corrupt";
         return false;
     }
-    if (header_only) return true;
     // the parts' blobs: as many as the spec declares, each the size the spec makes it (a per-cell part's
     // used positions, a fixed part's bytes); the checkpoint's: none, or one per part (per-cell ones empty)
     const size_t np = spec_.state.size();
-    auto blobs = [&](std::vector<std::vector<uint8_t>>& v, bool ckpt) {
+    auto blobs = [&](std::vector<std::vector<uint8_t>>* v, bool ckpt) {
         uint64_t k = 0;
-        if (!get_u64(in, k) || (k != np && !(ckpt && k == 0))) return false;
-        v.resize(k);
+        if (!in.u64(k) || (k != np && !(ckpt && k == 0))) return false;
+        if (v) v->resize(k);
         for (size_t i = 0; i < k; ++i) {
             const model::StatePart& p = spec_.state[i];
             const uint64_t want = ckpt ? (per_cell(p) ? 0 : (uint64_t) p.fixed_bytes) : part_bytes(i, (int64_t) r.fed.size());
             uint64_t m = 0;
-            if (!get_u64(in, m) || m != want || m > left()) return false;
-            v[i].resize(m);
-            if (m && !in.read(reinterpret_cast<char*>(v[i].data()), (std::streamsize) m)) return false;
+            if (!in.u64(m) || m != want || m > in.left()) return false;
+            if (!v) {
+                if (!in.skip(m)) return false;
+                continue;
+            }
+            (*v)[i].resize(m);
+            if (m && !in.read((*v)[i].data(), m)) return false;
         }
         return true;
     };
-    if (!blobs(*bytes, false) || !blobs(r.ckpt_fixed, true)) {
+    if (!blobs(index_only ? nullptr : bytes, false) || !blobs(index_only ? nullptr : &r.ckpt_fixed, true)) {
         err = "conv: " + path + " is truncated or does not match the model's state parts";
         r.ckpt_fixed.clear();
         return false;
     }
-    // (host-pictures-141 step 4) the record's picture keys, last: a file saved before them ends after the
-    // checkpoint's parts and takes none (the token match alone, as before).  A count that is there must carry
-    // every key it names: keys it truncates are a cut file, refused - taking none would let the token match
-    // alone reuse this state for a chat with different pictures
+    // the record's picture keys: a file from before them ends here and takes none (the token match alone).  A count
+    // that is there must carry every key it names - taking none for a cut list would let the token match alone reuse
+    // this state for a chat with other pictures
+    r.img_keys.clear();
+    if (in.left() == 0) return true;
     uint64_t nk = 0;
-    if (!get_u64(in, nk)) {
-        r.img_keys.clear();   // (no count: a file from before the keys)
-    } else if (nk > left() / 8) {
+    if (!in.u64(nk) || nk > in.left() / 8) {
         err = "conv: " + path + " is truncated in its picture keys";
         return false;
+    }
+    if (index_only) {
+        if (!in.skip(nk * 8)) return false;
     } else {
         r.img_keys.resize((size_t) nk);
-        for (uint64_t& k : r.img_keys)
-            if (!get_u64(in, k)) {
-                err = "conv: " + path + " is truncated in its picture keys";
-                return false;
-            }
-    }
-    // The trailer (SessionIo::run): the FNV-1a of every byte before it.  A file with none is one saved before
-    // the trailer and stands (the sizes above still gate it); a cut trailer, or one that does not match, is a
-    // file torn after its sizes added up - refused, never restored as a good conversation
-    const uint64_t rest = left();
-    if (rest == 0) return true;
-    if (rest < 8) {
-        err = "conv: " + path + " is cut in its trailer";
-        return false;
-    }
-    {
-        std::ifstream all(path, std::ios::binary);
-        std::vector<char> buf(1u << 20);
-        uint64_t h = 1469598103934665603ull, done = 0;
-        const uint64_t body = size - 8;
-        while (done < body) {
-            const std::streamsize k = (std::streamsize) std::min<uint64_t>(buf.size(), body - done);
-            if (!all.read(buf.data(), k)) {
-                err = "conv: " + path + " is truncated";
-                return false;
-            }
-            h = fnv(buf.data(), (size_t) k, h);
-            done += (uint64_t) k;
-        }
-        uint64_t want = 0;
-        if (!all.read(reinterpret_cast<char*>(&want), 8) || want != h) {
-            err = "conv: " + path + " fails its checksum";
+        if (!in.read(r.img_keys.data(), nk * 8)) {
+            err = "conv: " + path + " is truncated in its picture keys";
             return false;
         }
     }
-    return true;
-}
-
-bool Store::file_whole(const std::string& path, Record& r, std::string& err) const {
-    if (!read_file(path, r, true, nullptr, err)) return false;
-    std::error_code ec;
-    const uint64_t size = fs::file_size(path, ec);
-    if (!ec && size >= 8) {   // a trailer present and matching: whole, without parsing the parts
-        std::ifstream all(path, std::ios::binary);
-        std::vector<char> buf(1u << 20);
-        uint64_t h = 1469598103934665603ull, done = 0;
-        const uint64_t body = size - 8;
-        bool ok = true;
-        while (ok && done < body) {
-            const std::streamsize k = (std::streamsize) std::min<uint64_t>(buf.size(), body - done);
-            ok = (bool) all.read(buf.data(), k);
-            if (ok) h = fnv(buf.data(), (size_t) k, h), done += (uint64_t) k;
-        }
-        uint64_t want = 0;
-        if (ok && (bool) all.read(reinterpret_cast<char*>(&want), 8) && want == h) return true;
+    // the trailer (file_hash.hpp): a file from before it ends here and stands on its lengths
+    if (in.left() == 0) return true;
+    const uint64_t body = in.pos, have = in.hash.digest();
+    char mark[8];
+    uint64_t v[2] = {};
+    if (in.left() != kTrailer || !in.read(mark, 8) || std::memcmp(mark, kTrailerMark, 8) != 0 || !in.read(v, 16) ||
+        v[0] != body) {
+        err = "conv: " + path + " is cut in its trailer";
+        return false;
     }
-    // No valid trailer: a file from before the trailer, or a torn one.  A full parse decides - it ends exactly
-    // at the file's end for the former, and refuses the latter (its strict picture keys and trailer gate).
-    std::vector<std::vector<uint8_t>> bytes;
-    Record full;
-    if (!read_file(path, full, false, &bytes, err)) return false;
-    r.fed = std::move(full.fed);
-    r.ckpt_tokens = std::move(full.ckpt_tokens);
-    r.hint = full.hint;
+    if (!index_only && v[1] != have) {
+        err = "conv: " + path + " fails its checksum";
+        return false;
+    }
     return true;
 }
 
@@ -1431,7 +1419,7 @@ int Store::load_dir() {
         if (e.path().extension() != ".sgcv") continue;
         auto* r = new Record;
         std::string err;
-        if (!file_whole(e.path().string(), *r, err)) {
+        if (!read_file(e.path().string(), *r, true, nullptr, err)) {
             std::fprintf(stderr, "[host] %s - dropped (D-013)\n", err.c_str());
             fs::remove(e.path(), ec);
             delete r;
@@ -1477,7 +1465,7 @@ Record* Store::adopt(const std::string& file, std::string& err) {
         return nullptr;
     }
     auto r = std::make_unique<Record>();
-    if (!file_whole(file, *r, err)) return nullptr;
+    if (!read_file(file, *r, true, nullptr, err)) return nullptr;
     if ((int64_t) r->fed.size() + 1 > cfg_.max_cells) {
         err = "conv: " + file + " is longer than this context";
         return nullptr;
