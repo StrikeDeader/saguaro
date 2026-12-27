@@ -58,6 +58,7 @@ public:
     bool landed();                                     // on the host's thread: the last tokens go into the windows meanwhile
     Status finish();
     bool reading() const { return busy_; }
+    void cut_short() { cut_.store(true, std::memory_order_release); }   // the read under way ends at its next chunk
     // The last window's last-layer rows of a seat (StepPipe::residuals), for on_rows after a window.
     std::function<const float*(int seat)> window_rows;
     bool loan_out() const { return lent_; }            // experts' slots hold a read's buffers: the tier keeps still
@@ -103,7 +104,7 @@ private:
         Model::ReadPart* part = nullptr;
         RowState seat;
         int64_t ahead = 0, pipe_n = 0, fed = 0;
-        bool skip = false;                             // a lane call: not in it; else: ends through the windows
+        bool skip = false;                             // ends through the windows
         std::atomic<int64_t> done{0};
         std::atomic<int> inflight{0};
         std::atomic<bool> failed{false};
@@ -111,6 +112,13 @@ private:
         std::string err;
     };
     std::deque<Shared> shared_;
+    // ... before it begins: its seat, its room
+    struct Prepared {
+        Model::ReadPart* part = nullptr;
+        RowState seat;
+        int64_t ahead = 0, pipe_n = 0;
+    };
+    void lend_together(std::vector<Prepared>& in, const std::function<void(Model::ReadPart&, const std::string&)>& out);
     std::vector<RowRun> runs_;
     bool tails_ = false;                               // the prompt path is done, runs_ holds what is left
     Status settled_;
@@ -120,6 +128,11 @@ private:
     Status end_shared();
     void take_seat(const RowState& seat, bool beside);
     void stand_back(size_t stage, double ms);
+    std::atomic<bool> cut_{false};
+    // The read ends at its next chunk: a cancel, another request that waits, memory an answer needs.
+    bool ends_here(const ReadCtx& c) const {
+        return halted() || cut_.load(std::memory_order_acquire) || (c.yield != nullptr && c.yield->load(std::memory_order_acquire));
+    }
     bool halted() const { return stop != nullptr && stop->load(std::memory_order_acquire); }
 
     // the read under way

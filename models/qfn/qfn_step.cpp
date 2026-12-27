@@ -3,6 +3,7 @@
 #include "saguaro_qfn/core/host_grow_room.hpp"
 #include "saguaro_qfn/core/mem_route.hpp"
 #include "qfn_step.hpp"
+#include "card_room.hpp"
 
 #include "saguaro_qfn/core/on_device.hpp"
 #include "saguaro_qfn/platform/aux_cpus.hpp"
@@ -293,7 +294,7 @@ bool StepPipe::launch(Window& w) {
     }
     if (!v.batch_launch_rows(w.rows, w.S, w.hbase, w.tok, w.pos, w.drafts, err)) {
         const bool begun = err.find("batch launch: ") != std::string::npos;   // (a part of it may run)
-        if (w.lane >= 0 && !begun && (err.find("out of memory") != std::string::npos || strata::core::host_grow::refused_grow(err))) {
+        if (w.lane >= 0 && !begun && no_memory(err)) {
             refuse(w, err);
             return true;
         }

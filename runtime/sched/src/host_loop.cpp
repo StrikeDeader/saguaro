@@ -1001,13 +1001,21 @@ void HostLoop::reads_ended(model::Status st) {
     std::vector<Reading> over;
     over.swap(reading_);
     reading_.reserve(over.capacity());
-    for (size_t i = 0; i < over.size(); ++i)
-        if (over[i].row->used) read_ended(over[i], st.ok && i < parts_.size() ? parts_[i].st : st, ended);
+    for (size_t i = 0; i < over.size(); ++i) {   // (a failed call: a part's own refusal, or that it was left out, counts first)
+        const bool own = i < parts_.size() && (st.ok || !parts_[i].st.ok || parts_[i].st.stopped);
+        if (over[i].row->used) read_ended(over[i], own ? parts_[i].st : st, ended);
+    }
 }
 
 bool HostLoop::read_ended(Reading& c, model::Status st, bool ended) {
     Row& r = *c.row;
     const int64_t pos = c.pos, total = (int64_t) r.req.prompt.size();
+    if (!st.ok && st.waits && !device_lost()) {   // no memory, nothing ran: it waits as for its cells
+        if (ended) r.cancel = true;
+        if (r.cancel) return true;
+        r.hold.refused();
+        return hold(r, "prefill: " + st.message), true;
+    }
     const int64_t n = st.stopped ? std::clamp<int64_t>(st.done, 0, c.n) : c.n;
     const bool last = pos + n == total;
     r.t_read = Clock::now();
@@ -1776,9 +1784,11 @@ void HostLoop::begin_group(int lane, std::vector<Row*> live) {
     at_.store("a decode step's start");
     const model::Status st = m_.begin(lane, s, g.out);
     at_.store("the loop");
-    if (const int x = g.out.refused; !st.ok && x >= 0 && x < R && !device_lost()) {   // nothing ran: that chat ends, the others step next turn
-        fail(*live[(size_t) x], "decode: " + st.message, false);
-        return;
+    if (const int x = g.out.refused; !st.ok && x >= 0 && x < R && !device_lost()) {   // nothing ran: that chat waits for memory or ends, the others step next turn
+        Row& r = *live[(size_t) x];
+        if (!st.waits) return fail(r, "decode: " + st.message, true);
+        r.hold.refused();
+        return hold(r, "decode: " + st.message);
     }
     if (!st.ok) {
         // D-054: the step's requests end with the reason; the engine and every other request go on. Their

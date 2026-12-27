@@ -20,7 +20,7 @@ inline constexpr uint64_t kMovingBytes = 64ull << 20;   // free memory risen by 
 /// One chat's hold.  Times are ms of one steady clock.
 struct Hold {
     enum class Say { nothing, first, still };
-    bool waiting = false;
+    bool waiting = false, before = false;
     int64_t next = 0, said = 0;
 
     Say hold(int64_t now, int64_t retry_ms = kRetryMs) {
@@ -31,7 +31,8 @@ struct Hold {
         return Say::still;
     }
     bool sits_out(int64_t now) const { return waiting && now < next; }
-    void clear() { waiting = false; }
+    void clear() { before = waiting, waiting = false; }
+    void refused() { waiting = waiting || before; }   // (the try after clear() found no memory either: the same wait goes on)
 };
 
 /// How long nothing has been able to help the held answers.

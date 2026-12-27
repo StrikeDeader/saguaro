@@ -2,10 +2,17 @@
 // VRAM on a full card before a prompt read: cached window graphs go first, then expert slots; with too little still free
 // the read is refused, and only its request ends (HostLoop).
 
+#include "saguaro_qfn/core/host_grow_room.hpp"
+
 #include <cstdint>
 #include <string>
 
 namespace saguaro::model::qfn {
+
+// Is an engine's error a refused allocation?
+inline bool no_memory(const std::string& err) {
+    return err.find("out of memory") != std::string::npos || strata::core::host_grow::refused_grow(err);
+}
 
 inline constexpr uint64_t kCardLeast = 24ull << 20;   // under it a launch may be refused, which ends the engine
 

@@ -183,8 +183,26 @@ struct LanedModel final : sm::Model {
     std::span<const int32_t> read_chunk_;
     sm::ReadCtx* read_ctx = nullptr;
     bool reads_beside() const override { return beside; }
+    // no memory for a chat's read or step while `no_room` says so; several reads in one call, the refused ones left out
+    std::function<bool(const sm::SeqView&)> no_room;
+    inline static int next_together = 1;   // (the loop asks once, at its start)
+    int together = next_together, refused_reads = 0, shared_reads = 0;
+    std::span<ReadPart> parts;
+    int reads_together() const override { return together; }
+    sm::Status refused(const sm::SeqView& r) {
+        return no_room && no_room(r) ? (++refused_reads, sm::Status::wait("no VRAM for the rows (out of memory)")) : sm::Status{};
+    }
+    sm::Status read_begin(std::span<ReadPart> ps) override {
+        wrong += reading;
+        size_t in = 0;
+        for (ReadPart& p : ps) wrong += busy(p.row.conv), p.st = refused(p.row), in += p.st.ok;
+        if (in == 0) return ps[0].st;
+        reading = true, parts = ps, asked = 0, ++shared_reads;
+        return {};
+    }
     sm::Status read_begin(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
         wrong += reading || busy(r.conv) || x.decode_share <= 0;
+        if (sm::Status s = refused(r); !s.ok) return s;
         reading = true, read_row = &r, read_chunk_ = c, read_ctx = &x, asked = 0;
         longest = std::max(longest, (int64_t) c.size());
         return {};
@@ -199,6 +217,11 @@ struct LanedModel final : sm::Model {
         wrong += !reading;
         reading = false;
         if (++reads == fail_read) return sm::Status::fail("this read fails");
+        if (!parts.empty()) {
+            for (ReadPart& p : std::exchange(parts, {}))
+                if (p.st.ok) p.st = m->prefill(p.row, p.chunk, *p.ctx);
+            return {};
+        }
         return m->prefill(*read_row, read_chunk_, *read_ctx);
     }
     LanedModel(std::unique_ptr<sm::Model> inner, int lanes) : m(std::move(inner)), n(lanes) {}
@@ -210,6 +233,7 @@ struct LanedModel final : sm::Model {
     sm::Status bind(const BindInput& in) override { return m->bind(in); }
     sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
         wrong += busy(r.conv) || reading;
+        if (sm::Status s = refused(r); !s.ok) return s;
         return m->prefill(r, c, x);
     }
     sm::Status decode(const sm::Step& s, sm::StepOut& o) override { return ++wrong, m->decode(s, o); }
@@ -225,9 +249,11 @@ struct LanedModel final : sm::Model {
             ++refused_rows, o.refused = s.shape.rows - 1;
             return sm::Status::fail("no VRAM is left on card 0 for the conversation's window (out of memory)");
         }
+        for (int i = 0; i < s.shape.rows; ++i)
+            if (sm::Status st = refused(s.rows[(size_t) i]); !st.ok) return o.refused = i, st;
         wrong += lane < 0 || lane >= n || under.count(lane) || s.shape.rows > largest.rows || s.shape.width > largest.width;
         Under u{s.rows.data(), s.tokens.data(), s.shape, &o, {}};
-        for (const sm::SeqView& r : s.rows) wrong += busy(r.conv) || (reading && read_row->conv == r.conv), u.convs.push_back(r.conv);
+        for (const sm::SeqView& r : s.rows) wrong += busy(r.conv) || (reading && parts.empty() && read_row->conv == r.conv), u.convs.push_back(r.conv);
         steps_beside += reading;
         under[lane] = u;
         order.push_back(lane);
@@ -609,6 +635,81 @@ void wait_shortfall_cases(bool device) {
         r.submit(0, prompt_of(51, 32), 5);
         r.run();
         CHECK(r.ev.s[0].finish == "error" && !r.ev.s[0].error.empty() && !r.ev.s[0].held && r.loop->idle());
+    }
+}
+
+// The model finds no memory for a read or a step before anything of it runs: that chat waits, keeps its conversation and
+// goes on when there is room; the others of a shared read are read.
+void refused_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), refused" : "host seat, refused";
+    const auto p0 = prompt_of(70, 60);
+    for (const bool shared : {false, true})
+        for (const bool beside : {false, true}) {
+            LanedModel::next_together = shared ? 4 : 1;
+            Rig r(device, 4, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048,
+                  [](conv::StoreConfig&, sched::HostConfig& hc) { hc.stuck_ms = 5000, hc.decode_share = 1; }, 2);
+            LanedModel::next_together = 1;
+            LanedModel& m = static_cast<LanedModel&>(*r.model);
+            m.beside = beside || shared;
+            r.submit(0, p0, 8);
+            r.run();
+            const auto next = cat(cat(p0, toy::toy_greedy(p0, 8)), prompt_of(71, 30));   // a second turn: the state to lose
+            uint64_t conv = r.store->records().at(0)->id;
+            bool full = true;
+            m.no_room = [&](const sm::SeqView& v) { return full && v.conv == conv; };
+            if (beside) {
+                r.submit(3, prompt_of(74, 12), 400);
+                while (r.ev.s[3].toks.empty()) r.loop->step();
+            }
+            r.ev.s[0] = {};
+            r.submit(0, next, 6);
+            r.submit(1, prompt_of(72, 50), 6);
+            r.submit(2, prompt_of(73, 45), 6);
+            for (int i = 0; i < 20000 && (r.ev.s[1].finish.empty() || r.ev.s[2].finish.empty()); ++i)
+                if (!r.loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            for (int i = 1; i < 3; ++i) CHECK(r.ev.s[i].toks == toy::toy_greedy(prompt_of(71 + i, i == 1 ? 50 : 45), 6));
+            CHECK(r.ev.s[0].held && r.ev.s[0].finish != "error" && m.refused_reads > 0 && (m.shared_reads > 0) == shared);
+            full = false;
+            r.run();
+            CHECK(r.ev.s[0].error.empty() && r.ev.s[0].reused == (int64_t) p0.size() + 7 && r.ev.s[0].toks == toy::toy_greedy(next, 6));
+            CHECK(m.wrong == 0 && r.loop->stats().memory_ends == 0);
+        }
+    {   // a step's row that is refused: the others step meanwhile
+        Rig r(device, 3, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.stuck_ms = 5000; }, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        for (int i = 0; i < 3; ++i) r.submit(i, prompt_of(80 + i, 12), 60);
+        while (r.ev.s[2].toks.size() < 10) r.loop->step();
+        bool full = true;
+        uint64_t conv = r.store->records().at(1)->id;
+        m.no_room = [&](const sm::SeqView& v) { return full && v.conv == conv; };
+        int ended = 0;
+        for (int i = 0; i < 20000 && ended < 2; ++i) {
+            r.loop->step();
+            ended = 0;
+            for (int s = 0; s < 3; ++s) ended += !r.ev.s[s].finish.empty();
+        }
+        full = false;
+        r.run();
+        for (int i = 0; i < 3; ++i) CHECK(r.ev.s[i].error.empty() && r.ev.s[i].toks == toy::toy_greedy(prompt_of(80 + i, 12), 60));
+        CHECK(ended == 2 && m.refused_reads > 0 && m.wrong == 0 && r.loop->stats().memory_ends == 0);
+    }
+    {   // never any room, alone: it ends with the reason after stuck_ms, its conversation kept
+        Rig r(device, 1, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        r.submit(0, p0, 8);
+        r.run();
+        m.no_room = [](const sm::SeqView&) { return true; };
+        const auto next = cat(cat(p0, toy::toy_greedy(p0, 8)), prompt_of(71, 30));
+        r.ev.s[0] = {};
+        r.submit(0, next, 6);
+        r.run();
+        CHECK(r.ev.s[0].error.find("out of memory") != std::string::npos && r.loop->stats().memory_ends == 1 && r.loop->stats().held == 1);
+        m.no_room = {};
+        r.ev.s[0] = {};
+        r.submit(0, next, 6);
+        r.run();
+        CHECK(r.ev.s[0].reused == (int64_t) p0.size() + 7 && r.ev.s[0].toks == toy::toy_greedy(next, 6));
     }
 }
 
@@ -2499,7 +2600,7 @@ int main() {
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;

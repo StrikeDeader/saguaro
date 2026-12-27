@@ -3,6 +3,7 @@
 // by name and serve/qfn_engine.py's path serves QFN.  A conversation lives in the host's state parts (qfn_state.hpp).
 #include "qfn_model.hpp"
 
+#include "qfn/card_room.hpp"
 #include "qfn/qfn_host.hpp"
 #include "qfn/qfn_spec.hpp"
 #include "qfn/qfn_tower.hpp"
@@ -180,7 +181,8 @@ Status QfnModel::reserve(const saguaro::model::StepShape& largest) {
 Status QfnModel::begin(int lane, const saguaro::model::Step& step, saguaro::model::StepOut& out) {
     std::string err;
     if (!p_->engine) return Status::fail("qfn: decode: not bound");
-    return p_->engine->begin(lane, step, out, err) ? Status{} : Status::fail("qfn: " + err);
+    if (p_->engine->begin(lane, step, out, err)) return {};
+    return out.refused >= 0 && no_memory(err) ? Status::wait("qfn: " + err) : Status::fail("qfn: " + err);
 }
 
 bool QfnModel::landed(int lane) { return p_->engine->landed(lane); }

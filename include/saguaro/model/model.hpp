@@ -41,8 +41,11 @@ struct Status {
     // tokens were written; ok stays true (what was written is good), and the host keeps only those tokens.
     bool stopped = false;
     int64_t done = 0;
+    // waits (ok false): the card had no memory for it and nothing of it ran; the host tries again when there is room.
+    bool waits = false;
 
     static Status fail(std::string message) { return Status{false, std::move(message)}; }
+    static Status wait(std::string message) { return Status{false, std::move(message), false, 0, true}; }
 };
 
 // ---- the declaration's vocabulary (ARCH 3's Caps / StatePart / ModelSpec) ------------------------------
@@ -561,7 +564,8 @@ public:
     virtual Status read_finish() { return {}; }
     // Several rows' reads in one call under way, their tokens in shared chunks (a family whose prompt path can): at most
     // reads_together() rows.  It ends once one of them has read its chunk, or gives way; `st` then says how far each came
-    // (stopped, done >= 0).  The parts stay the caller's until read_finish(), whose Status is the call's own.
+    // (stopped, done >= 0).  A part that cannot be read is refused in its `st` at once, the others go on; the call fails
+    // when none is left.  The parts stay the caller's until read_finish(), whose Status is the call's own.
     struct ReadPart {
         SeqView row;
         std::span<const int32_t> chunk;
