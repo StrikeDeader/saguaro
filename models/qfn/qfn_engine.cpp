@@ -4,6 +4,7 @@
 // call stay in generate.cpp, in strata::program::load, and are declared below.
 
 #include "qfn_engine.hpp"
+#include "qfn_split.hpp"
 
 #include "saguaro_qfn/core/mem_route.hpp"
 #include "platform/mac/mac_memory.hpp"
@@ -412,15 +413,6 @@ static void saguaro_fatal_trace(int sig) {
 
 namespace saguaro::model::qfn {
 
-namespace detail {
-// The span's only read of generate.cpp's SplitDrive is its kMax (the layer split's stage ceiling,
-// generate.cpp's SplitDrive::kMax = 8); the stub carries the same figure so the moved line stays verbatim.
-// Owner: generate.cpp's SplitDrive (the full type rides there - it needs the file-local Drive).
-struct SplitDrive {
-    static constexpr int kMax = 8;
-};
-}  // namespace detail
-using detail::SplitDrive;
 
 namespace {
 // A flag with no value in a host build (SAGUARO_QFN_HOST_ENGINE): thrown by load_args_impl's next() and caught
@@ -1730,7 +1722,12 @@ int QfnEngine::load_args_impl(int argc, char** argv) {
             return !out.empty();
         };
         split_auto = o.layer_split == "auto";
-        bool ok = o.serve && (split_auto || ints(o.layer_split, split_at));
+#if defined(SAGUARO_QFN_HOST_ENGINE)
+        const bool split_served = true;   // the model host is the server
+#else
+        const bool split_served = o.serve;
+#endif
+        bool ok = split_served && (split_auto || ints(o.layer_split, split_at));
         if (ok && !o.split_device.empty()) ok = ints(o.split_device, split_devs);
         else if (ok)
             for (int d = 1; d < n_dev && (split_auto || split_devs.size() < split_at.size()); ++d) split_devs.push_back(d);

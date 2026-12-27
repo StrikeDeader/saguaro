@@ -317,6 +317,7 @@ namespace strata::metal_engine { void set_model_shard(const char* shard1); void 
 #include <set>
 #include <vector>
 
+#include "../../models/qfn/qfn_split.hpp"
 #include "../../models/qfn/qfn_engine.hpp"   // the load half of main() (docs/design/qfn-host-units/unit-1-one-card-greedy.md)
 
 namespace {
@@ -548,159 +549,14 @@ using saguaro::model::qfn::Drive;   // (moved to models/qfn/qfn_engine.hpp with 
 
 using strata::program::load::drive_pool;
 
-/// Plan v0.3 P6: the pool for a verify window.
-void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                      int64_t layer) {
-    Drive* t = (Drive*) user;
-    t->d.layers = layer;
-    const Clock::time_point a = Clock::now();
-    strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out);
-    t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
-    ++t->calls;
-    // the routing trace for the serve path: the same record format drive_pool writes (layer, k, ids, weights),
-    // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
-    // them, so records carry unit weights: tools/make_profile.py ranks pairs by routed frequency, which is the
-    // signal that matters; a one-shot --dump-routing run records true weights if a weighted ranking is wanted.
-    if (t->routing != nullptr && layer >= 0 && layer < strata::geo::kLayers) {
-        for (int64_t tok = 0; tok < n_tok; ++tok) {
-            const int32_t rec[2] = {(int32_t) layer, (int32_t) k};
-            std::fwrite(rec, sizeof rec, 1, t->routing);
-            std::fwrite(ids + tok * k, sizeof(int32_t), (size_t) k, t->routing);
-            static const float one[64] = {};   // k <= 64 in a verify window; zeros read as unit weights
-            std::fwrite(one, sizeof(float), (size_t) k, t->routing);
-        }
-    }
-}
-
-/// Layer split: every verify stage shares one Drive (its counters, usage and failure flags); the GPU plan, the expert
-/// cache and the PCIe share the pool uses for a layer are those of the stage that runs it.
-struct SplitDrive {
-    static constexpr int kMax = 8;
-    Drive* base = nullptr;
-    int n = 0;                                    ///< stages
-    int64_t end[kMax] = {};                       ///< stage i runs the layers from end[i - 1] (0) below end[i]
-    strata::core::GpuPlanSink* plan[kMax] = {};
-    const uint8_t* cache_base[kMax] = {};
-    const uint64_t* cache_slot_off[kMax] = {};
-    int pcie_num[kMax] = {};
-    Drive* own[kMax] = {};                        ///< SAGUARO_STAGE_SERVE: each stage's own Drive (null: the base, re-pointed)
-};
-
-/// SAGUARO_STAGE_SERVE: a stage Drive's counters and failure move into the base Drive (the one every report reads).
-/// Called on the thread that owns the base, while the stage's Drive is idle.
-void drive_fold(Drive& from, Drive& to) {
-    strata::core::ExpertDispatch& a = from.d;
-    strata::core::ExpertDispatch& b = to.d;
-    auto add = [](auto& x, auto& y) { y += x; x = 0; };
-    add(a.experts, b.experts);
-    add(a.missing, b.missing);
-    add(a.cache_hits, b.cache_hits);
-    add(a.cache_admitted, b.cache_admitted);
-    add(a.cache_refused, b.cache_refused);
-    add(a.pcie_experts, b.pcie_experts);
-    add(a.offload_entries, b.offload_entries);
-    add(a.tail_skipped, b.tail_skipped);
-    add(a.tail_experts, b.tail_experts);
-    add(a.ms_plan, b.ms_plan);
-    add(a.ms_actq, b.ms_actq);
-    add(a.ms_jobs, b.ms_jobs);
-    add(a.ms_run, b.ms_run);
-    add(a.cold_zc, b.cold_zc);
-    add(a.cold_layers, b.cold_layers);
-    add(a.cold_pending, b.cold_pending);
-    add(a.cold_ready, b.cold_ready);
-    add(a.cold_batches, b.cold_batches);
-    add(a.ms_cold_r, b.ms_cold_r);
-    add(a.ms_cold_cr, b.ms_cold_cr);
-    add(a.ms_cold_cc, b.ms_cold_cc);
-    add(a.ms_cold_wait, b.ms_cold_wait);
-    add(a.ms_cold_hide, b.ms_cold_hide);
-    add(a.stale_x, b.stale_x);
-    add(a.multi_misses, b.multi_misses);
-    add(a.multi_entries, b.multi_entries);
-    add(from.cpu_ms, to.cpu_ms);
-    add(from.calls, to.calls);
-    if (a.failed && !b.failed) {
-        b.failed = true;
-        b.fail = a.fail;
-        b.fail_layer = a.fail_layer;
-        b.fail_expert = a.fail_expert;
-    }
-    a.failed = false;
-    a.fail = nullptr;
-}
-
-/// SAGUARO_STAGE_SERVE: what a stage's Drive takes from the base before a window (the base's may change between them).
-void drive_sync(Drive& st, const Drive& base) {
-    st.d.src = base.d.src;
-    st.d.n_expert = base.d.n_expert;
-    st.d.host_res = base.d.host_res;
-    st.d.dres_check = base.d.dres_check;
-    st.d.cache_blob = base.d.cache_blob;
-    st.d.split_rows = base.d.split_rows;
-}
-
-void drive_pool_stage(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                      int64_t layer);
-void drive_pool_split(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                      int64_t layer) {
-    SplitDrive* s = (SplitDrive*) user;
-    int st = 0;
-    while (st + 1 < s->n && layer >= s->end[st]) ++st;
-    if (Drive* own = s->own[st]) {   // SAGUARO_STAGE_SERVE: the stage's pool, on this thread; the base keeps the counts
-        drive_sync(*own, *s->base);
-        own->d.plan = s->plan[st];
-        own->d.failed = s->base->d.failed;   // (a failure latches for the rest of the window, as with one Drive)
-        drive_pool_stage(own, x_f, ids, n_tok, k, out, layer);
-        drive_fold(*own, *s->base);
-        return;
-    }
-    Drive& d = *s->base;
-    d.d.plan = s->plan[st];
-    d.d.cache_base = s->cache_base[st];
-    d.d.cache_slot_off = s->cache_slot_off[st];
-    d.d.pcie_num = s->pcie_num[st];
-    drive_pool_multi(s->base, x_f, ids, n_tok, k, out, layer);
-}
-
-// P4 item 1's seventeenth unit (PLAN-p4-unit-17; the map's M12 leaf, R16): the StageServe / StagePools types -
-// the CPU-lane serve thread + the stages sharing the engine's pool, with the spin_pause only they call - moved to
-// saguaro_qfn/exec/ (saguaro_qfn/exec/stage_serve.hpp); main() and drive_pool_stage below use them through that header.
-
-/// The pool for a stage Drive's layer (see StagePools), decided per layer.
-void drive_pool_stage(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                      int64_t layer) {
-    Drive* t = (Drive*) user;
-    strata::exec::StagePools<Drive>* g = t->stage != nullptr ? t->stage->group : nullptr;
-    if (g == nullptr || g->shared == nullptr) {
-        drive_pool_multi(user, x_f, ids, n_tok, k, out, layer);
-        return;
-    }
-    bool alone = true;
-    for (const strata::exec::StageServe<Drive>* o : g->stages)
-        if (o != t->stage && o->working()) { alone = false; break; }
-    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
-    const int64_t quiet = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                              strata::kernels::cpu::ExpertPool::kSpinBeforeSleep).count() * 5 / 4;
-    if (!alone) {
-        g->together_ns.store(now, std::memory_order_relaxed);
-        // the engine's pool ran a layer moments ago: its parked workers would spin on the stage pools' cores
-        if (now - g->shared_ns.load(std::memory_order_relaxed) < quiet) g->shared->nap();
-    }
-    if (alone && now - g->together_ns.load(std::memory_order_relaxed) > quiet && g->shared->try_hold()) {   // (one caller at a time: another stage may have just found itself alone)
-        strata::kernels::cpu::ExpertPool* own = t->d.pool;
-        t->d.pool = g->shared;
-        drive_pool_multi(user, x_f, ids, n_tok, k, out, layer);
-        t->d.pool = own;
-        g->shared_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(),
-                           std::memory_order_relaxed);
-        g->shared->release_hold();
-        g->shared_layers.fetch_add(1, std::memory_order_relaxed);
-        return;
-    }
-    drive_pool_multi(user, x_f, ids, n_tok, k, out, layer);
-    g->own_layers.fetch_add(1, std::memory_order_relaxed);
-}
+using saguaro::model::qfn::SplitDrive;   // (the split's pool and wiring moved to models/qfn/qfn_split.{hpp,cpp})
+using saguaro::model::qfn::drive_fold;
+using saguaro::model::qfn::drive_pool_multi;
+using saguaro::model::qfn::drive_pool_split;
+using saguaro::model::qfn::drive_pool_stage;
+using saguaro::model::qfn::drive_sync;
+using saguaro::model::qfn::p2p_ok;
+using saguaro::model::qfn::pcie_num_of;
 
 using saguaro::model::qfn::GpuStage;   // (moved to models/qfn/qfn_engine.hpp with the load, unit 1b)
 
@@ -2871,7 +2727,6 @@ int main(int argc, char** argv) {
         auto stage_ver = [&](int st) -> strata::core::Verifier& {
             return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
         };
-        auto pcie_num_of = [](double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); };
         const int n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
         // --pipeline-windows (decided where the split was): two verifiers per stage, one for the even windows and one
         // for the odd ones, sharing one stream of their card, and a hand-off per parity - so stage 0 can run window
@@ -2908,43 +2763,9 @@ int main(int argc, char** argv) {
         int dev0 = 0;
         (void) cudaGetDevice(&dev0);
         auto stage_dev = [&](int st) { return st == 0 ? dev0 : stages[(size_t) st - 1]->dev; };
-        // PLAN-bl36: can this card reach that one peer to peer (the DMTP split's tap copies need it)?
-        auto p2p_ok = [&](int w, int r) {
-            if (w == r) return true;
-            int can = 0;
-            if (cudaDeviceCanAccessPeer(&can, w, r) != cudaSuccess || can == 0) return false;
-            const strata::core::OnDevice on(w);
-            const cudaError_t e = cudaDeviceEnablePeerAccess(r, 0);
-            (void) cudaGetLastError();
-            return e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled;
-        };
         auto p2p_handoff = [&](int b, size_t bytes) -> float* {   // boundary b: stage b writes, stage b + 1 reads
             if (!p2p_asked || split_same || (size_t) b + 1 > stages.size()) return nullptr;
-            const int w = stage_dev(b), r = stage_dev(b + 1);
-            const char* why = nullptr;
-            int can = 0;
-            float* p = nullptr;
-            if (w == r) why = "one device";
-            else if (cudaDeviceCanAccessPeer(&can, w, r) != cudaSuccess || can == 0) why = "no peer access";
-            if (why == nullptr) {
-                const strata::core::OnDevice on(w);
-                const cudaError_t e = cudaDeviceEnablePeerAccess(r, 0);
-                if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) why = "enabling peer access failed";
-            }
-            if (why == nullptr) {
-                const strata::core::OnDevice on(r);
-                if (strata::mem_route::routed_cudaMalloc((void**) &p, bytes) != cudaSuccess || cudaMemset(p, 0, bytes) != cudaSuccess) {
-                    if (p != nullptr) (void) cudaFree(p);
-                    p = nullptr;
-                    why = "no VRAM for it";
-                }
-            }
-            (void) cudaGetLastError();
-            const std::string how = p != nullptr ? "in CUDA" + std::to_string(r) + "'s VRAM, peer to peer"
-                                                 : std::string("through host memory (") + why + ")";
-            std::fprintf(stderr, "saguaro serve: SAGUARO_P2P_HANDOFF: CUDA%d -> CUDA%d hands off %s, %.0f KiB\n", w, r,
-                         how.c_str(), (double) bytes / 1024.0);
-            return p;
+            return saguaro::model::qfn::p2p_handoff(stage_dev(b), stage_dev(b + 1), bytes);
         };
 #if defined(SAGUARO_HAVE_DFLASH2)
         // PLAN-bl36: DMTP on the layer split - the drafter lives on the last stage's card (it holds the head), so
@@ -2974,29 +2795,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "saguaro serve: SAGUARO_SPLIT_OVERLAP is off beside --pipeline-windows %d "
                                      "(that loop overlaps the stages itself)\n", o.pipeline_windows);
             const size_t hb = (size_t) hrows * (size_t) strata::core::Verifier::handoff_floats(g) * sizeof(float);
-            std::vector<float*> hand((size_t) n_stages - 1, nullptr);
-            for (size_t b = 0; b < hand.size(); ++b) {
-                float*& h = hand[b];
-                if (!overlap && (h = p2p_handoff((int) b, hb)) != nullptr) continue;   // (the ready flag stays mapped)
-                float* hh = nullptr;
-                if (strata::mem_route::routed_cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                    cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
-                    std::fprintf(stderr, "saguaro serve: the layer-split hand-off allocation failed\n");
-                    return 1;
-                }
-                std::memset(hh, 0, hb);
-            }
-            std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr), hflag_d((size_t) n_stages - 1, nullptr);
-            if (overlap)
-                for (size_t i = 0; i < hflag_h.size(); ++i) {
-                    if (strata::core::numa_host_alloc((void**) &hflag_h[i], 64, cudaHostAllocMapped | cudaHostAllocPortable,
-                                                      strata::core::numa_place_node(stages[i]->dev)) != cudaSuccess ||
-                        cudaHostGetDevicePointer((void**) &hflag_d[i], hflag_h[i], 0) != cudaSuccess) {
-                        std::fprintf(stderr, "saguaro serve: the layer-split hand-off flag allocation failed\n");
-                        return 1;
-                    }
-                    std::memset(hflag_h[i], 0, 64);
-                }
+            std::vector<int> split_dev((size_t) n_stages, dev0);
+            for (int st = 1; st < n_stages && !split_same; ++st) split_dev[(size_t) st] = stage_dev(st);
+            saguaro::model::qfn::SplitHandoffs ho;
+            if (!saguaro::model::qfn::split_handoffs(split_dev, hb, p2p_asked && !split_same, overlap, ho)) return 1;
+            std::vector<float*>& hand = ho.hand;
+            std::vector<uint32_t*>&hflag_h = ho.flag_h, &hflag_d = ho.flag_d;
             split_drive.base = &drive;
             split_drive.n = n_stages;
 #if defined(SAGUARO_HAVE_DFLASH2)
@@ -3088,32 +2892,15 @@ int main(int argc, char** argv) {
                                                             : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)),
                                          err);
                 } else {
-                    GpuStage& gs = *stages[(size_t) st - 1];
-                    const strata::core::OnDevice on(gs.dev);
-                    strata::core::VerifyHits vs;
-vs.d_res = gs.d_res;
-vs.d_ram = gs.d_ram;
-vs.d_skip_usage = gs.d_skip_usage;
-                    vs.turbo_stats = gs.d_turbo_stats;
-                    vs.h_res = host_res.empty() ? nullptr : host_res.data();
-                    vs.cache_base = gs.cache.device_slot(0);
-                    vs.blob = thits.blob;
-                    vs.slot_off = gs.cache.slot_offsets();
-                    vs.n_slots = gs.cache.slots();
-                    gs.ver.set_remote_expert_opt(remote_opt.get());
-                    // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
-                    // rows, the hand-off's size) and bounds its captured batch layouts like the first (below)
-                    if (o.batch > 0) gs.ver.set_batch_graph_limit(batch_graph_layouts(o.batch));
                     // burst-b1: the wide cap when SAGUARO_BURST_WIDE gives it (solo only; batch_mtp implies
                     // --batch, where the cap stays --spec's)
-                    ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr,
-                                       batch_mtp ? strata::kernels::kVerifyMaxT
-                                                 : wide_window_cap(o) ? wide_window_cap(o)
-                                                                      : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)),
-                                       err);
-                    split_drive.cache_base[st] = gs.cache.device_slot(0);
-                    split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
-                    split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
+                    ok_s = saguaro::model::qfn::split_stage_init(
+                        st, *stages[(size_t) st - 1], g, host_res, thits.blob, remote_opt.get(),
+                        o.batch > 0, batch_graph_layouts(o.batch),
+                        batch_mtp ? strata::kernels::kVerifyMaxT
+                                  : wide_window_cap(o) ? wide_window_cap(o)
+                                                       : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)),
+                        split_drive, err);
                 }
                 if (!ok_s) {
                     std::fprintf(stderr, "saguaro serve: layer split, stage %d: %s\n", st + 1, err.c_str());

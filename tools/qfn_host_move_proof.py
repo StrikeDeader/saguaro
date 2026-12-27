@@ -13,6 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "5b06db11f4"
+UNIT1 = "2931056797"
 GENERATE = "engines/qfn/src/program/generate.cpp"
 # step -> (first, last) line of BASE's generate.cpp
 STEPS = {"load_args": (1869, 3721), "load_weights": (3722, 5178),
@@ -115,6 +116,11 @@ FIRST = "    // ---- moved: "                               # the line before th
 LAST = "    // ---- end of the moved lines"               # the line after the last one
 
 
+def unit1(path: str) -> str:
+    """The file as unit 1 left it: later units move more out of generate.cpp."""
+    return subprocess.run(["git", "show", f"{UNIT1}:{path}"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+
+
 def undo(line: str) -> str:
     """A state declaration back to the local it was."""
     for new, old in ((r"& (\w+) = state_\.\2\.emplace\(\);", r" \2;"), (r"& (\w+) = state_\.\2\s*=", r" \2 ="),
@@ -130,8 +136,8 @@ def norm(line: str) -> str:
 def main() -> int:
     old = subprocess.run(["git", "show", f"{BASE}:{GENERATE}"], cwd=ROOT, capture_output=True, text=True,
                          check=True).stdout.splitlines()
-    eng = (ROOT / "models/qfn/qfn_engine.cpp").read_text().splitlines()
-    gen_text = (ROOT / GENERATE).read_text()
+    eng = unit1("models/qfn/qfn_engine.cpp").splitlines()
+    gen_text = unit1(GENERATE)
     gen = gen_text.splitlines()
     bad = 0
     for step, (a, b) in STEPS.items():
@@ -165,7 +171,7 @@ def main() -> int:
         if gen_text.count("\n".join(old[x - 1:y]) + "\n") != 1:
             bad += 1
             print(f"main(): {name}, old :{x}-:{y}, does not stand there word for word")
-    text = (ROOT / HELPERS_CPP).read_text()
+    text = unit1(HELPERS_CPP)
     body = text.split("namespace strata::program::load {\n", 1)[1].rsplit("}  // namespace strata::program::load", 1)[0]
     was = [l.rstrip() for x, y in HELPERS for l in old[x - 1:y] if l.strip()]
     same = [l.rstrip() for l in body.splitlines() if l.strip()] == was

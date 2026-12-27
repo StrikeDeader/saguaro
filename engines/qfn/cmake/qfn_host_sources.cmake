@@ -136,6 +136,7 @@ set(SAGUARO_QFN_SRC_EXEC src/exec/stage_serve.cpp)
 set(SAGUARO_QFN_SRC_PROGRAM
   src/program/generate.cpp
   ../../models/qfn/qfn_engine.cpp
+  ../../models/qfn/qfn_split.cpp    # the layer split's windows, shared with the model host
   src/program/load_helpers.cpp      # the helpers generate.cpp and the load share
   src/program/evict_experts.cpp
   src/program/evict_conversations.cpp

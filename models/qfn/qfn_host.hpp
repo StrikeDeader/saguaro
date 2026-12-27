@@ -32,10 +32,11 @@ bool host_switch_on();
 
 inline constexpr int kHostWindow = 4;                   // the widest window the host seat asks for
 
-// The engine's arguments for one greedy chat on one card, from the model config the engine is served with today
+// The engine's arguments for one greedy chat, from the model config the engine is served with today
 // (SAGUARO_QFN_HOST_CONFIG: its "args" hold the pack folder and the expert profile, which a GGUF path does not give).
 // `state_bytes`: what the host's own state parts take on the card, kept out of the expert cache.
+// `cuts`: the layer split's, card i + 1 from layer cuts[i] on (empty: one card).
 bool host_args(const std::string& config_text, const std::string& pack, int64_t max_context, uint64_t state_bytes,
-               std::vector<std::string>& out, std::string& err);
+               const std::vector<int64_t>& cuts, std::vector<std::string>& out, std::string& err);
 
 }  // namespace saguaro::model::qfn
