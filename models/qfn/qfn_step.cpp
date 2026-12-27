@@ -36,6 +36,7 @@ bool StepPipe::init(const Setup& s, std::string& err) {
         std::vector<strata::core::SessionState*> ses;
         for (int i = 0; i < seats; ++i) ses.push_back(&s_.state->session((size_t) k, i));
         if (!stage(k).init_slots(ses, err)) return false;
+        stage(k).set_graph_room(kCardRoom);   // (a launch on a full card ends the engine)
     }
     const OnDevice on(stage(n - 1).device());
     const size_t bytes = (size_t) seats * (size_t) kRows * (size_t) s_.residual * sizeof(float);

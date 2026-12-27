@@ -123,6 +123,7 @@ bool ReadPath::start(const SeqView& row, std::span<const int32_t> chunk, ReadCtx
     // the fast lane: a short part goes through the decode windows; so does a prompt's last token, for its logits
     pipe_n_ = ctx.logits != nullptr ? n - 1 : n;
     if (ctx.pictures.empty() && short_left(n + ahead_)) pipe_n_ = 0;
+    if (room && !room(err)) return false;
     if (pipe_n_ == 0) return true;
 
     if (!lend(pipe_n_ + ahead_, row_.pos + pipe_n_ + ahead_, seat_, err)) return false;
@@ -370,6 +371,7 @@ Status ReadPath::begin(std::span<Model::ReadPart> parts) {
         ok = ok && p.ctx->pictures.empty() && hold(p.row, p.row.pos + n, std::max(p.ctx->total, p.row.pos + n), s.seat, err);
     }
     share_ = parts[0].ctx->decode_share;
+    ok = ok && (!room || room(err));
     if (ok && lane_) {
         for (Shared& s : shared_)
             if (!s.skip) add_run(s.seat, s.part->row, s.part->chunk, *s.part->ctx, 0, s.ahead), busy(s.seat, true);

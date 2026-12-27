@@ -35,6 +35,7 @@ public:
     std::function<bool(std::span<RowRun>, const std::atomic<bool>* stop, std::string&)> rows_begin;
     std::function<bool()> rows_landed;
     std::function<bool(std::string&)> land_steps;      // every step under way has landed: before experts' slots are lent
+    std::function<bool(std::string&)> room;            // VRAM for the launches of a read (HostEngine's card_room)
     std::function<bool(std::string&)> quiet_experts;   // the adaptive tier moves nothing any more (TierLoop::quiesce)
     std::function<void()> res_upload;                  // the residency tables to every card (AdaptTier::res_upload)
     // The drafter's K/V from a chunk's last residual rows, on the last stage's card (SeatDrafts::prompt_rows): rows, the

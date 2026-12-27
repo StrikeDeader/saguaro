@@ -215,6 +215,7 @@ public:
         LoadState& st = engine_.state();
         int dev = 0;
         if (!seats_.fit_window(out, std::max(end, row.pos), dev) &&
+            ((free_graphs(dev), !seats_.fit_window(out, std::max(end, row.pos), dev))) &&
             ((give_way(dev, 256ull << 20), !seats_.fit_window(out, std::max(end, row.pos), dev))))
             return fail(err, "no VRAM is left on card " + std::to_string(dev) + " for the conversation's window (out of memory)");
         if (total > 0) seats_.drop_pictures(out, row.pos);
@@ -344,6 +345,38 @@ private:
         return ok || fail(err, "the pictures' positions could not be written to the card");
     }
 
+    // Before a read: what its launches need beside the buffers (one the card refuses ends the engine).
+    bool card_room(std::string& err) {
+        LoadState& st = engine_.state();
+        for (size_t k = 0; k <= st.stages.size(); ++k) {
+            const int dev = k == 0 ? st.primary_device : st.stages[k - 1]->dev;
+            const strata::core::OnDevice on(dev);
+            const size_t had = strata::core::device_free_bytes();
+            if (had >= kCardRoom) continue;
+            free_graphs(dev);
+            if (strata::core::device_free_bytes() < kCardRoom) (void) give_way(dev, kCardRoom);
+            const size_t has = strata::core::device_free_bytes();
+            if (has != had && has < kCardRoom)
+                std::fprintf(stderr, "[host] QFN: CUDA%d had %zu MiB free, now %zu MiB\n", dev, had >> 20, has >> 20);
+            if (has < kCardLeast)
+                return fail(err, "card " + std::to_string(dev) + " has no VRAM left for a prompt read, " + std::to_string(has >> 20) + " MiB free (out of memory)");
+        }
+        return true;
+    }
+    static constexpr uint64_t kCardRoom = StepPipe::kCardRoom, kCardLeast = 24ull << 20;
+    void free_graphs(int dev) {
+        for (size_t k = 0; k <= engine_.state().stages.size(); ++k) {
+            strata::core::Verifier& v = stage_ver(k);
+            if (v.device() != dev || v.graphs() == 0) continue;
+            (void) pipe_.drain();   // (a window under way may need this thread)
+            const strata::core::OnDevice on(dev);
+            int n = 0;
+            std::string e;
+            if (!v.free_graphs(kCardRoom, 0, {}, n, e)) std::fprintf(stderr, "[host] QFN: %s\n", e.c_str());
+            if (n > 0) std::fprintf(stderr, "[host] QFN: CUDA%d was short of VRAM: %d window graphs freed\n", dev, n);
+        }
+    }
+
     // Nothing reads or moves an expert: the steps have landed, a read's part has ended, the tier's copies are in.
     bool still() {
         std::string e;
@@ -403,6 +436,7 @@ private:
             };
         }
         r.land_steps = [this](std::string& e) { return land_steps(e); };
+        r.room = [this](std::string& e) { return card_room(e); };
         r.quiet_experts = [this](std::string& e) { return !tier_ || tier_->quiesce() || fail(e, "an adaptive refill failed"); };
         r.res_upload = [this] {
             if (tier_) (void) tier_->tier.res_upload();

@@ -82,6 +82,7 @@ public:
     cudaStream_t copies() const { return copy_; }      // what residuals() are written on
 
 private:
+    static constexpr uint64_t kCardRoom = 128ull << 20;   // free on a card before a read or a new graph
     static constexpr int kRows = strata::kernels::kVerifyMaxT;
     struct Window {
         int lane = 0, hbase = 0, S = 0;
