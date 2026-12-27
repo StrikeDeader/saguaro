@@ -100,6 +100,10 @@ int main() {
         const uint64_t vram = r.dense + 4 * G + all / (uint64_t) r.cards / 3;
         const Out part = plan(r, vram, 1024 * G);
         const uint64_t on = app::cards_experts(part.cache), out = all - on;
+        if (r.asked == 0) {   // (nothing asked: nothing booked, all of the room is the chats')
+            CHECK(app::chats_room(part.plan) == part.plan.host_capacity, "%s: nothing asked", r.family);
+            continue;
+        }
         const uint64_t over = r.asked > all ? r.asked - all : 0;
         const uint64_t want = r.whole ? r.asked : std::min(r.asked, out + over);
         CHECK(part.plan.valid && on > 0 && out > 0, "%s: a part on the cards", r.family);
