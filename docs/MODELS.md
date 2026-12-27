@@ -346,6 +346,8 @@ is offered as a quant of the same engine (`--model cyber-frost`, every old id st
 | IST-DASLab's [GSQ-RCO Coder IQ1_M](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF) (`qwen3.8-flash-next-coder-iq1_m`): the code-tuned GSQ-RCO variant - half of the 512 experts pruned - for one 16 GB card | 58.4 GB | the same; not set up on a Mac |
 | Blackfrost-AI's [CYBER-FROST-3.8 Q5_K_M](https://huggingface.co/peasantsmith/CYBER-FROST-3.8-PS-GUFF) (`cyber-frost`, in peasantsmith's GGUF): the fine-tune's one file, its Q5_K experts; the drafter is built from the NextN block inside it | 112.5 GB | the same; not set up on a Mac |
 
+- **Engine:** since 1.4.3 Saguaro's model host, `saguaro-model`, serves it on NVIDIA and AMD; `SAGUARO_QFN_HOST=0`
+  goes back to `saguaro-qfn` ([SETTINGS.md](SETTINGS.md#qwen-on-the-model-host)).
 - **What it needs:** about 96 GB of RAM beside the 16 GB card - the experts a card does not hold are cached in a
   pinned RAM tier of the RAM less 20 GB (`--resident-budget-gib`) and the rest is read from the SSD as tokens route
   them, so more VRAM and RAM is faster and the files want an NVMe. Its context menu: 32768 to 1048576 tokens, 65536 by
@@ -435,8 +437,9 @@ the 35B splits its layers across the cards when one card does not hold its exper
 | Qwen4-35B-A3B UD-Q6_K (29.2 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | VRAM + RAM | slow (SSD) |
 | Qwen4-35B-A3B Q8_0 (37.5 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | slow (SSD) | slow (SSD) |
 
-- **Engine:** Qwen4-35B-A3B runs on QFN's engine compiled for its sizes - `saguaro-qfn`, the one Qwen3.8-Flash-Next
-  runs on; the compiled path is the only one (the q36 runtime driver is gone). The setup asks the engine
+- **Engine:** Qwen4-35B-A3B runs on QFN's engine compiled for its sizes, the one Qwen3.8-Flash-Next runs on. Since
+  1.4.3 Saguaro's model host, `saguaro-model`, serves it on NVIDIA and AMD; `SAGUARO_QFN_HOST=0` goes back to
+  `saguaro-qfn` ([SETTINGS.md](SETTINGS.md#qwen-on-the-model-host)); the compiled path is the only one (the q36 runtime driver is gone). The setup asks the engine
   (`saguaro-qfn --print-path <file>`: one JSON line - compiled or refused, with the reason) and stops if it says
   anything else. It takes its pack - one a quant, in `<model folder>/pack-<quant>` (`Qwen4-35B-A3B/pack-ud-iq3_xxs`,
   `pack-ud-q4_k_xl`) - and runs several conversations at once (`"parallel"`, the engine's `--batch`). The setup puts it

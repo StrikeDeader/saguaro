@@ -1,6 +1,8 @@
 """serve/qfn_host.py - a saguaro-qfn config served by the shared model host (saguaro-model) instead.
 
-One switch: SAGUARO_QFN_HOST=1 (in the config's "env", or in the shell).  to_host() gives the model-host config that
+One switch, SAGUARO_QFN_HOST (in the config's "env", or in the shell): not set, the model host serves a Qwen config on
+NVIDIA and AMD when this install's saguaro-model carries the QFN engine, else saguaro-qfn does; 0: saguaro-qfn; 1: the
+model host or no start.  On a Mac always saguaro-qfn.  to_host() gives the model-host config that
 serve/model_host.py starts, from the same file saguaro-qfn is started from: every engine option the config makes
 (qfn_engine.engine_args) is either the load's (written for the engine's own load, SAGUARO_QFN_HOST_CONFIG), the host's
 (a key of the model-host config), the host's own way (nothing to set), or refused by name.  Likewise the environment.
@@ -8,8 +10,10 @@ serve/model_host.py starts, from the same file saguaro-qfn is started from: ever
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import re
+import sys
 from pathlib import Path
 
 SWITCH = "SAGUARO_QFN_HOST"
@@ -56,9 +60,67 @@ HOST_ENV = {
 REFUSED_ENV = ("SAGUARO_REPEATABLE", "SAGUARO_BASINKV")
 
 
+CARRIES = b"saguaro-model: carries the QFN engine"      # (app/model_host/main.cpp: in a build with SAGUARO_QFN_HOST=ON)
+WAY_BACK = f'{SWITCH}=0 (in the config\'s "env", or in the shell) starts this config on saguaro-qfn instead'
+_carries: dict = {}
+
+
+def switch(cfg: dict) -> str:
+    """The switch as set: "1", "0", or "" (not set)."""
+    v = str((cfg.get("env") or {}).get(SWITCH, os.environ.get(SWITCH, ""))).strip()
+    return v if v in ("", "1") else "0"
+
+
+def carries_qfn(exe) -> bool:
+    """Whether this saguaro-model was built with the QFN engine (read from the file, nothing is started)."""
+    try:
+        st = os.stat(exe)
+        key = (str(exe), st.st_mtime_ns, st.st_size)
+        if key not in _carries:
+            with open(exe, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+                _carries[key] = m.find(CARRIES) >= 0
+        return _carries[key]
+    except (OSError, ValueError):
+        return False
+
+
 def wanted(cfg: dict) -> bool:
-    v = (cfg.get("env") or {}).get(SWITCH, os.environ.get(SWITCH, ""))
-    return str(v).strip() == "1"
+    """Whether the model host serves this saguaro-qfn config."""
+    if sys.platform == "darwin" or cfg.get("backend") == "metal":
+        return False
+    v = switch(cfg)
+    if v:
+        return v == "1"
+    if cfg.get("backend", "cuda") not in ("cuda", "hip"):
+        return False
+    try:
+        return carries_qfn(host_exe(cfg))
+    except ValueError:                                   # (no saguaro-model here)
+        return False
+
+
+def served(cfg: dict, args, folder) -> tuple[dict, str]:
+    """(the config the server starts, why saguaro-qfn serves it although the model host is the default - or "").  `args`:
+    the engine options, or a function giving them.  A config the host does not serve goes to saguaro-qfn, unless
+    SAGUARO_QFN_HOST=1 asks for the host: then ValueError."""
+    if not wanted(cfg):
+        return cfg, ""
+    try:
+        return to_host(cfg, args() if callable(args) else args, folder), ""
+    except ValueError as e:
+        if switch(cfg) == "1":
+            raise
+        return cfg, str(e)
+
+
+def cards(cfg: dict) -> list:
+    """The config's "gpu" as a list: 2, "0,2" or [0, 2]; without one, the first cards of a written layer split."""
+    g = cfg.get("gpu")
+    if g is None or g == "":
+        split = str(cfg.get("layer_split") or "")
+        return list(range(len(split.split(",")) + 1 if split and split != "auto" else 1))
+    items = g if isinstance(g, (list, tuple)) else str(g).split(",")
+    return [int(str(x)) for x in items if str(x).strip()] or [0]
 
 
 def options(args: list) -> dict:
@@ -115,14 +177,13 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
     for k in REFUSED_ENV:
         if env.get(k, os.environ.get(k, "0")) not in ("", "0"):
-            raise ValueError(f"{k} is not served by the model host yet: start without {SWITCH}")
+            raise ValueError(f"{k} is not served by the model host yet: start with {SWITCH}=0")
     load = {k: v for k, v in opts.items() if k in LOAD}
     rest = {k: v for k, v in opts.items() if k not in LOAD}
     if not isinstance(load.get("--native"), str):
         raise ValueError("the config's args have no --native: the model host reads the GGUF")
     out = {k: v for k, v in cfg.items() if k not in ("args", "user_args", "arch", "vision", "layer_split")}
-    gpus = cfg.get("gpu")
-    gpus = [gpus] if isinstance(gpus, int) else list(gpus or [0])
+    gpus = cards(cfg)
     out.update(engine="model-host", exe=host_exe(cfg), family="qfn", pack=load["--native"], gpu=gpus,
                devices=list(range(len(gpus))))
     ctx = _whole(rest, "--max-context")
@@ -164,7 +225,7 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     way = [k for k in rest if k in HOST_WAY]
     left = [k for k in rest if k not in HOST_WAY]
     if left:
-        raise ValueError(f"not served by the model host yet: {', '.join(sorted(left))} - start without {SWITCH}")
+        raise ValueError(f"not served by the model host yet: {', '.join(sorted(left))} - start with {SWITCH}=0")
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     file = folder / f"{re.sub(r'[^A-Za-z0-9._-]', '_', str(cfg.get('model_name') or 'qfn'))}-{os.getpid()}.json"

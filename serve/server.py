@@ -10434,7 +10434,8 @@ def make_handler(svc: Service):
                 levels = svc.template.thinking_levels() if getattr(svc.template, "hy4", False) else None
                 # (PLAN-build-stamp-1310 item 1: the engine's build stamp - which tree it was compiled from -
                 #  read from build/<target>.stamp beside it; None when there is none to show)
-                eng_stamp = engine_build_stamp(exe=getattr(getattr(svc, "engine", None), "spawn", (None,))[0],
+                eng = getattr(svc, "engine", None)
+                eng_stamp = engine_build_stamp(exe=(getattr(eng, "spawn", None) or getattr(eng, "args", None) or (None,))[0],
                                                config_path=svc.config_path)
                 # p3-plan-at-load (Ken 12-16) + p3-force UPDATE 1 (Ken 12-17, D-041): the engine's
                 #  over-allocation facts - overallocated: true when the load ran an over-allocated plan (INFO
@@ -11705,6 +11706,7 @@ class LoadState:
         self.model, self.log_path = model, log_path
         self.api_key, self.supervisor, self.port = api_key, supervisor, port
         self.config_path = str(config_path) if config_path else None
+        self.engine_exe = None                    # the program this start runs, where it is not the config's "exe"
         self.start_flags = {}                     # this start's --host / --api-key / --allow (driver.settings_gate)
         self.switching = bool(switching)          # this start is the other half of a model switch (P125m): the page
                                                   #  that shows the app keeps it and waits, and /v1/models keeps listing
@@ -11726,13 +11728,15 @@ class LoadState:
             with contextlib.suppress(OSError):
                 self._pos = self.log_start = Path(log_path).stat().st_size
 
-    def fail(self, error) -> None:
-        """The load failed (issue #20): the standing page shows this, /health says {"status": "failed"} with it.
+    def fail(self, error, way_back: str = "") -> None:
+        """The load failed (`way_back`: what starts this config another way, said with the reason) (issue #20): the standing page shows this, /health says {"status": "failed"} with it.
         A load that died with the engine (P125m phase 2) carries its exit code and last lines on the exception
         (EngineStartFailed from the line engine, the batch driver's EngineDied) - those make it a crash the page
         draws with the code, the engine's ~20 lines and the two ways out; a config error (no engine died) stays the
         plain error page."""
         self.status, self.error = "failed", str(error) or type(error).__name__
+        if way_back:
+            self.error += f".  {way_back}"
         code = getattr(error, "exit_code", None)
         self.exit_code = code if isinstance(code, int) else None
         lines = [str(x) for x in (getattr(error, "lines", None) or []) if str(x).strip()]
@@ -11801,7 +11805,7 @@ class LoadState:
                 "pct": self.pct, "step": self.step,
                 # (PLAN-build-stamp-1310 item 1: the engine's build stamp, from build/<target>.stamp - which tree
                 #  the loading engine was compiled from; None when there is none to show)
-                "engine_stamp": engine_build_stamp(config_path=self.config_path)}
+                "engine_stamp": engine_build_stamp(exe=self.engine_exe, config_path=self.config_path)}
         # (CTX-8 / D-033: an update that stopped on a config the new release's planner calls invalid - saguaro.py's
         #  --update writes the note, a completed update removes it; /health names the choice needed)
         blocked = read_update_blocked()
@@ -13202,15 +13206,22 @@ def main() -> int:
     stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}   # (a BOM: Notepad)
     kind = "mock" if a.engine == "mock" else engine_kind(cfg)
-    if kind == "batch" and qfn_host.wanted(cfg):        # (SAGUARO_QFN_HOST=1: this config over the shared model host)
+    block_kind, way_back = kind, ""                     # (who reads the config's "settings" block: the QFN engine does
+    if kind == "batch" and qfn_host.wanted(cfg):        #  on the model host too) - a Qwen config over the shared model host
         from serve import qfn_engine as QE
+        if a.gpu is not None:                           # (the cards of the host's layout, before it is made)
+            cfg["gpu"] = a.gpu
         try:
-            cfg = qfn_host.to_host(cfg, QE.engine_args(cfg), VAR_DIR / "qfn-host")
+            cfg, why = qfn_host.served(cfg, lambda: QE.engine_args(cfg), VAR_DIR / "qfn-host")
         except ValueError as e:
-            ap.error(str(e))
+            ap.error(f"{e}.  {qfn_host.WAY_BACK}")
         kind = engine_kind(cfg)
-        print(f"[saguaro] {qfn_host.SWITCH}=1: the model host serves this config; its own way: "
-              + "; ".join(cfg.pop("host_notes")), flush=True)
+        if why:
+            print(f"[saguaro] saguaro-qfn serves this config: {why}", flush=True)
+        else:
+            way_back = qfn_host.WAY_BACK
+            print("[saguaro] the model host (saguaro-model) serves this Qwen config; its own way: "
+                  + "; ".join(cfg.pop("host_notes")), flush=True)
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")
@@ -13237,11 +13248,11 @@ def main() -> int:
     #  settings key that replaces it, where this engine reads that key.  flags=False when saguaro.py spawned this server with
     #  --parent-pipe: the parent passes --port/--host/--api-key/--gpu, the user typed none of them;
     #  the config's own keys get their line here whatever the start)
-    if note := settings_schema.deprecation_note(sys.argv, cfg, flags="--parent-pipe" not in sys.argv, driver=kind):
+    if note := settings_schema.deprecation_note(sys.argv, cfg, flags="--parent-pipe" not in sys.argv, driver=block_kind):
         print(note, flush=True)
-    if note := settings_schema.unread_note(cfg, kind, given):        # (the block's keys without effect: one line)
+    if note := settings_schema.unread_note(cfg, block_kind, given):        # (the block's keys without effect: one line)
         print(note, flush=True)
-    if note := settings_schema.dead_switch_note(os.environ, cfg, kind):   # (switches 1.4 stopped reading: one line)
+    if note := settings_schema.dead_switch_note(os.environ, cfg, block_kind):   # (switches 1.4 stopped reading: one line)
         print(note, flush=True)
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
@@ -13260,6 +13271,7 @@ def main() -> int:
                            api_key=api_key, supervisor=supervisor, switching=os.environ.get("SAGUARO_SWITCH") == "1",
                            family=maya_quants.family_of(cfg) if cfg and kind != "mock" else "",   # (P125m: whose
                            config_path=str(Path(a.config).resolve()) if a.config else None)   # (milestones its log has)
+    load_state.engine_exe = cfg.get("exe")
     try:
         httpd = serve_loading(load_state, host=a.host, port=a.port, allow=allow)
     except OSError:
@@ -13435,8 +13447,8 @@ def main() -> int:
                 "Thinking about it.</think>\n\nHello from the mock engine."],
                 tok_s=float(os.environ.get("SAGUARO_MOCK_TOK_S") or 0) or None), None, {}
     except Exception as e:                                  # the load failed (issue #20): /health now says
-        load_state.fail(e)                                  #  {"status": "failed", "error": ...}, the page shows it
-        print(f"[saguaro] the model failed to load: {e or type(e).__name__}", flush=True)
+        load_state.fail(e, way_back)                        #  {"status": "failed", "error": ...}, the page shows it
+        print(f"[saguaro] the model failed to load: {load_state.error}", flush=True)
         if ends_on_failed_load(supervisor, a.exit_on_fail):
             # a supervisor owns the starts: llama-swap retries a start whose process ends, but must not wait on one
             # that stands with a page it will never look at.  Give its /health poll one sight of the failure (rather

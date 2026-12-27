@@ -69,6 +69,9 @@ speed lines; nothing is sent anywhere by itself. The engine's own log is `saguar
   off if you want the grow-with-use behaviour back. Where the whole carve does not fit, the load
   stops: take a smaller context
   ([SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn)).
+- **Qwen4 or Qwen3.8-Flash-Next does not load since 1.4.3:** on NVIDIA and AMD Saguaro's model host serves them now.
+  Put `"SAGUARO_QFN_HOST": "0"` in the config's `"env"` to start the same config on `saguaro-qfn` as before
+  ([SETTINGS.md](SETTINGS.md#qwen-on-the-model-host)).
 - **The card is too small for the context you picked:** the engines keep the experts and lay the cache out smaller.
   The Models page and the setup say `the cache is laid out for 32K of the 256K ceiling - chats run to 32K until it
   can grow`, and Inkling 2 says why with `NOTE context: the global layers' K / V is laid out for the first 32768
