@@ -236,8 +236,9 @@ struct Run {
     // ---- the config: the toy's limits, some of them moving with the seed (and again at a new start)
 
     void pick_window(uint64_t x) {
-        // 0 (no window), or a window past two units: a window of a unit or less cannot slide at all (the slide's
-        // new split rounds down to a unit and no cell moves) - the slide edge test pins that one apart.
+        // 0 (no window), or a window past two units: a smaller window's slide rounds its new split down onto the
+        // unit the window already stands on, the shift falls to 0 and the slide's loop turns for ever - the slide
+        // edge test pins that configuration apart (a window of one unit slides once, then hangs on the next grow).
         const int64_t w = (int64_t) (x % 3);
         cfg.window_cells = w == 0 ? 0 : std::min<int64_t>(2 * toy.unit + (int64_t) (x % 5) * 16, cfg.max_cells - 1);
         cfg.window_floor = cfg.window_cells ? std::max<int64_t>(1, toy.unit) : 0;
@@ -889,6 +890,64 @@ struct Run {
     }
 };
 
+// ---- the slide edge, pinned apart from the seeds (pick_window keeps every seed's window past two units)
+
+void slide_edge(const fs::path& root) {
+    // A window of one unit: QFN's K/V pages are units of several cells and --kv-window takes any count, so a
+    // window below two units is a configuration a user can reach.  The first grow slides the window a unit
+    // down (here split 0 -> 32 at 16 cells); the next position's grow computes the same rounded split - the
+    // shift falls to 0, copy_cells of nothing succeeds, the slide's loop steps by 0 and turns for ever: the
+    // request hangs.  A thread runs the grow; five seconds without a return is the hang.
+    g_op_name = "slide_edge";
+    Toy toy = toy_spec(4);   // kv.unit = 16, no pinned part
+    Seat seat;
+    const fs::path dir = root / "slide-edge";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    conv::StoreConfig c;
+    c.initial_cells = 16;
+    c.max_cells = 64;
+    c.resident = 1;
+    c.keep = 8;
+    c.dir = dir.string();
+    c.identity = "store_stress_toy";
+    c.host_step_cells = 16;
+    c.point_every = 0;
+    c.append = false;
+    c.disk_free = [] { return 1ull << 40; };
+    c.dir_keep_free = 0;
+    c.readers = 1;
+    c.window_cells = 16;   // one unit: the edge
+    c.window_floor = 1;
+    c.clock = [] { return Clock::time_point{} + std::chrono::seconds(10000); };
+    c.recent_s = config::kRecentS;
+    conv::Store st(toy.spec, seat, c);
+    std::string err;
+    conv::Record* r = st.create(1, err);
+    CHECK(r != nullptr, "the edge chat is created: %s", err.c_str());
+    if (!r) return;
+    CHECK(st.ensure_cells(*r, 16, err), "the first grow at a one-unit window: %s", err.c_str());
+    r->fed.assign(16, 7);
+    CHECK(state_of(toy, *r, 0, true), "the tokens under the slid window are written");
+    std::atomic<bool> done{false}, ok{false};
+    std::thread grow([&] {
+        ok.store(st.ensure_cells(*r, 17, err));
+        done.store(true);
+    });
+    grow.detach();
+    for (int i = 0; i < 50 && !done.load(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (!done.load()) {
+        CHECK(false, "the slide hung: one position past a one-unit window never returns");
+        std::fflush(nullptr);
+        std::_Exit(1);   // (the spinning thread would eat a core for the rest of the run)
+    }
+    CHECK(ok.load(), "the chat one position past a one-unit window grows: %s", err.c_str());
+    CHECK(r->cells >= 17 + 32, "the grown chat covers what it was asked for (%lld cells)", (long long) r->cells);
+    CHECK(state_of(toy, *r, 0, false), "the slid window still holds what was written under it");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -906,6 +965,7 @@ int main(int argc, char** argv) {
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root, ec);
+    slide_edge(root);   // (the hang a one-unit window reaches: pinned apart from the seeds, and first)
     std::vector<uint64_t> seeds;
     if (off_suite) {
         for (uint64_t k = 0; k < n_seeds; ++k) seeds.push_back(start + k);
