@@ -11,8 +11,12 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
-### Saguaro 1.4.3-rc2 (prerelease)
+### Saguaro 1.4.3-rc3 (prerelease)
 
+- **Fixed on the model host since 1.4.3-rc2:**
+  - An answer that pauses because the card has no memory left could be copied to RAM before its last step was through, and
+    went on from an older state, without an error (Qwen; new in 1.4.3; found by reading, not seen in use).
+  - A chat hung for ever with a `--kv-window` set by hand to less than two memory units (in 1.4.2 too).
 - **Fixed on the model host since 1.4.3-rc1.** The first fault came with rc1; the others are in 1.4.2 too, for Muse Glimmer
   and NemoChonk:
   - Three or more chats that were answering at once waited for ever, without an error, when the card had no memory left for
