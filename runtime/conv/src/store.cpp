@@ -616,7 +616,12 @@ bool Store::slide(Record& r, int64_t need, std::string& err) {
         model::PartView& v = r.views[i];
         const int64_t c = v.vram.cells;
         if (need <= v.split + c) continue;
-        const int64_t ns = down(p, need - c / 2), mv = ns - v.split;
+        // (the new split never falls below what covers `need`: a window of less than two units would round the
+        //  centring formula down onto the unit the window already stands on - the shift then falls to 0, the loop
+        //  below turns for ever and the request hangs; past two units [need - c, need - c / 2] holds a whole unit,
+        //  so the max changes nothing there)
+        const int64_t ns = std::max(down(p, need - c / 2), up(p, need - c));
+        const int64_t mv = ns - v.split;
         if (!host_reserve(r, i, ns, err)) return false;
         if (!copy_cells(mem_, p, v.host, v.split, v.vram, 0, std::min(mv, c))) {
             err = "conv: the slide of part " + p.name + " to the host failed";
