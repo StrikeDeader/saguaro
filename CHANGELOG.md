@@ -11,20 +11,8 @@ behind one server and one web UI, tuned for older multi-GPU hardware (NVIDIA Tur
 AVX1 CPUs). GitHub: [ksanislo/saguaro](https://github.com/ksanislo/saguaro).
 
 
-### Saguaro 1.4.3-rc3 (prerelease)
+### Saguaro 1.4.3 (2026-12-28)
 
-- **Fixed on the model host since 1.4.3-rc2:**
-  - An answer that pauses because the card has no memory left could be copied to RAM before its last step was through, and
-    went on from an older state, without an error (Qwen; new in 1.4.3; found by reading, not seen in use).
-  - A chat hung for ever with a `--kv-window` set by hand to less than two memory units (in 1.4.2 too).
-- **Fixed on the model host since 1.4.3-rc1.** The first fault came with rc1; the others are in 1.4.2 too, for Muse Glimmer
-  and NemoChonk:
-  - Three or more chats that were answering at once waited for ever, without an error, when the card had no memory left for
-    any of them and nothing could be moved off it.
-  - After you went back to an earlier message in a chat, a restart could bring back the chat as it was before that.
-  - In rare cases two chats with the same beginning were saved under one file name, and one of them was gone after a restart.
-  - A request that sets a temperature but no `top_p`, with a config whose `sampling` names none either, was cut at 0.95; now it
-    is not cut. A `min_p` above 1 and a `penalty_last_n` above 4,096 are limited to those values.
 - **Qwen4-35B-A3B and Qwen3.8-Flash-Next now run on Saguaro's model host** (`saguaro-model`), the program that serves
   Muse Glimmer and NemoChonk, on Linux with AMD cards or NVIDIA cards from Pascal on. Your config starts without a
   change; one with an option the model host does not have starts on `saguaro-qfn` as before, and the start names the
@@ -78,6 +66,13 @@ Models on the model host (Glimmer, NemoChonk, and now Qwen on Linux):
   restore points of each chat that left stayed in RAM and were not counted, so the engine grew over time.
 - Stopping the engine now ends a prompt read at its next piece, keeping what was read, and an answer at its next step.
   Before, a read ran to its end first.
+- After you went back to an earlier message in a chat, a restart could bring back the chat as it was before that. Now it
+  brings back the chat as you left it.
+- In rare cases two chats with the same beginning were saved under one file name, and one of them was gone after a
+  restart. Each now has its own file.
+- A request that sets a temperature but no `top_p`, with a config whose `sampling` names none either, was cut at 0.95; now
+  it is not cut. A `min_p` above 1 and a `penalty_last_n` above 4,096 are limited to those values.
+- A chat hung for ever with a `--kv-window` set by hand to less than two memory units; it now runs.
 - Glimmer and NemoChonk: the Models page lists them as working and can switch to them, and the context slider and the
   engine settings reach the engine. In 1.4.2 the page called both broken and saved settings nobody read.
 - NemoChonk no longer hangs when it cannot start one of its worker threads; the other threads do its work.
