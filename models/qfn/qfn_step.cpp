@@ -6,6 +6,7 @@
 #include "qfn_step.hpp"
 
 #include "saguaro_qfn/core/on_device.hpp"
+#include "saguaro_qfn/core/verify.hpp"
 #include "saguaro_qfn/platform/aux_cpus.hpp"
 
 #include <cuda_runtime.h>
@@ -21,6 +22,8 @@ using strata::core::OnDevice;
 StepPipe::~StepPipe() {
     if (s_.stages.empty()) return;
     timing_line();
+    if (aheads_ > 0)
+        std::fprintf(stderr, "[host] qfn: spec_pipe: %lld windows ahead, %lld kept\n", (long long) aheads_, (long long) aheads_kept_);
     read_beside(false);
     const OnDevice on(s_.stages.back()->device());
     if (copy_ != nullptr && copy_mine_) (void) cudaStreamDestroy(copy_);
@@ -34,6 +37,7 @@ bool StepPipe::init(const Setup& s, std::string& err) {
     pool_user_ = s_.split != nullptr ? (void*) s_.split : (void*) s_.drive;
     on_.assign((size_t) n, nullptr);
     lanes_.resize((size_t) n);
+    for (int k = 0; k < n; ++k) base_.push_back(k);
     seats_.resize((size_t) seats);
     for (int k = 0; k < n; ++k) {
         std::vector<strata::core::SessionState*> ses;
@@ -98,10 +102,12 @@ void StepPipe::timing_line() {
     const strata::core::ExpertDispatch& d = s_.drive->d;
     const double n = (double) told_.windows, vram = (double) (d.cache_hits - told_.vram), pcie = (double) (d.offload_entries - told_.pcie),
                  cpu = (double) (d.multi_entries - told_.cpu), all = std::max(vram + pcie + cpu, 1.0);
+    const std::string more = (aheads_ > 0 ? "; ahead " + std::to_string(aheads_) + (ahead_copied ? " (" + std::to_string(ahead_copied()) + " copied)" : "") + ", kept " + std::to_string(aheads_kept_) : std::string()) +
+                             (told_more ? told_more() : std::string());
     if (told_.windows >= 8)
         std::fprintf(stderr, "[host] qfn: %lld windows of %.2f rows, %.1f ms launch to picks; routed entries: VRAM %.1f%%, PCIe %.1f%%, CPU %.1f%%%s\n",
                      (long long) told_.windows, (double) told_.rows / n, told_.ms / n, 100 * vram / all, 100 * pcie / all, 100 * cpu / all,
-                     (told_more ? told_more() : std::string()).c_str());
+                     more.c_str());
     told_ = {0, 0, (int64_t) d.cache_hits, (int64_t) d.offload_entries, (int64_t) d.multi_entries, 0, told_.last};
 }
 
@@ -127,6 +133,16 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
     }
     if (told_.windows >= 1000 || (windows_.empty() && told_.windows > 0 && std::chrono::steady_clock::now() - told_.last > std::chrono::milliseconds(700))) timing_line();
     if (step_begins && !step_begins(err)) return false;
+    // the window ahead is this step's, or it was a wrong guess
+    const auto is_ahead = [&] {
+        if (!ahead_.w || !ahead_.kept || R != 1 || W != ahead_.w->S) return false;
+        const SeqView& v = step.rows[0];
+        for (size_t k = 0; k < lanes_.size(); ++k)
+            if (lanes_[k].open) return false;
+        return v.conv == ahead_.conv && v.pos == ahead_.w->pos[0] && std::equal(step.tokens.begin(), step.tokens.end(), ahead_.w->tok);
+    };
+    bool take = is_ahead();
+    if (!take && !drop_ahead(err)) return false;
     verdict_ = -1;
     l.rows.assign((size_t) R, {});
     l.hbases.clear();
@@ -137,8 +153,14 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
     for (int r = 0; r < R; ++r) {
         LaneRow& x = l.rows[(size_t) r];
         const SeqView& v = step.rows[(size_t) r];
-        const bool settled = settle(v.conv, err);
-        if (!settled || !s_.hold(v, v.pos + W, x.state, err)) {
+        bool settled = take || settle(v.conv, err);   // (taken: its last commit is waited for at the launch)
+        bool held = settled && s_.hold(v, v.pos + W, x.state, err);
+        if (take && (!held || !ahead_.w || seats_[(size_t) x.state.seat].version != x.state.version)) {   // (its memory moved)
+            take = false;
+            std::string e;
+            settled = drop_ahead(held ? err : e) && settle(v.conv, held ? err : e);
+        }
+        if (!settled || !held) {
             out.lost = !settled || x.state.lost;
             for (int q = 0; q < r; ++q) s_.state->busy(l.rows[(size_t) q].state, false);
             l.rows.clear();
@@ -152,6 +174,22 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
         x.tok = step.tokens.data() + (size_t) r * (size_t) W;
         graphs_of(x.state, v.conv);
     }
+    if (take) {
+        stage(0).spec_accept(ahead_.hbase);
+        ++aheads_kept_;
+        Window& w = *ahead_.w;
+        w.lane = lane;
+        for (int c = 0; c < W; ++c) w.cell[c] = (size_t) c;
+        if (hbase_of(lane, 0) != w.hbase) std::swap(base_[0], base_[1]);   // (it ran on the other lane's hand-off rows)
+        l.rows[0].hbase = w.hbase;
+        l.hbases.push_back(w.hbase);
+        l.left = 1;
+        windows_.push_back(std::move(ahead_.w));
+        ahead_ = {};
+        l.open = true;
+        (void) pump(false);
+        return true;
+    }
     // by seat: the same chats make the same windows, whatever order the host names them in
     std::vector<int> order((size_t) R);
     for (int r = 0; r < R; ++r) order[(size_t) r] = r;
@@ -159,7 +197,7 @@ bool StepPipe::begin(int lane, const Step& step, StepOut& out, std::string& err)
     for (int at = 0; at < R; at += per) {
         auto w = std::make_unique<Window>();
         w->lane = lane;
-        w->hbase = (lane * lane_windows_ + at / per) * kRows;
+        w->hbase = hbase_of(lane, at / per);
         w->drafts = W > 1;
         for (int i = at; i < std::min(R, at + per); ++i) {
             LaneRow& x = l.rows[(size_t) order[(size_t) i]];
@@ -192,6 +230,7 @@ void StepPipe::graphs_of(const RowState& row, uint64_t conv) {
 
 bool StepPipe::rows_begin(std::span<RowRun> runs, const std::atomic<bool>* stop, std::string& err) {
     if (!runs_.empty()) return err = "prompt rows are under way", false;
+    if (!drop_ahead(err)) return false;
     for (RowRun& r : runs) {
         if (!settle(r.conv, err)) return false;
         graphs_of(r.row, 0);
@@ -212,11 +251,14 @@ bool StepPipe::rows_landed() {
     for (const RowRun& r : runs_)
         if (r.err.empty() && r.held.empty() && r.fed < r.n && !stopped) return false;
     runs_ = {};
-    if (windows_.empty() && !told_quiet_) {
-        told_quiet_ = true;
-        if (quiet) quiet();
-    }
+    rest();
     return true;
+}
+
+void StepPipe::rest() {
+    if (!idle() || told_quiet_) return;
+    told_quiet_ = true;
+    if (quiet) quiet();
 }
 
 // The next windows of the runs: what is left in one when it fits, else a run after the other.
@@ -317,6 +359,12 @@ bool StepPipe::launch(Window& w) {
         wreck(err);
         return false;
     }
+    started(w);
+    return true;
+}
+
+// The window runs on its stage now.
+void StepPipe::started(Window& w) {
     if (w.stage == 0) w.t0 = std::chrono::steady_clock::now();
     w.on = true;
     on_[(size_t) w.stage] = &w;
@@ -330,7 +378,82 @@ bool StepPipe::launch(Window& w) {
             bell_cv_.notify_one();
         }
     }
+}
+
+int StepPipe::ahead_drafts(uint64_t conv, int64_t pos, int32_t anchor, int room, int32_t* out) const {
+    if (!ahead_.w || !ahead_.kept || ahead_.conv != conv || ahead_.w->pos[0] != pos || ahead_.w->tok[0] != anchor || ahead_.w->S - 1 > room) return 0;
+    std::copy(ahead_.w->tok + 1, ahead_.w->tok + ahead_.w->S, out);
+    return ahead_.w->S - 1;
+}
+
+// generate.cpp's launch ahead: the window on the last stage is a lone chat's, and the first stage has nothing to do.  The
+// state of the first stage goes on as if all of that window were kept (Verifier::spec_commit), then runs the guesses.
+bool StepPipe::run_ahead() {
+    if (!ahead || lanes() != 2 || ahead_.w || dead_ || on_[0] != nullptr || windows_.size() != 1 || !runs_.empty() ||
+        bell_on_.load(std::memory_order_acquire))
+        return true;
+    Window& w = *windows_.front();
+    if (!w.on || w.stage != 1 || w.lane < 0 || w.asked) return true;
+    const Lane& l = lanes_[(size_t) w.lane];
+    if (l.rows.size() != 1 || lanes_[(size_t) (1 - w.lane)].open) return true;
+    strata::core::Verifier& v = stage(0);
+    if (!v.batch_launch_ready(w.hbase)) return true;
+    int32_t out[kRows] = {};
+    const int n = ahead(w.rows[0], w.tok, w.S, w.pos[0], out);
+    if (n < 0) return true;   // (its drafts are under way)
+    w.asked = true;
+    const auto now = std::chrono::steady_clock::now();
+    if (n < 2 || n > kRows || now < ahead_from_ || (w.drafts && !v.spec_live(w.hbase)) || !ahead_fits(l.rows[0].state, w.pos[0] + w.S, n)) return true;
+    std::string err;
+    if (!(w.drafts ? v.spec_commit(w.hbase, err) : v.spec_mark(w.rows[0], err))) {
+        if (err.find("no room") != std::string::npos) {   // (nothing changed yet)
+            std::fprintf(stderr, "[host] qfn: spec_pipe is off: %s\n", err.c_str());
+            ahead = nullptr;
+            return true;
+        }
+        wreck(err);
+        return false;
+    }
+    auto g = std::make_unique<Window>();
+    g->lane = w.lane;
+    g->hbase = hbase_of(1 - w.lane, 0);
+    g->S = n;
+    g->drafts = true;
+    for (int j = 0; j < n; ++j) g->rows[j] = w.rows[0], g->tok[j] = out[j], g->pos[j] = w.pos[0] + w.S + j;
+    if (!v.batch_launch_rows(g->rows, n, g->hbase, g->tok, g->pos, true, err)) {
+        if (!refused_for_memory(err)) {
+            wreck(err);
+            return false;
+        }
+        std::string e;
+        ahead_from_ = now + std::chrono::seconds(30);
+        if (w.drafts && !v.spec_rollback(w.hbase, g->hbase, -1, e)) {   // (a window of one token: nothing was written)
+            wreck(e);
+            return false;
+        }
+        return true;
+    }
+    ++aheads_;
+    started(*g);
+    ahead_ = Ahead{std::move(g), w.lane, w.rows[0], w.hbase, w.S, l.rows[0].view.conv, false};
     return true;
+}
+
+// A wrong guess, or work the window ahead must not be beside: the first stage's state is again the one before the window
+// it followed, plus that window's kept tokens when they are known.
+bool StepPipe::drop_ahead(std::string& err) {
+    if (!ahead_.w) return true;
+    Ahead a = std::move(ahead_);
+    ahead_ = {};
+    strata::core::Verifier& v = stage(0);
+    const bool one = a.S == 1;
+    if (a.w->on) dead_ = std::move(a.w), dead_conv_ = a.conv;
+    const int hbase = dead_ ? dead_->hbase : a.w->hbase;
+    if (!v.spec_rollback(a.hbase, hbase, one ? a.seat : -1, err)) return false;
+    if (!a.kept || one) return true;
+    std::vector<int> all(seats_.size(), 1);
+    all[(size_t) a.seat] = a.S;
+    return v.commit_deferred(a.hbase, all.data(), err);
 }
 
 // One turn: serve every running stage, hand finished windows on, start what can start.
@@ -361,8 +484,13 @@ bool StepPipe::pump(bool wait) {
             wreck(s_.drive->d.fail != nullptr ? s_.drive->d.fail : "the expert pool failed");
             return false;
         }
+        if (w == dead_.get()) {
+            dead_.reset();
+            rest();
+            continue;
+        }
         if (k + 1 < n) {
-            w->stage = k + 1;
+            w->stage = k + 1;   // (the window ahead waits for its step)
             continue;
         }
         if (ran) ran();
@@ -389,7 +517,7 @@ bool StepPipe::pump(bool wait) {
         const auto w = std::find_if(windows_.begin(), windows_.end(), [&](const auto& x) { return !x->on && x->stage == k; });
         if (w != windows_.end() && !launch(**w)) return false;
     }
-    return true;
+    return run_ahead();
 }
 
 // The last stage has run: every row's logits into the step's window, the last layer's rows beside them.
@@ -459,6 +587,11 @@ void StepPipe::wreck(const std::string& why) {
     std::string e;
     for (int k = 0; k < lanes(); ++k)
         while (stage(k).batch_busy() && stage(k).batch_poll(pool_, pool_user_, e) == 0) strata::exec::spin_pause();
+    if (ahead_.w) {
+        ahead_.w->on = false;
+        (void) drop_ahead(e);
+    }
+    dead_.reset();
     const std::vector<int> one(seats_.size(), 1);
     for (const auto& w : windows_)
         if (w->drafts)
@@ -504,11 +637,16 @@ bool StepPipe::keep(int lane, std::span<const int> cells, std::string& err) {
         return false;
     }
     bool ok = true;
+    size_t first = 0;
+    if (ahead_.w && ahead_.lane == lane) {   // all of it kept: the first stage stands there already; else it goes back
+        if (std::clamp(cells[0], 1, l.width) == ahead_.S) ahead_.kept = true, first = 1;
+        else ok = drop_ahead(err);
+    }
     if (l.width > 1) {
         std::vector<int> kept(seats_.size(), 1);
         for (size_t r = 0; r < cells.size(); ++r) kept[(size_t) l.rows[r].state.seat] = std::clamp(cells[r], 1, l.width);
         for (const int h : l.hbases)
-            for (strata::core::Verifier* v : s_.stages) ok = ok && v->commit_deferred(h, kept.data(), err);
+            for (size_t k = first; k < s_.stages.size(); ++k) ok = ok && s_.stages[k]->commit_deferred(h, kept.data(), err);
     }
     for (size_t r = 0; r < cells.size(); ++r) {
         LaneRow& x = l.rows[r];
@@ -520,15 +658,21 @@ bool StepPipe::keep(int lane, std::span<const int> cells, std::string& err) {
     }
     l.open = false;
     l.rows.clear();
-    if (windows_.empty() && !told_quiet_) {
-        told_quiet_ = true;
-        if (quiet) quiet();
-    }
+    rest();
     step_mark("kept", lane);
     return ok;
 }
 
 bool StepPipe::settle(uint64_t conv, std::string& err) {
+    const bool guessed = ahead_.w && ahead_.conv == conv;
+    if (guessed && !drop_ahead(err)) return false;
+    if (guessed || (dead_ && dead_conv_ == conv)) {   // (it writes past the chat's end, and the state goes back behind it)
+        while (dead_) {
+            if (!pump(false)) return err = "a step failed", false;
+            strata::exec::spin_pause();
+        }
+        if (!stage(0).spec_settled(err)) return false;
+    }
     for (Seat& s : seats_) {
         if (s.conv != conv || s.hbase < 0) continue;
         while (!commit_ran(s.hbase)) {   // (a window ahead of the commit may need this thread)
@@ -544,8 +688,9 @@ bool StepPipe::settle(uint64_t conv, std::string& err) {
 }
 
 bool StepPipe::drain() {
-    bool ok = true;
-    while (!windows_.empty()) {
+    std::string e;
+    bool ok = drop_ahead(e);
+    while (!windows_.empty() || dead_) {
         ok = pump(true) && ok;
         strata::exec::spin_pause();
     }

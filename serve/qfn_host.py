@@ -277,6 +277,9 @@ def to_host(cfg: dict, args: list, folder) -> dict:
     # a chat alone may copy drafts from its text (on unless --suffix-draft 0): windows up to 2 tokens longer, as the load has them
     if spec and spec >= 2 and str(load.get("--suffix-draft", 3)) != "0" and str(load.get("--mtp-max-t", 0)) == "0":
         spec = min(spec + 2, 8)
+    # settings.spec_pipe: the window ahead of a lone chat holds up to 8 tokens (the engine asks for what it uses)
+    if spec and spec >= 2 and (cfg.get("settings") or {}).get("spec_pipe"):
+        spec = 8
     out["draft"] = max(0, (spec or 1) - 1) if "--mtp" in load else 0
     par = _whole(rest, "--batch") or _whole(rest, "--slots") or cfg.get("parallel") or 1
     out["parallel"] = int(par)

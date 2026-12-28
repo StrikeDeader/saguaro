@@ -255,9 +255,23 @@ bool StateBinding::init(const strata::core::ModelGeometry& g, std::span<const St
     return true;
 }
 
-bool StateBinding::fit_window(const RowState& row, int64_t end, int& dev, const std::function<void(int, uint64_t)>& room) {
+static int64_t window_cells(int64_t end) {
     constexpr int64_t kStep = 4096;
-    const int64_t cells = (end + 64 + kStep - 1) / kStep * kStep;
+    return (end + 64 + kStep - 1) / kStep * kStep;
+}
+
+bool StateBinding::window_holds(const RowState& row, int64_t end) const {
+    for (size_t k = 0; k < row.stages.size(); ++k) {
+        const OnDevice on(p_->stages[k].dev);
+        const SessionState& ss = *row.stages[k];
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+            if (strata::core::qsa_window_short(ss.qsa_states[ss.qsa_ord0 + j], window_cells(end)) > 0) return false;
+    }
+    return true;
+}
+
+bool StateBinding::fit_window(const RowState& row, int64_t end, int& dev, const std::function<void(int, uint64_t)>& room) {
+    const int64_t cells = window_cells(end);
     for (size_t k = 0; k < row.stages.size(); ++k) {
         const OnDevice on(dev = p_->stages[k].dev);
         const SessionState& ss = *row.stages[k];

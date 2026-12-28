@@ -298,6 +298,7 @@ public:
     bool spec_mark(int slot, std::string& err);   ///< ... a window of one row, which keeps it itself
     void spec_accept(int hbase);
     bool spec_rollback(int hbase, int dependent, int lone_slot, std::string& err);
+    bool spec_settled(std::string& err);   ///< waits until what spec_rollback queued has run
     void set_spec_pipe(bool on) { spec_pipe_ = on; }
     /// Room to save the commit inputs of `n` deferred windows (one per pipelined group), allocated now.
     bool reserve_deferred(int n, std::string& err);

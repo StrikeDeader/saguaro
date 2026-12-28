@@ -55,6 +55,12 @@ public:
 
     std::function<uint64_t()> captures;   // window graphs captured so far
     std::function<bool()> reading;        // a prompt is being read
+    // settings.spec_pipe: the window ahead of a chat that decodes alone.  `guessed` (StepPipe::ahead_drafts): the drafts of
+    // the one that runs already, when this proposal is for it.  ahead(): StepPipe::ahead, the tokens for the next.
+    void set_ahead(std::function<int(uint64_t conv, int64_t pos, int32_t anchor, int room, int32_t* out)> guessed);
+    int ahead(int seat, const int32_t* tok, int S, int64_t pos, int32_t* out);
+    int64_t ahead_copied() const;   // how many of those were copied text
+
     std::function<void()> meanwhile;   // while a proposal waits for the card: the other steps' windows go on
 
     // The row's drafter K/V for a move of its cells (YaRN); null: its drafter failed.

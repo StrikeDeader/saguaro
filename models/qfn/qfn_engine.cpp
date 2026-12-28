@@ -4559,7 +4559,7 @@ int QfnEngine::load_sessions() {
     const float& spec_gate_lo = state_.spec_gate_lo = (float) sw.spec_pipe_gate_lo;
     // The startup line (the card test's proof it ran, the route window's shape): ACTIVE when the window ahead runs,
     // else spec_pipe = true says which gate refuses it - one reason each, in the order the gates run above.
-    if (spec_pipe_on) {
+    if (spec_pipe_on && state_.host_seats == 0) {   // (the model host has a window ahead of its own: qfn_host_engine.cpp)
         if (spec_pipe)
             std::fprintf(stderr, "saguaro generate: spec_pipe: ACTIVE - a conversation alone on the two-card "
                                  "layer split: the next window starts on the first card from the MTP drafts (or copied "

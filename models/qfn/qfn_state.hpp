@@ -84,6 +84,7 @@ public:
     // The card windows of a streamed K/V hold what the call reaches (`end` cells, in steps); false: a card is short, `dev`.
     // `room`: called before a card's windows take that many bytes more.
     bool fit_window(const RowState& row, int64_t end, int& dev, const std::function<void(int dev, uint64_t bytes)>& room = {});
+    bool window_holds(const RowState& row, int64_t end) const;   // fit_window() would have nothing to do
     std::function<void()> grows;                              // before a seat's own arrays take card memory (unset: nothing)
     bool bind(const SeqView& row, RowState& out, std::string& err);
 

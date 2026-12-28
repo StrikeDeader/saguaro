@@ -5650,6 +5650,13 @@ bool Verifier::spec_rollback(int hbase, int dependent, int lone_slot, std::strin
     return true;
 }
 
+bool Verifier::spec_settled(std::string& err) {
+    const OnDevice on_device(device_);
+    if (cudaStreamSynchronize(cs_) == cudaSuccess) return true;
+    err = "verify: the state's way back failed";
+    return false;
+}
+
 bool Verifier::reserve_deferred(int n, std::string& err) {
     const OnDevice on_device(device_);
     const size_t bytes = deferred_floats() * sizeof(float);

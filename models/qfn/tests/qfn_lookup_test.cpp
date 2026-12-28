@@ -33,6 +33,15 @@ int main() {
     check(t.windows() == 1, "a window without a copy is not counted");
     std::vector<int32_t> d(5, 0);
     check(t.pick(1, seen, 120, 2, 4, d.data(), nullptr, 0, 0) == 0, "no MTP draft: none copied");
+    // the window ahead: what followed the window's own tokens before
+    int32_t next[8] = {};
+    int match = 0;
+    const std::vector<int32_t> window = {121, 122, 123};
+    t.follow(0, seen, 120, 1);
+    check(t.after(0, window, 4, next, match) == 4 && next[0] == 124 && next[3] == 127 && match >= 3, "the text after the window's tokens");
+    check(pick(121, 4) == std::vector<int32_t>({121, 122, 123, 124}), "asking ahead changes nothing for the window itself");
+    const std::vector<int32_t> other = {121, 9, 9};
+    check(t.after(0, other, 4, next, match) == 0 && match == 0, "a window that left the earlier text: nothing");
     std::printf(failures == 0 ? "qfn_lookup_test: OK\n" : "qfn_lookup_test: %d FAILED\n", failures);
     return failures != 0;
 }

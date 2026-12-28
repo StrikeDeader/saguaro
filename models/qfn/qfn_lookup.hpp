@@ -49,6 +49,16 @@ public:
         if (now_.copy) ++windows_, taken_ += kept - 1, offered_ += now_.rows - 1;
         now_ = {};
     }
+    // The text of the seat's chat up to `next`, for after().
+    void follow(int seat, std::span<const int32_t> text, int32_t next, uint64_t request) { text_[(size_t) seat].follow(text, next, (int64_t) request); }
+    // What followed the same text before, once `extra` follows it too: at most `room` tokens, and how long the match is.
+    int after(int seat, std::span<const int32_t> extra, int room, int32_t* out, int& match) {
+        auto& d = text_[(size_t) seat].drafter();
+        const int k = d.propose_after(extra.data(), (int) extra.size(), room, out);
+        match = k > 0 ? d.last_match() : 0;
+        return k;
+    }
+
     void forget() { now_ = {}; }   // (beside a read or another chat, or it captured a graph: nothing to learn from)
 
     int64_t windows() const { return windows_; }

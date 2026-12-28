@@ -27,6 +27,7 @@
 #include "saguaro_qfn/kernels/mrope.hpp"
 #include "saguaro_qfn/exec/stage_serve.hpp"   // spin_pause
 #include "saguaro_qfn/program/batch_read.hpp"
+#include "saguaro_qfn/program/window_plan.hpp"
 #include "saguaro_qfn/turbo/registry.hpp"
 
 #include <cuda_runtime.h>
@@ -574,7 +575,39 @@ private:
         pipe_.kept = [this](const SeqView& row, int seat, std::span<const int32_t> tokens) {
             drafts_->window_ran(seat, row, pipe_.residuals(seat), tokens, pipe_.copies());
         };
+        ahead_init();
         return true;
+    }
+
+    // settings.spec_pipe: the first card runs a lone chat's next window while the second one ends the current one.
+    void ahead_init() {
+        LoadState& st = engine_.state();
+        if (!st.options->settings.switches.spec_pipe) return;
+        if (st.stages.size() != 1) {
+            std::fprintf(stderr, "[host] qfn: spec_pipe is on but not taken - it needs the layers split over two cards\n");
+            return;
+        }
+        for (size_t k = 0; k < 2; ++k) stage_ver(k).set_spec_pipe(true);   // (one chat's windows take both lanes' hand-off rows)
+        pipe_.ahead = [this](int seat, const int32_t* tok, int S, int64_t pos, int32_t* out) { return drafts_->ahead(seat, tok, S, pos, out); };
+        pipe_.ahead_fits = [this](const RowState& row, int64_t pos, int n) { return fits_as_it_is(row, pos, n); };
+        pipe_.ahead_copied = [this] { return drafts_->ahead_copied(); };
+        drafts_->set_ahead([this](uint64_t conv, int64_t pos, int32_t anchor, int room, int32_t* out) { return pipe_.ahead_drafts(conv, pos, anchor, room, out); });
+        std::fprintf(stderr, "[host] qfn: spec_pipe: ACTIVE - a chat that decodes alone: the next window starts on the first card, from drafts or "
+                             "copied text, while the second one ends the current window; a wrong guess is taken back\n");
+    }
+
+    // The row's memory holds `n` tokens from `pos` on with nothing made larger or moved: other work of the chat is under way.
+    bool fits_as_it_is(const RowState& row, int64_t pos, int n) {
+        const LoadState& st = engine_.state();
+        const int64_t end = pos + n, limit = st.options->max_context;
+        const int64_t need = strata::program::window_plan::slot_need(pos, n, stage_ver(0).max_t(), kWindowRows, INT64_MAX);
+        if (need + 2 >= limit || (st.yarn_rows && end > st.yarn_thr && seats_.level(row) == 0)) return false;
+        for (size_t k = 0; k < row.stages.size(); ++k) {
+            const strata::core::SessionState& u = *row.stages[k];
+            const int64_t backed = strata::core::session_host_backed_cells(u);
+            if ((u.slot_cells >= 0 && need > u.slot_cells) || (backed >= 0 && need > backed)) return false;
+        }
+        return seats_.window_holds(row, end);
     }
 
     // The prompt path (qfn_read.hpp), after the seats: its loans, its buffers, its hooks into the step and the tier.

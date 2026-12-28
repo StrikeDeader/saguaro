@@ -43,6 +43,13 @@ struct SeatDrafts::Impl {
         int64_t total = -1;               // the prompt under way
         const void* at = nullptr;         // the K/V bound
         DraftFault fault;                 // it failed: this chat goes on without drafts
+        // the window ahead: the round under way or over, and what of it its window took
+        bool alone = false, copy_asked = false;
+        int32_t got[strata::kernels::kVerifyMaxT + 1] = {};
+        int have = 0, offered = 0;
+        int32_t anchor = 0;
+        int64_t next = 0;                 // the anchor's cell
+        float taken = 0.75f;              // of its drafts, a running mean
     };
     LoadState& st;
     MtpDrafter& owner;
@@ -53,6 +60,9 @@ struct SeatDrafts::Impl {
     float min_p = 0;
     uint64_t turn = 0;
     bool batched = false;
+    struct AheadSet { bool on = false; int rows = 0, chain = 0, copy_rows = 0, copy = 0, rows_lo = 0; float gate = 0, adapt = 0, gate_lo = 0; } ahead;
+    std::function<int(uint64_t, int64_t, int32_t, int, int32_t*)> guessed;
+    int64_t copied = 0;
     std::unique_ptr<TextDrafts> text;     // --suffix-draft: for a chat that decodes alone
     int text_seat = -1;                   // whose window its last pick is
     int text_kept = 0;
@@ -74,8 +84,19 @@ struct SeatDrafts::Impl {
         }
     }
 
+    // A round that goes on beside the windows ends here: its drafts were for the window ahead.
+    static bool quiet(Seat& s, std::string& err) {
+        s.alone = false;
+        if (!s.d->draft_live()) return true;
+        s.d->draft_cancel();
+        return s.d->idle(err);
+    }
+
+    bool low(const Seat& s) const { return ahead.adapt > 0 && s.taken < ahead.adapt; }
+
     // The seat's drafter over the row's own K/V; the cells of an older conversation leave its window on the card.
     bool point(Seat& s, const SeqView& row, int64_t upto, std::string& err) {
+        if (!quiet(s, err)) return false;
         const size_t n = row.kv.parts.size();
         if (n < 2) return err = "conversation " + std::to_string(row.conv) + " came without its drafter parts", false;
         const PartView &kv = row.kv.parts[n - 2], &scale = row.kv.parts[n - 1];
@@ -84,7 +105,7 @@ struct SeatDrafts::Impl {
         if (k.base != s.at && !s.d->idle(err)) return false;
         if (!s.d->bind_kv(k.base, c.base, std::min(k.cells, c.cells), k.stride(), c.stride(), host, err)) return false;
         if (s.conv != row.conv || s.at != k.base) {
-            if (s.conv != row.conv) s.tokens.clear(), s.fault.other_chat();
+            if (s.conv != row.conv) s.tokens.clear(), s.fault.other_chat(), s.taken = 0.75f;
             s.conv = row.conv;
             s.d->kv_restore(upto);
         }
@@ -186,11 +207,15 @@ bool SeatDrafts::init(LoadState& st, StateBinding& state, const float* rows,
     m->most = x != nullptr && x[0] != '\0' ? std::max(1, std::atoi(x)) : 2;
     m->batched = strata::program::draft_kv::split_env_on(std::getenv("SAGUARO_SPLIT_MTP_BATCH"));
 
+    // (two cards only, as saguaro-qfn: the first runs ahead of the second)
+    m->ahead = {st.options->settings.switches.spec_pipe && last == 1, st.spec_rows, st.spec_chain, st.spec_copy_rows, st.spec_copy,
+                st.spec_rows_lo, st.spec_gate, st.spec_adapt, st.spec_gate_lo};
+
     const OnDevice on(m->owner.device());
     const strata::core::WeightTable& wt = last > 0 ? st.stages[last - 1]->wt : *st.wt;
     const strata::core::NativeHead* head = last > 0 ? &st.stages[last - 1]->head : &*st.native_head;
     if (!m->owner.bind(wt, head, rows, err)) return false;
-    const int max_t = strata::program::batch_groups::slot_drafter_rows(std::max(o.spec, 2), narrow);
+    const int max_t = strata::program::batch_groups::slot_drafter_rows(m->ahead.on ? narrow : std::max(o.spec, 2), narrow);
     m->seats = std::vector<Impl::Seat>((size_t) state.seats());
     for (size_t i = 0; i < m->seats.size(); ++i) {
         Impl::Seat& s = m->seats[i];
@@ -199,7 +224,7 @@ bool SeatDrafts::init(LoadState& st, StateBinding& state, const float* rows,
         const std::string who = "the drafter of seat " + std::to_string(i) + ": ";
         if (!s.d->load(o.mtp, *st.draft_geometry, state.session(last, (int) i), max_t, err, o.mtp_window, &m->owner))
             return err = who + err, false;
-        s.d->set_max_drafts(std::max(m->alone, m->beside));
+        s.d->set_max_drafts(std::max({m->alone, m->beside, m->ahead.on ? m->ahead.chain : 0}));
         s.d->set_ple_session(&state.session(0, (int) i));
         if (cudaMalloc((void**) &s.rows, (size_t) narrow * (size_t) m->stride * sizeof(float)) != cudaSuccess ||
             cudaEventCreateWithFlags(&s.copied, cudaEventDisableTiming) != cudaSuccess) {
@@ -225,12 +250,63 @@ uint64_t SeatDrafts::bytes() const {
     return b;
 }
 
-int SeatDrafts::max_drafts() const { return p_ ? std::max({p_->alone, p_->beside, p_->text ? p_->text->most() : 0}) : 0; }
+int SeatDrafts::max_drafts() const {
+    if (!p_) return 0;
+    const Impl::AheadSet& a = p_->ahead;
+    return std::max({p_->alone, p_->beside, p_->text ? p_->text->most() : 0, a.on ? std::max({a.rows, a.rows_lo, a.copy_rows}) - 1 : 0});
+}
 int SeatDrafts::max_drafts_beside() const { return p_ ? std::max(p_->alone, p_->beside) : 0; }
 
-bool SeatDrafts::sizes_alone() const { return p_ && p_->text != nullptr; }
+bool SeatDrafts::sizes_alone() const { return p_ && (p_->text != nullptr || p_->ahead.on); }
 
-bool SeatDrafts::idle(uint64_t conv, std::string& err) { return idle_seat_of(p_->seats, conv, err); }
+bool SeatDrafts::idle(uint64_t conv, std::string& err) {
+    for (Impl::Seat& s : p_->seats)
+        if (s.conv == conv && !Impl::quiet(s, err)) return false;
+    return idle_seat_of(p_->seats, conv, err);
+}
+
+void SeatDrafts::set_ahead(std::function<int(uint64_t, int64_t, int32_t, int, int32_t*)> guessed) { p_->guessed = std::move(guessed); }
+
+// generate.cpp's choice for the window ahead: text that was copied so far, or the drafts past the ones the window took.
+int SeatDrafts::ahead(int seat, const int32_t* tok, int S, int64_t pos, int32_t* out) {
+    Impl& m = *p_;
+    Impl::Seat& s = m.seats[(size_t) seat];
+    if (!m.ahead.on || !s.alone || s.anchor != tok[0] || s.next != pos || (reading && reading())) return 0;
+    const auto ends = [&](int32_t t) {
+        const auto& e = m.st.options->eos_ids;
+        return std::find(e.begin(), e.end(), (int64_t) t) != e.end();
+    };
+    if (std::any_of(tok + 1, tok + S, ends)) return 0;
+    if (s.d->draft_live()) {
+        std::string err;
+        int n = 0;
+        const int r = s.d->draft_poll(s.got, &n, err);
+        if (r < 0) return m.failed(s, err), 0;
+        s.have = r == 0 ? s.d->draft_have() : n;
+    }
+    int n = 0;
+    if (m.text && m.ahead.copy > 0 && !s.copy_asked) {
+        s.copy_asked = true;
+        int match = 0;
+        const int c = m.text->after(seat, {tok + 1, (size_t) (S - 1)}, m.ahead.copy_rows, out, match);
+        if (c >= 2 && match >= m.ahead.copy) n = std::min(c, match >= 2 * m.ahead.copy ? m.ahead.copy_rows : 4);   // (a longer match is trusted for more)
+    }
+    const bool copy = n > 0;
+    if (!copy) {
+        for (int j = 0; j + 1 < S && j < s.have; ++j)
+            if (s.got[j] != tok[j + 1]) return 0;
+        const int rows = m.low(s) ? m.ahead.rows_lo : m.ahead.rows;
+        const float gate = m.low(s) ? m.ahead.gate_lo : m.ahead.gate;
+        if (s.d->draft_live() && s.have < S - 1 + rows) return -1;
+        if (s.have > S)
+            for (; n < rows && S - 1 + n < s.have && (n == 1 || s.d->draft_prob(S - 1 + n) >= gate); ++n) out[n] = s.got[S - 1 + n];
+    }
+    if (n < 2 || ends(out[0])) return 0;
+    m.copied += copy;
+    return n;
+}
+
+int64_t SeatDrafts::ahead_copied() const { return p_ ? p_->copied : 0; }
 
 const strata::core::QsaState* SeatDrafts::kv(int seat, const SeqView& row) {
     std::string err;
@@ -280,6 +356,7 @@ void SeatDrafts::window_ran(int seat, const SeqView& row, const float* rows, std
     Impl& m = *p_;
     Impl::Seat& s = m.seats[(size_t) seat];
     const OnDevice on(m.owner.device());
+    if (s.alone && s.offered > 0) s.taken = 0.9f * s.taken + 0.1f * (float) std::min((int) tokens.size() - 1, s.offered) / (float) s.offered;
     s.turn_before = s.turn;
     s.turn = ++m.turn;
     if (seat == m.text_seat) m.text_kept = (int) tokens.size();
@@ -333,11 +410,27 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
         s.tokens.clear();
         // alone the chain stops at --spec-min-p; beside others the drafts come all at once
         const auto tl = std::chrono::steady_clock::now();
-        if (!s.d->draft_launch((int) a + 1, t.data(), s.pos, (int) a, k, n > 1 ? 0.0f : m.min_p, err)) {
+        // (the window ahead: a longer chain, which goes on beside the window)
+        const bool ahead = m.ahead.on && n == 1 && reqs.size() == 1 && !(reading && reading());
+        const int64_t from = s.pos;
+        s.d->draft_need(m.min_p, m.alone, ahead && m.low(s) ? m.ahead.rows_lo - 1 : 0);
+        if (!s.d->draft_launch((int) a + 1, t.data(), from, (int) a, ahead ? m.ahead.chain : k,
+                               n > 1 ? 0.0f : !ahead ? m.min_p : m.low(s) ? m.ahead.gate_lo : m.ahead.gate, err)) {
             m.failed(s, err);
             continue;
         }
         at.launch += Impl::ms_from(tl);
+        if (ahead) {
+            s.alone = true, s.copy_asked = false, s.have = s.offered = 0, s.anchor = q.anchor, s.next = q.row.pos;
+            if (m.text) m.text->follow(seat, q.text, q.anchor, q.request);
+            int32_t* const to = &out.tokens[i * (size_t) out.stride];
+            if (const int g = m.guessed ? m.guessed(q.row.conv, q.row.pos, q.anchor, std::min(q.max_drafts, out.stride), to) : 0; g > 0) {
+                out.n[i] = s.offered = g;   // (that window runs already)
+                if (!out.q.empty()) std::fill_n(&out.q[i * (size_t) out.stride], g, 1.0f);
+                if (m.text) m.text->forget();
+                continue;
+            }
+        }
         live[i] = &s;
     }
     step_mark("drafting", (int) reqs.size());
@@ -352,13 +445,22 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
         for (size_t i = 0; i < live.size(); ++i) {
             if (live[i] == nullptr) continue;
             int n = 0;
-            int32_t* const got = all.data() + i * kGot;
-            const int r = live[i]->d->draft_poll(got, &n, err);
+            Impl::Seat& s = *live[i];
+            const bool ahead = s.alone;
+            int32_t* const got = ahead ? s.got : all.data() + i * kGot;
+            int r = s.d->draft_poll(got, &n, err);
             if (r < 0) {
                 m.failed(*live[i], err);
                 live[i] = nullptr;
                 --left;
                 continue;
+            }
+            int sure = 0;
+            if (ahead && r >= 0) {   // the window takes the drafts that clear --spec-min-p; the round may go on
+                if (r == 0) n = s.d->draft_have();
+                s.have = n;
+                while (sure < n && sure < m.alone && s.d->draft_prob(sure) >= m.min_p) ++sure;
+                if (sure < n || sure >= m.alone) r = 1;
             }
             if (r == 0) continue;
             n = std::min({n, reqs[i].max_drafts, out.stride});
@@ -370,18 +472,20 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
             }
             out.n[i] = n;
             if (lone) {   // alone only the drafts that clear --spec-min-p, or a copy of earlier text
-                const int sure = std::min(n, live[i]->d->sure_drafts()), seat = (int) (live[i] - m.seats.data());
+                sure = std::min(n, ahead ? sure : s.d->sure_drafts());
+                const int seat = (int) (live[i] - m.seats.data());
                 out.n[i] = sure;
                 if (m.text) {
                     const bool read = reading && reading();
                     const uint64_t graphs = captures ? captures() : 0;
-                    if (seat == text_last && m.text_kept > 0 && !read && graphs == m.text_captures) m.text->learn(m.text_kept, Impl::ms_from(m.text_from));
+                    if (!ahead && seat == text_last && m.text_kept > 0 && !read && graphs == m.text_captures) m.text->learn(m.text_kept, Impl::ms_from(m.text_from));
                     else m.text->forget();
                     float* const q = out.q.empty() ? nullptr : &out.q[i * (size_t) out.stride];
                     out.n[i] = m.text->pick(seat, reqs[i].text, reqs[i].anchor, reqs[i].request, std::min(reqs[i].max_drafts, out.stride),
                                             &out.tokens[i * (size_t) out.stride], q, n, sure);
                     m.text_seat = read ? -1 : seat, m.text_kept = 0, m.text_captures = graphs, m.text_from = std::chrono::steady_clock::now();
                 }
+                s.offered = out.n[i];
             }
             live[i] = nullptr;
             --left;
