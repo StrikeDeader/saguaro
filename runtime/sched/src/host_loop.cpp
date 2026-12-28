@@ -731,6 +731,7 @@ bool HostLoop::open(Row& r) {
             r.root_at = conv::root_scan(r.req.prompt, tok, cfg_.root_min);
     }
     if (!r.pic_heads.empty() && r.root_at > r.pic_heads.front().start) r.root_at = -1;   // (a shared opening holds no picture)
+    if (r.reused == 0) share_opening(r);
     // the reply-start checkpoint: before the prompt's last turn start (QFN's held_prefix,
     // conv_identity.hpp:189-202 - the next turn re-renders the history up to there, but not the reply's
     // header or the reply), else one token before the end (a regenerate, the same prompt again, reuses all
@@ -872,10 +873,40 @@ bool HostLoop::resume(Row& r) {
     return false;
 }
 
+// Chats that come together and begin with the same text outside a system message (agents over one document): the text both
+// have is a shared opening too, while the other one has not read past it.
+void HostLoop::share_opening(Row& r) {
+    const auto text_only = [](const Row& x) { return x.req.pictures.empty() && x.req.img_keys.empty(); };
+    if (cfg_.root_min <= 0 || r.root_tried || !text_only(r)) return;
+    Row* with = nullptr;
+    int64_t at = std::max(cfg_.root_min - 1, r.root_at);
+    for (Row& o : rows_) {
+        if (&o == &r || !o.used || o.cancel || o.phase != Phase::reading || !text_only(o)) continue;
+        const int64_t fed = (int64_t) o.rec->fed.size(), most = (int64_t) std::min(o.req.prompt.size(), r.req.prompt.size()) - 1;
+        const int64_t same = std::mismatch(o.req.prompt.begin(), o.req.prompt.begin() + most, r.req.prompt.begin()).first - o.req.prompt.begin();
+        // (one that stops at an opening's end already does so for this chat too, or for a system message's others)
+        if (const int64_t end = o.root_at > fed ? o.root_at : same; end > at && end <= same && fed <= end) with = &o, at = end;
+    }
+    if (!with) return;
+    r.root_at = at;
+    if (with->root_at == at) return;
+    with->root_at = at;
+    if (reads(with)) yield_.store(true);   // (its call would read past it)
+}
+
 bool HostLoop::open_with_root(Row& r) {
     const std::span<const int32_t> pr(r.req.prompt);
     std::string err;
+    // chats that start together (an agent's helpers) read their opening once: the row furthest in, else the first
+    const auto coming = [&] {
+        return r.root_at >= 0 && std::any_of(rows_.begin(), rows_.end(), [&](const Row& o) {
+            if (&o == &r || !o.used || o.cancel || o.hold.waiting || o.phase != Phase::reading || o.root_at != r.root_at) return false;
+            if ((o.rec->fed.empty() && &o > &r) || (int64_t) o.rec->fed.size() > o.root_at) return false;   // (a call may have taken it past the end)
+            return std::equal(pr.begin(), pr.begin() + r.root_at, o.req.prompt.begin());
+        });
+    };
     conv::Record* root = r.root_tried ? nullptr : store_.find_root(pr);
+    if (root && (int64_t) root->fed.size() < r.root_at && coming()) return true;   // (a longer one is on its way)
     if (root) {
         if (const conv::IoState st = store_.fetch(*root); st == conv::IoState::running) return true;
         else if (st == conv::IoState::failed) {
@@ -898,14 +929,7 @@ bool HostLoop::open_with_root(Row& r) {
         r.root_at = -1;
         std::fprintf(stderr, "[host] slot %d: the shared opening could not be used (%s) - read anew\n", r.req.slot, err.c_str());
     }
-    if (r.root_at < 0) return false;
-    // chats that start together (an agent's helpers) read their opening once: the row furthest in, else the first
-    for (const Row& o : rows_) {
-        if (&o == &r || !o.used || o.cancel || o.hold.waiting || o.phase != Phase::reading || o.root_at != r.root_at) continue;
-        if (o.rec->fed.empty() && &o > &r) continue;
-        if (std::equal(pr.begin(), pr.begin() + r.root_at, o.req.prompt.begin())) return true;
-    }
-    return false;
+    return coming();
 }
 
 bool HostLoop::read_ready(Row& r, bool& worked) {

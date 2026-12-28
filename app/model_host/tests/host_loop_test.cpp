@@ -2304,6 +2304,34 @@ void lone_read_case(bool device) {
     }
 }
 
+// Chats that come together with the same text and no system message: it is read once, whatever each asks after it.
+void shared_text_case(bool device) {
+    g_seat = device ? "device seat, one text for three chats" : "host seat, one text for three chats";
+    for (const int late : {0, 2}) {   // the others come at once, or while the first is being read
+        LanedModel::next_together = 4;
+        Rig r(device, 4, 0, 8, 64, "", 100, -1, toy::kContext, nullptr, 64,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1, hc.read_alone_over = 100; }, 2);
+        LanedModel::next_together = 1;
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = m.yields = true;
+        const std::vector<int32_t> text = prompt_of(1, 600);
+        std::vector<int32_t> p[4];
+        for (int i = 0; i < 3; ++i) {
+            p[i] = text;
+            const std::vector<int32_t> own = prompt_of(5 + i, 40);
+            p[i].insert(p[i].end(), own.begin(), own.end());
+        }
+        p[3] = prompt_of(9, 300);   // (another text)
+        r.submit(0, p[0], 6);
+        for (int i = 0; i < late; ++i) r.loop->step();
+        for (int i = 1; i < 4; ++i) r.submit(i, p[i], 6);
+        r.run();
+        for (int i = 0; i < 4; ++i) CHECK(r.ev.s[i].toks == toy::toy_greedy(p[i], 6));
+        CHECK(m.wrong == 0 && r.store->stats().roots == 1 && r.store->stats().root_uses == 2);
+        CHECK(r.loop->stats().prefill_tokens < 600 + 4 * 45 + 300);
+    }
+}
+
 // A read that is the only work goes on in one long call; with another chat about, the calls are short ones.
 void lone_call_case(bool device) {
     g_seat = device ? "device seat, a lone read's call" : "host seat, a lone read's call";
@@ -3261,9 +3289,11 @@ int main() {
     quit_beside_read_case(true);
     watchdog_rule_case();
     lone_read_case(false);
+    shared_text_case(false);
     lone_call_case(false);
     lone_points_case();
     lone_read_case(true);
+    shared_text_case(true);
     lone_call_case(true);
     quiet_memory_case(false);
     quiet_memory_case(true);

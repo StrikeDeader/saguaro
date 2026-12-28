@@ -346,6 +346,7 @@ private:
     double hold_due() const;      // seconds to the next held row's retry (< 0: none)
     bool any_row() const;
     bool open_with_root(Row& r);   // at position 0: a kept root copied in; true: another row reads it now, wait
+    void share_opening(Row& r);      // a new chat's text that another one is reading now: read once
     bool decoding() const;
     int64_t read_chunk() const;
     bool lone_read(const Row& r) const;   // r's read is all there is to do
