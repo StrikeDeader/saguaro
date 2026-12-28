@@ -248,6 +248,25 @@ struct LanedModel final : sm::Model {
         p.st = m->prefill(p.row, p.chunk, *p.ctx);
         return true;
     }
+    // `behind`: what a step leaves in the fixed parts stands there only after settle(), or at the chat's next call
+    bool behind = false;
+    int settled_late = 0;
+    struct Late { void* at; std::vector<uint8_t> bytes; };
+    std::map<uint64_t, std::vector<Late>> late;
+    void hold_back(const sm::SeqView& r) {
+        std::vector<Late>& v = late[r.conv];
+        for (const size_t i : {(size_t) 1, (size_t) 2}) {   // ("acc", "win")
+            const sm::PartRegion& p = r.kv.parts[i].vram.base ? r.kv.parts[i].vram : r.kv.parts[i].host;
+            v.push_back({p.base, {(const uint8_t*) p.base, (const uint8_t*) p.base + p.bytes}});
+            std::memset(p.base, 0xA5, p.bytes);
+        }
+    }
+    void settle(uint64_t conv) override {
+        const auto it = late.find(conv);
+        if (it == late.end()) return;
+        for (const Late& x : it->second) std::memcpy(x.at, x.bytes.data(), x.bytes.size());
+        late.erase(it), ++settled_late;
+    }
     LanedModel(std::unique_ptr<sm::Model> inner, int lanes) : m(std::move(inner)), n(lanes) {}
     bool busy(uint64_t conv) const {
         for (const auto& [l, u] : under)
@@ -282,6 +301,7 @@ struct LanedModel final : sm::Model {
     sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
         wrong += busy(r.conv) || reading;
         if (sm::Status s = refused(r); !s.ok) return s;
+        settle(r.conv);
         if (piece > 0 && x.card_at) return pieces(r, c, x);
         return m->prefill(r, c, x);
     }
@@ -318,7 +338,10 @@ struct LanedModel final : sm::Model {
         order.pop_front();
         if (++finished == fail_at) return sm::Status::fail("this step fails");
         sm::HandleSet hs;
-        return m->decode({{u.rows, (size_t) u.shape.rows}, {u.tokens, (size_t) (u.shape.rows * u.shape.width)}, u.shape, {}, hs}, *u.out);
+        for (int i = 0; i < u.shape.rows; ++i) settle(u.rows[i].conv);
+        const sm::Status s = m->decode({{u.rows, (size_t) u.shape.rows}, {u.tokens, (size_t) (u.shape.rows * u.shape.width)}, u.shape, {}, hs}, *u.out);
+        for (int i = 0; behind && s.ok && i < u.shape.rows; ++i) hold_back(u.rows[i]);
+        return s;
     }
 };
 
@@ -535,7 +558,7 @@ void memory_cases(bool device) {
             const int draft = how & 1 ? 3 : 0, lanes = how & 2 ? 2 : 1;
             Rig r(device, 3, draft, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,
                   [](conv::StoreConfig&, sched::HostConfig& hc) { hc.stuck_ms = 20000; }, lanes);
-            if (lanes > 1) static_cast<LanedModel&>(*r.model).slow = true;
+            if (lanes > 1) static_cast<LanedModel&>(*r.model).slow = static_cast<LanedModel&>(*r.model).behind = true;
             r.mem->cap = r.mem->card + one + one / 2;
             const std::vector<int32_t> p[3] = {p1, p2, p3};
             for (int s = 0; s < n; ++s) r.submit(s, p[s], 300);
@@ -544,8 +567,23 @@ void memory_cases(bool device) {
                 CHECK(r.ev.s[s].finish == "length" && r.ev.s[s].error.empty() && r.ev.s[s].toks == toy::toy_greedy(p[s], 300));
             CHECK(r.loop->stats().held > 0 && r.loop->stats().paused > 0 && r.loop->stats().memory_ends == 0);
             CHECK(r.ev.s[n - 1].held);
-            if (lanes > 1) CHECK(static_cast<LanedModel&>(*r.model).wrong == 0 && static_cast<LanedModel&>(*r.model).most == 2);
+            if (lanes > 1) CHECK(static_cast<LanedModel&>(*r.model).wrong == 0 && static_cast<LanedModel&>(*r.model).most == 2 &&
+                                 static_cast<LanedModel&>(*r.model).settled_late > 0);
         }
+    }
+    for (const int n : {2, 3}) {   // the model finds no room for any step (no chat's cells move): the newest pauses, and what its last step left goes with it
+        Rig r(device, 3, 3, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.stuck_ms = 20000; }, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.behind = true;
+        const std::vector<int32_t> p[3] = {p1, p2, p3};
+        for (int s = 0; s < n; ++s) r.submit(s, p[s], 300);
+        const auto out = [&] { bool all = true; for (int s = 0; s < n; ++s) all &= r.ev.s[s].toks.size() >= 40; return all; };
+        for (int i = 0; i < 4000 && !out(); ++i) r.loop->step();
+        m.no_room = [&](const sm::SeqView&) { return r.loop->stats().paused == 0; };
+        r.run();
+        for (int s = 0; s < n; ++s) CHECK(r.ev.s[s].finish == "length" && r.ev.s[s].error.empty() && r.ev.s[s].toks == toy::toy_greedy(p[s], 300));
+        CHECK(r.loop->stats().paused > 0 && r.loop->stats().memory_ends == 0 && m.wrong == 0);
     }
     {   // a new chat finds no room beside a running one: it waits for it, never an error
         Rig r(device, 2, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,

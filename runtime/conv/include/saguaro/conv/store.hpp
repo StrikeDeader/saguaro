@@ -372,7 +372,7 @@ public:
     // Non-finite logits in one chat (QFN #879): nothing that may hold the poison is continued - every idle conversation
     // and shared opening leaves memory (for its clean file, or for good), one at work when its reply ends.
     void drop_unsafe();
-    // Called with a record's id before the memory of a chat that decodes is moved (Model::settle).
+    // Called with a record's id before a chat's memory is moved or parked (Model::settle).
     std::function<void(uint64_t)> before_move;
     // Its memory (quiet_memory.hpp): the loop says when a step or a read is under way, and lands them for a need.
     mem::QuietMemory& memory() { return mem_; }

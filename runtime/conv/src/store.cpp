@@ -1587,6 +1587,7 @@ void Store::restart(Record& r) {
 
 bool Store::park(Record& r, std::string& err) {
     if (r.tier != Tier::device) return true;
+    if (before_move) before_move(r.id);   // (an answer that pauses: its last step may still be writing)
     claim(r);
     const auto t0 = std::chrono::steady_clock::now();
     // a windowed part's host tier stays where it is (F8: already in RAM - a 1M conversation's is tens of GB): only
