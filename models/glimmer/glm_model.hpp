@@ -32,6 +32,7 @@
 
 #include "glm_spec.hpp"
 
+#include <atomic>
 #include <memory>
 #include <span>
 #include <vector>
@@ -59,6 +60,7 @@ public:
     saguaro::model::Status read_begin(const saguaro::model::SeqView& row, std::span<const int32_t> chunk,
                                       saguaro::model::ReadCtx& ctx) override;
     bool read_landed() override;
+    int64_t progress() const override;
     saguaro::model::Status read_finish() override;
     saguaro::model::Status decode(const saguaro::model::Step& step, saguaro::model::StepOut& out) override;
     // A lane a stage (the stage route): begin() enqueues the step on every stage's cards, finish() waits for its head.
@@ -70,10 +72,14 @@ public:
     saguaro::model::Status finish(int lane) override;
     saguaro::model::spec::ModelDrafter* drafter() override;
     int read_chunk() const override;
+    void set_stop_flag(const std::atomic<bool>* flag) override;
     uint64_t give_way(int dev, uint64_t bytes) override;
     uint64_t take_back(int dev, uint64_t bytes) override;
     /// The steps of this process whose recorded route failed, so that the direct walk ran them: right answers, slowly.
     static int64_t fallen_steps();
+    // The family's vision tower (gl-pictures-141 step 1): GlimmerTower over the external vision program
+    // (glm_tower.hpp), loaded at bind when the config names an mmproj; null otherwise (the vision fact off).
+    vision::Tower* tower() override;
 
     // The family's declaration over the bound pack and placement (the empty spec before a successful bind):
     // the parts per member (describe_placed), the scratch the model carves from a step's ScratchView.

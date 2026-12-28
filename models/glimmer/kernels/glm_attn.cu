@@ -373,6 +373,11 @@ void merge_launch(const float* partials, float* out, const GlmAttnShapes& s, int
 }
 }  // namespace
 
+void glm_merge_partials(const float* partials, float* out, const GlmAttnShapes& shapes, int64_t splits, void* stream) {
+    if (splits < 1 || splits > maya::kernels::kGlmMaxSplits) throw std::invalid_argument("glm_merge_partials: splits");
+    merge_launch(partials, out, shapes, splits, stream);
+}
+
 void glm_rope_step(float* x, const int64_t* pos, int64_t rows, int64_t heads, int64_t head_dim, float rope_base,
                    void* stream) {
     if (rows <= 0) return;

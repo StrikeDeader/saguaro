@@ -32,13 +32,14 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
+#include "mm3_kv_fmt.hpp"   // (kSwigluAlpha)
+
 namespace maya::mm3::exl3 {
 
 /// The weight type the engine's MvJob / WSlot carry for EXL3: their weight pointer is a (host) const Mat*.
 constexpr int kTypeEXL3 = 200;
 
 /// MiniMax-M3.1-Flash's swiglu_alpha (its config's; the engine refuses another).
-constexpr float kSwigluAlpha = 1.702f;
 
 /// One EXL3 matrix, or a column range of one (a view: trellis/svh advanced to its first column, ld the row stride).
 struct Mat {

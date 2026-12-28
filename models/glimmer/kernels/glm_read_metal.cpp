@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 
 namespace glimmer::kernels {
@@ -23,11 +25,28 @@ constexpr int64_t kHeads = 16, kHd = 128, kXtBlock = 64;
 
 // the MSL structs' layouts
 struct AppendArgs { const float* k; const float* v; GlmReadDst d; int64_t pos0; uint32_t rows, n_kv, hd; };
-struct AttnArgs { GlmReadKv kv; const float* q; float* out; int64_t pos0, window; uint32_t m, n_heads, n_kv; float scale; };
+struct AttnArgs { GlmReadKv kv; const float* q; float* out; int64_t pos0, window; uint32_t m, n_heads, n_kv; float scale; float* state; int64_t from, to; };
 struct DecodeArgs { const maya::kernels::GlmKvView* views; const float* q; float* partials; uint32_t rows, n_heads, n_kv, splits; float scale; };
 struct PrepArgs { const void* xq; void* xt; uint32_t blocks; };
 struct MmArgs { const void* w; const void* xt; float* y; uint64_t wrow, xrow; uint32_t n_in, n_out, rows; };
 static_assert(sizeof(GlmReadDst) == 72 && sizeof(GlmReadKv) == 104);
+
+constexpr int64_t kSliceKeys = 512;   // a slice's keys at least
+
+/// A stream's room for the rows' max and sums between two slices (8 floats a row and head); streams are few and stay.
+float* slice_state(void* stream, int64_t rows) {
+    struct Room { float* p = nullptr; int64_t rows = 0; };
+    static std::mutex mu;
+    static std::map<void*, Room> rooms;
+    std::lock_guard lk(mu);
+    Room& r = rooms[stream];
+    if (r.rows < rows) {   // (a smaller one may still be in use: it is left)
+        void* p = nullptr;
+        mt::check("glm_read_attn: state", mt::gpu::malloc_device(&p, (size_t) rows * 8 * sizeof(float)));
+        r = {(float*) p, rows};
+    }
+    return r.p;
+}
 }  // namespace
 
 bool glm_read_supported(int64_t gqa, int64_t head_dim, int fmt_ring, int fmt_global) {
@@ -45,12 +64,31 @@ void glm_read_append(const float* k, const float* v, const GlmReadDst& dst, int6
 void glm_read_attn(const GlmReadKv& kv, const float* q, float* out, int64_t pos0, int64_t m, int64_t n_heads, int64_t n_kv,
                    int64_t head_dim, int64_t window, void* stream) {
     if (n_heads != n_kv * kHeads || head_dim != kHd) throw std::invalid_argument("glm_read_attn: 16 heads of 128");
-    const AttnArgs a{kv, q, out, pos0, window, (uint32_t) m, (uint32_t) n_heads, (uint32_t) n_kv, (float) (1.0 / std::sqrt((double) head_dim))};
-    mt::launch("glm_read", kReadSource, kv.fmt == kGlmKvInt4G32 ? "read_attn_int4" : "read_attn_f16", a,
-               {(uint32_t) ((m + 7) / 8), (uint32_t) (2 * n_kv)}, 256, stream);
+    AttnArgs a{kv, q, out, pos0, window, (uint32_t) m, (uint32_t) n_heads, (uint32_t) n_kv, (float) (1.0 / std::sqrt((double) head_dim)), nullptr, 0, kv.len};
+    const auto go = [&] {
+        mt::launch("glm_read", kReadSource, kv.fmt == kGlmKvInt4G32 ? "read_attn_int4" : "read_attn_f16", a,
+                   {(uint32_t) ((m + 7) / 8), (uint32_t) (2 * n_kv)}, 256, stream);
+    };
+    const auto st = (mt::gpu::Stream) stream;
+    if (window > 0 || kv.len <= 4 * kSliceKeys) go();
+    else {   // every earlier position is read: slices of keys, a command buffer each, the same bits at any cut
+        const double rows = (double) ((m + 7) / 8 * 8 * n_kv);
+        a.state = slice_state(stream, std::max<int64_t>(m, 256) * n_heads);
+        mt::check("glm_read_attn", mt::gpu::metal::submit(st));
+        for (a.from = 0; a.from < kv.len; a.from = a.to) {
+            const int64_t keys = std::max(kSliceKeys, (int64_t) (mt::gpu::metal::units_per_buffer(st) / rows) / 32 * 32);
+            a.to = kv.len - a.from <= keys + keys / 4 ? kv.len : a.from + keys;
+            go();
+            mt::check("glm_read_attn", mt::gpu::metal::submit(st, rows * (double) (a.to - a.from)));
+        }
+    }
     mt::sync("glm_read_attn", stream);
 }
 
+bool glm_read_split_supported(int, int) { return false; }
+void glm_read_attn_split(const GlmReadKv&, const float*, float*, float*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_attn_split: no Metal form");
+}
 void glm_read_swiglu(const float* gate, const float* up, void* xq, int64_t n, int64_t rows, void* stream) {
     if (n % 32 != 0) throw std::invalid_argument("glm_read_swiglu: whole blocks of 32");
     maya::kernels::swiglu(gate, up, nullptr, xq, n, rows, stream);

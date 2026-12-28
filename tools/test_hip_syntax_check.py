@@ -88,6 +88,18 @@ class ScanTests(Fixture):
         # (the HIP build never configures it: its missing link is not the HIP build's defect)
         self.assertNotIn(("cuda_only", "src/bad.cpp"), self.scan())
 
+    def test_a_host_guarded_target_is_out_of_scope(self):
+        # (saguaro_qfn_host's shape: guarded on SAGUARO_QFN_HOST, which the scan takes as off; the
+        #  compile check builds it - its runtime link is indirect through ${_qfn_program_libs}, which the scan
+        #  cannot see through, so the guard has to decide it out of scope rather than over-scan it)
+        qfn = self.root / "engines" / "qfn"
+        (qfn / "CMakeLists.txt").write_text(
+            FIXTURE_CMAKE + "\nif(SAGUARO_QFN_HOST)\n  add_library(host_bad STATIC src/bad.cpp)\n"
+            "  target_link_libraries(host_bad PUBLIC ${_qfn_program_libs})\nendif()\n",
+            encoding="utf-8")
+        self.assertNotIn(("host_bad", "src/bad.cpp"), self.scan())
+        self.assertIn(("reach_bad", "src/bad.cpp"), self.scan())   # (the unguarded defect still flags)
+
     def test_executables_are_not_scanned(self):
         # (the plan's wording is the engine's libraries; the sweep compiles every configured entry, executables included)
         self.assertNotIn(("reach_exe", "src/bad.cpp"), self.scan())
@@ -154,6 +166,7 @@ class GuardReaderTests(unittest.TestCase):
         k = H.HIP_CONFIG
         self.assertIs(H._eval("SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP", k), True)
         self.assertIs(H._eval("SAGUARO_ENABLE_CUDA", k), False)
+        self.assertIs(H._eval("SAGUARO_QFN_HOST", k), False)   # (for the static scan; the compile check builds the host library)
         self.assertIs(H._eval("NOT SAGUARO_ENABLE_CUDA", k), True)
         self.assertIs(H._eval("SAGUARO_ENABLE_CUDA AND SAGUARO_ENABLE_HIP", k), False)
         self.assertIsNone(H._eval("_saguaro_kq_dso", k))            # (an unknown variable: undecided)
@@ -203,7 +216,8 @@ class ConfigureShapeTests(unittest.TestCase):
         info = {"clang": Path("/rocm/llvm/bin/clang++"), "prefix": ["/rocm", "/work/cmake-prefix"],
                 "detect_root": "/work/rocm-root"}
         args = H.configure_args(Path("/work/configure"), Path("/rocm"), Path("/ggml"), "gfx1201", info)
-        for want in ["-DMAYA_ENABLE_HIP=ON", "-DSAGUARO_QFN=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1201",
+        for want in ["-DMAYA_ENABLE_HIP=ON", "-DSAGUARO_QFN=ON", "-DSAGUARO_QFN_HOST=ON",
+                     "-DCMAKE_HIP_ARCHITECTURES=gfx1201",
                      f"-DCMAKE_HIP_COMPILER={Path('/rocm/llvm/bin/clang++')}",
                      "-DCMAKE_HIP_COMPILER_ROCM_ROOT=/work/rocm-root",
                      "-DCMAKE_PREFIX_PATH=/rocm;/work/cmake-prefix",

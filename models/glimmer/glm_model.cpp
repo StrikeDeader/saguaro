@@ -29,6 +29,7 @@
 
 #include "glm_graphs.hpp"
 #include "glm_mem.hpp"
+#include "glm_work.hpp"
 #include "glm_spec.hpp"
 #include "glm_stage_gate.hpp"
 
@@ -41,12 +42,14 @@
 #include "glimmer/kernels/glm_tp_comm.hpp"
 #include "glimmer/kernels/head.hpp"
 #include "glimmer/loader/gguf_loader.hpp"
+#include "glimmer/vision/glm_tower.hpp"
 #include "saguaro/kernels/glimmer_linear.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -68,6 +71,7 @@ namespace saguaro::model::glimmer {
 namespace gk = ::glimmer::kernels;
 namespace gl = ::glimmer::loader;
 namespace gm = ::glimmer::model;
+namespace gv = ::glimmer::vision;
 namespace mk = maya::kernels;
 namespace sm = saguaro::model;
 namespace gg = saguaro::model::glimmer::graphs;
@@ -110,164 +114,6 @@ size_t tensor_bytes(const maya::TensorInfo& t) {
     return (size_t) (t.elements() / (uint64_t) elems) * (size_t) bytes;
 }
 
-// A growable device buffer (host memory on the CPU backend) on the CURRENT card (the caller sets it).
-struct DevBuf {
-    void* p = nullptr;
-    size_t bytes = 0;
-    void ensure(size_t want) {
-        if (want <= bytes) return;
-        gm::dev_free(p);
-        p = nullptr;
-        bytes = 0;
-        p = gm::dev_alloc(want);
-        bytes = want;
-    }
-    ~DevBuf() { gm::dev_free(p); }
-    float* f() const { return (float*) p; }
-};
-
-// ---- the step workspace: one member's device buffers, owned or carved from a ScratchView ---------------
-
-enum Buf : int {
-    B_X, B_X2, B_CUR, B_Y, B_RES, B_PRE, B_DOWN,       // E
-    B_Q, B_GATE, B_AOUT, B_GATED, B_QN,                 // qdim (the member's Q heads)
-    B_KN, B_KK, B_VV,                                   // kdim (the member's K/V heads)
-    B_UP, B_GT, B_ACT,                                  // f_n (the card's FFN rows)
-    B_PART, B_TAPS,
-    B_XQ, B_PREQ, B_GATEDQ, B_ACTQ, B_HQ,               // q8_1 forms (quantised path)
-    B_VIEWS, B_PLAN,
-    B_CPUP,                                             // the CPU slice's partial down, on the card
-    B_HWIN,                                             // the head's vocab shard before its window copy
-    B_HAND,                                             // the stage hand-off's fused payload (x then cur)
-    kNBuf
-};
-
-struct Dims {
-    int64_t E = 0, hd = 0, heads = 0, kv_n = 0, qdim = 0, kdim = 0, f_n = 0, n_taps = 0, v_n = 0, ff = 0;
-    bool quant = false, cpu = false, hwin = false, handoff = false;
-};
-
-size_t buf_bytes(int b, const Dims& d, int64_t m) {
-    const size_t M = (size_t) m;
-    auto f = [&](int64_t per) { return M * (size_t) per * sizeof(float); };
-    switch (b) {
-        case B_X: case B_X2: case B_CUR: case B_Y: case B_RES: case B_PRE: case B_DOWN: return f(d.E);
-        case B_Q: case B_GATE: case B_AOUT: case B_GATED: case B_QN: return f(d.qdim);
-        case B_KN: case B_KK: case B_VV: return f(d.kdim);
-        case B_UP: case B_GT: case B_ACT: return f(std::max<int64_t>(d.f_n, 1));
-        case B_PART:
-            return (size_t) mk::glimmer_attn_partials_elems(m, d.kv_n, mk::kGlmMaxSplits, d.heads / d.kv_n, d.hd) *
-                   sizeof(float);
-        case B_TAPS: return d.n_taps ? f(d.n_taps * d.E) : 0;
-        case B_XQ: case B_PREQ: case B_HQ: return d.quant ? mk::q8_1_bytes(d.E, m) : 0;
-        case B_GATEDQ: return d.quant ? mk::q8_1_bytes(d.qdim, m) : 0;
-        case B_ACTQ: return d.quant && d.f_n > 0 ? mk::q8_1_bytes(d.f_n, m) : 0;
-        case B_VIEWS: return M * (size_t) d.kv_n * sizeof(mk::GlmKvView);
-        case B_PLAN: return M * sizeof(gk::GlmAppendPlan);
-        case B_CPUP: return d.cpu ? f(d.E) : 0;
-        case B_HWIN: return d.hwin ? f(d.v_n) : 0;
-        case B_HAND: return d.handoff ? 2 * f(d.E) : 0;   // the hand-off's fused payload: x then cur
-    }
-    return 0;
-}
-
-constexpr size_t kAlign = 256;
-size_t align_up(size_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
-
-size_t carve_bytes(const Dims& d, int64_t m) {
-    size_t t = 0;
-    for (int b = 0; b < kNBuf; ++b) t += align_up(buf_bytes(b, d, m));
-    return t;
-}
-
-// A step's host-made inputs of one member at m slots, in one block: [pos] then, a layer, [plan][views].
-struct StagedAt {
-    size_t plan0, layer, views;
-    StagedAt(const Dims& d, int64_t m)
-        : plan0(align_up((size_t) m * sizeof(int64_t))),
-          layer(align_up((size_t) m * sizeof(gk::GlmAppendPlan)) + align_up((size_t) (m * d.kv_n) * sizeof(mk::GlmKvView))),
-          views(align_up((size_t) m * sizeof(gk::GlmAppendPlan))) {}
-    int64_t* pos(void* b) const { return (int64_t*) b; }
-    gk::GlmAppendPlan* plan(void* b, int64_t k) const { return (gk::GlmAppendPlan*) ((char*) b + plan0 + (size_t) k * layer); }
-    mk::GlmKvView* view(void* b, int64_t k) const { return (mk::GlmKvView*) ((char*) plan(b, k) + views); }
-};
-size_t staged_bytes(const Dims& d, int64_t layers, int64_t m) {
-    const StagedAt at(d, m);
-    return at.plan0 + (size_t) layers * at.layer;
-}
-
-struct Work {
-    Dims d;
-    int dev = 0;
-    int64_t cap = 0;           // the owned buffers' slots
-    DevBuf own[kNBuf];
-    void* p[kNBuf] = {};
-    int xin = B_X;             // the residual's current buffer (B_X or B_X2)
-    int64_t* pos = nullptr;    // pinned: the attention kernels read it on both sides
-    int64_t pos_cap = 0;
-    std::vector<mk::GlmKvView> views_host;
-    std::vector<gk::GlmAppendPlan> plan_host;
-    std::vector<gk::GlmRingStore> rings;
-    std::vector<gk::GlmGlobalStore> globals;
-    // the CPU slice's host staging
-    std::vector<float> h_pre, h_part, h_act;
-    std::vector<uint8_t> h_preq, h_actq;
-    // the stage route: the step's positions, append plans and views on the card (StagedAt), filled before a stage's launch
-    bool staged = false;
-    int64_t layers = 1;        // the member's layers, set before the first grow
-    DevBuf step_in;
-
-    ~Work() {
-        gm::pinned_free(pos);
-    }
-    float* f(int b) const { return (float*) p[b]; }
-
-    void host(int64_t m) {
-        if (m > pos_cap) {
-            gm::pinned_free(pos);
-            pos = nullptr;
-            pos = (int64_t*) gm::pinned_alloc((size_t) m * sizeof(int64_t));
-            pos_cap = m;
-        }
-        views_host.resize((size_t) m * (size_t) d.kv_n);
-        plan_host.resize((size_t) m);
-        rings.resize((size_t) m);
-        globals.resize((size_t) m);
-        if (d.cpu) {
-            h_pre.resize((size_t) m * (size_t) d.E);
-            h_part.resize((size_t) m * (size_t) d.E);
-            h_act.resize((size_t) m * (size_t) d.ff);
-            if (d.quant) {
-                h_preq.resize(mk::q8_1_bytes(d.E, m));
-                h_actq.resize(mk::q8_1_bytes(d.ff, m));   // the share's act (rows x share), share < n_ff
-            }
-        }
-    }
-    // The owned buffers at m slots (the current card set by the caller).
-    void owned(int64_t m) {
-        if (m > cap) {
-            for (int b = 0; b < kNBuf; ++b) own[b].ensure(std::max<size_t>(buf_bytes(b, d, m), 1));
-            if (staged) step_in.ensure(staged_bytes(d, layers, m));
-            cap = m;
-        }
-        for (int b = 0; b < kNBuf; ++b) p[b] = own[b].p;
-        host(m);
-    }
-    // The buffers carved from a ScratchView (the runtime's step scratch) - no allocation.
-    void carve(void* base, int64_t m) {
-        char* at = (char*) base;
-        for (int b = 0; b < kNBuf; ++b) {
-            p[b] = at;
-            at += align_up(buf_bytes(b, d, m));
-        }
-        host(m);
-    }
-    size_t owned_bytes() const {
-        size_t t = 0;
-        for (const DevBuf& b : own) t += b.bytes;
-        return t;
-    }
-};
 
 // The FFN matrices a short card keeps in pinned host memory, brought over ahead of their use: a pass meets them in one
 // fixed order, so a stream of its own always copies the next ones round into kHostSlots places on the card while the
@@ -339,7 +185,7 @@ struct HostRing {
 
 // One lane of the wide read on one member: a stream, its buffers and events (read_wide).
 struct ReadLane {
-    enum { X, X2, CUR, RES, PRE, Y, DOWN, RECV, Q, GATE, QN, AOUT, GATED, KK, VV, KN, SIDEK, SIDEV, UP, GT, XQ, XT, N };
+    enum { X, X2, CUR, RES, PRE, Y, DOWN, RECV, Q, GATE, QN, AOUT, GATED, KK, VV, KN, SIDEK, SIDEV, UP, GT, XQ, XT, PART, N };
     DevBuf b[N];
     void* stream = nullptr;
     float* out[2] = {};        // pinned: this member's partial of a layer's two sums, for its peers.  A peer has read
@@ -358,7 +204,7 @@ struct ReadLane {
     }
 };
 // Each of its buffers' bytes for passes of m rows (0: not used here).
-std::array<size_t, ReadLane::N> read_lane_bytes(const Dims& d, int tp, int64_t m) {
+std::array<size_t, ReadLane::N> read_lane_bytes(const Dims& d, int tp, int64_t m, bool split) {
     using R = ReadLane;
     const size_t row = (size_t) m * sizeof(float);
     const int64_t wide = std::max({d.E, d.qdim, d.f_n});
@@ -370,6 +216,7 @@ std::array<size_t, ReadLane::N> read_lane_bytes(const Dims& d, int tp, int64_t m
     for (int i : {R::UP, R::GT}) b[i] = row * (size_t) d.f_n;
     b[R::XQ] = mk::q8_1_bytes(wide, m);
     b[R::XT] = gk::glm_read_mm_bytes(wide, m);
+    if (split) b[R::PART] = gk::glm_split_bytes(m, d.kv_n, d.heads / std::max<int64_t>(1, d.kv_n), d.qdim / d.heads);
     return b;
 }
 // ... and what a pass keeps past its lane, a slot a pass.
@@ -385,6 +232,48 @@ struct ReadSlot {
         }
     }
 };
+
+// GLM_READ_RING_COPY=1: a local layer's chunk records move from the side buffer into the ring by
+// copying the quantised records (glm_ring_copy_segments), not by quantising the f32 K/V a second time
+// (read_attention).  The bytes are the append's either way - the quantiser is deterministic - so the
+// answers do not change; unset or any other value keeps the second append.
+bool ring_copy_switch() {
+    static const bool on = [] {
+        const char* v = std::getenv("GLM_READ_RING_COPY");
+        const bool set = v != nullptr && v[0] == '1';
+        if (set)
+            std::fprintf(stderr, "glimmer: GLM_READ_RING_COPY on: the wide read copies a local layer's quantised "
+                                 "side records into the ring instead of quantising them twice\n");
+        return set;
+    }();
+    return on;
+}
+
+// GLM_READ_SPLIT=1: the wide read's global layers cut their keys into ranges that fill the card and share a staged tile among
+// 16 positions (glm_read_split.cuh; cards of compute capability 7.5 on).  The answer is the same up to rounding; its
+// partials take 5 x 16 x 130 floats a row and K/V head in each lane.
+bool read_split_switch() {
+    static const bool on = [] {
+        const char* v = std::getenv("GLM_READ_SPLIT");
+        const bool set = v != nullptr && v[0] == '1';
+        if (set) std::fprintf(stderr, "glimmer: GLM_READ_SPLIT on: the wide read's global layers read their keys in ranges, where the card has it\n");
+        return set;
+    }();
+    return on;
+}
+
+// GLM_READ_TIMING=1: one timing line per read chunk (glm_read_chunk_timing_line), from read_end.
+// There was no timing switch for the read before this; unset or any other value prints nothing.
+bool read_timing_switch() {
+    static const bool on = [] {
+        const char* v = std::getenv("GLM_READ_TIMING");
+        const bool set = gk::glm_read_timing_on(v);
+        if (set)
+            std::fprintf(stderr, "glimmer: GLM_READ_TIMING on: one timing line per read chunk\n");
+        return set;
+    }();
+    return on;
+}
 
 // GLM_READ_WIDE=0 reads prompts on the walk, the wide read's reference; a number >= 16 sets its rows a pass (tests).
 std::atomic<int64_t> g_fallen_steps{0};   // GlimmerModel::fallen_steps
@@ -632,7 +521,10 @@ struct GlimmerModel::Impl {
         ReadLane rl[kReadLanes];
         ReadSlot rs;
         ~Member() {
-            gm::set_device(g.dev);   // the buffers below free on their own card
+            try {
+                gm::set_device(g.dev);   // the buffers below free on their own card
+            } catch (...) {              // (a card this process cannot see: described only, nothing is on it)
+            }
             comm.reset();
             gm::stream_destroy(stream);
             stream = nullptr;
@@ -643,10 +535,14 @@ struct GlimmerModel::Impl {
     const sm::ModelConfig cfg;
     const KvOverride kv_override;
     bool bound = false;
+    const std::atomic<bool>* stop_flag = nullptr;   // the host's (quit): checked between the plain read's walks
     bool have_placement = false;
     GlmPlacement placement;
     gl::Pack pack;
     sm::ModelSpec spec = empty_spec();
+    // (gl-pictures-141 step 1) the family's vision tower: GlimmerTower over the external vision program,
+    // loaded at bind when the config names an mmproj (null otherwise - the vision fact off)
+    std::unique_ptr<gv::GlimmerTower> vision_tower;
 
     // the geometry
     int64_t E = 0, V = 0, FF = 0, n_layer = 0, n_head = 0, n_kv = 0, hd = 0;
@@ -854,6 +750,7 @@ struct GlimmerModel::Impl {
     } read_host;
     int64_t read_rows = 0;
     int read_lanes = kReadLanes, read_slots = kReadSlots;
+    bool ring_copy_ = false;   // GLM_READ_RING_COPY: side records copied into the ring, not re-quantised
 
     // the step's host staging
     std::vector<float> x_host;
@@ -1439,7 +1336,7 @@ struct GlimmerModel::Impl {
             if (!wide) continue;
             std::vector<size_t> read;
             for (int l = 0; l < read_lanes; ++l)
-                for (const size_t b : read_lane_bytes(mb.w.d, st.tp, m))
+                for (const size_t b : read_lane_bytes(mb.w.d, st.tp, m, reads_split(mb)))
                     if (b) read.push_back(b);
             if (drafter_here) read.push_back((size_t) read_slots * pass * (size_t) n_taps);
             o.read = sum(read, o.work);
@@ -1457,6 +1354,20 @@ struct GlimmerModel::Impl {
         const gl::Geometry& g = pack.geo;
         set_geometry();
         const bool with_drafter = pack.has_drafter && cfg.drafter;
+
+        // (gl-pictures-141 step 1) the family's vision tower, by name (cfg.mmproj - the catalog's pin, and
+        // cfg.vision_exe - the vision program's path; NemoChonk's pattern, nc_model.cpp:309).  Absent: the
+        // family serves no pictures and the spec's vision fact is off.  A file that is there but not a
+        // readable program or mmproj refuses the bind by name (the tower's constructor throws; bind() turns
+        // it into the Status).  Nothing is started here (Q9: nothing resident at load - the program starts
+        // at the first encode, glm_tower.hpp).
+        if (!cfg.mmproj.empty()) {
+            gv::GlimmerTower::Config vc;
+            vc.mmproj = cfg.mmproj;
+            vc.exe = cfg.vision_exe;
+            vc.n_embd = (uint64_t) E;
+            vision_tower = std::make_unique<gv::GlimmerTower>(vc);
+        }
 
         // the placement: the caller's, or exec's plan, or the config's device set as describe() placed it
         // (place_config: one card for one device)
@@ -1584,6 +1495,13 @@ struct GlimmerModel::Impl {
         return true;
     }
 
+    // The card's global layers read in ranges (GLM_READ_SPLIT).
+    bool reads_split(const Member& mb) const {
+        if (!read_split_switch()) return false;
+        gm::set_device(mb.g.dev);
+        return gk::glm_read_split_supported(fmt.ring, fmt.global);
+    }
+
     // The wide read's buffers.  Allocated here, never on a read; a card or a host short of them reads on the walk.
     void build_read() {
         if (!reads_wide()) return;
@@ -1606,6 +1524,7 @@ struct GlimmerModel::Impl {
 
     void build_read_buffers() {
         using R = ReadLane;
+        ring_copy_ = ring_copy_switch();
         const int64_t m = read_rows_switch();
         for (auto& mp : members) {
             gm::set_device(mp->g.dev);
@@ -1614,7 +1533,7 @@ struct GlimmerModel::Impl {
             const size_t row = (size_t) m * sizeof(float);
             for (int l = 0; l < read_lanes; ++l) {
                 R& r = mp->rl[l];
-                const auto bytes = read_lane_bytes(d, st.tp, m);
+                const auto bytes = read_lane_bytes(d, st.tp, m, reads_split(*mp));
                 for (int i = 0; i < R::N; ++i) r.b[i].ensure(bytes[(size_t) i]);
                 r.stream = gm::stream_create();
                 for (void*& e : r.sent) e = gm::event_create(mp->g.dev);
@@ -1849,11 +1768,30 @@ struct GlimmerModel::Impl {
         gk::glm_tp_sum_f32(parts, 2, w.f(B_DOWN), m * E, nullptr);
     }
 
+    // A read's picture rows in place of the pad tokens' embeddings, for the m rows of x from absolute position pos0 (a pass
+    // may hold part of a picture).  Normed like a token's (embd_norm: the graph norms its input rows whatever they are).
+    void put_pictures(std::span<const sm::PictureRows> pics, int64_t pos0, int64_t m, float* x) const {
+        for (const sm::PictureRows& p : pics) {
+            if (p.n_embd != E)
+                throw std::runtime_error("glimmer: the picture rows are " + std::to_string(p.n_embd) +
+                                         "-wide, the model's embedding is " + std::to_string(E) + "-wide");
+            for (int64_t at = std::max<int64_t>(p.pos, pos0); at < std::min<int64_t>(p.pos + p.n, pos0 + m); ++at) {
+                const float* in = p.rows + (size_t) (at - p.pos) * (size_t) E;
+                float* out = x + (size_t) (at - pos0) * (size_t) E;
+                double sum = 0;
+                for (int64_t k = 0; k < E; ++k) sum += (double) in[k] * (double) in[k];
+                const float scale = (float) (1.0 / std::sqrt(sum / (double) E + (double) eps));
+                for (int64_t k = 0; k < E; ++k) out[k] = in[k] * scale;
+            }
+        }
+    }
+
     // ---- the walk over m slots: tokens (host) at pos with slot_parts set; the final norm in the last
     // stage's members' cur
 
-    void walk(const int32_t* tokens, int64_t m) {
+    void walk(const int32_t* tokens, int64_t m, std::span<const sm::PictureRows> pics = {}, int64_t pos0 = 0) {
         mk::embd_norm(type_embd, w_embd, tokens, eps, E, m, x_host.data(), nullptr);
+        put_pictures(pics, pos0, m, x_host.data());
         const size_t act = (size_t) m * (size_t) E * sizeof(float);
         for (int mi : placement.stages.front().members) {
             Member& mb = M(mi);
@@ -2345,11 +2283,14 @@ struct GlimmerModel::Impl {
     void ensure_lanes(int64_t m) {
         if (m <= lane_cap) return;
         wait_steps();
+        // Before any allocation below: grow() and step_logits.ensure() may throw after a buffer has
+        // re-based, and a prepared stage captures step_logits's base (run_segment's head) - a throw
+        // must leave every prepared stage stale, never replayed over a freed base.
+        ++ws_gen;
         grow(m);
         Member& head = M(placement.stages.back().members.front());
         gm::set_device(head.g.dev);
         step_logits.ensure((size_t) (m * V) * sizeof(float));
-        ++ws_gen;
         const size_t act = (size_t) (m * E) * sizeof(float), ns = placement.stages.size();
         std::vector<std::unique_ptr<StepLane>> made;
         for (int l = 0; l < lanes(); ++l) {
@@ -2512,11 +2453,11 @@ struct GlimmerModel::Impl {
         const int64_t stride = gk::glm_span_stride(mk::GlmAttnShapes{m, heads, kvn, hd}, local ? fmt.ring : fmt.global);
         const size_t k = (size_t) (il - mb.g.layer_begin);
         gk::GlmReadKv kv;
+        void *const sk = r.b[R::SIDEK].p, *const sv = r.b[R::SIDEV].p;
         if (follows) gm::event_wait(mb.g.dev, s, mb.rl[1 - lane].kv[k]);
         if (local) {
             gk::glm_rope_step(r.f(R::QN), pos, m, heads, hd, rope_base, s);
             gk::glm_rope_step(r.f(R::KN), pos, m, kvn, hd, rope_base, s);
-            void *const sk = r.b[R::SIDEK].p, *const sv = r.b[R::SIDEV].p;
             gk::glm_read_append(r.f(R::KN), r.f(R::VV), gk::glm_read_side_dst(sk, sv, pos0, stride, fmt.ring), pos0, m,
                                 kvn, hd, s);
             kv = gk::glm_read_ring_kv(r.ring, sk, sv, pos0, m, stride);
@@ -2525,9 +2466,31 @@ struct GlimmerModel::Impl {
                                 hd, s);
             kv = gk::glm_read_global_kv(r.global, pos0 + m, stride);
         }
-        gk::glm_read_attn(kv, r.f(R::QN), r.f(R::AOUT), pos0, m, heads, kvn, hd, local ? window : 0, s);
-        if (local)   // the ring last: the attention above read the positions these records overwrite
-            gk::glm_read_append(r.f(R::KN), r.f(R::VV), gk::glm_read_ring_dst(r.ring, stride), pos0, m, kvn, hd, s);
+        if (!local && r.b[R::PART].p)
+            gk::glm_read_attn_split(kv, r.f(R::QN), r.f(R::AOUT), r.f(R::PART), gk::glm_split_room(read_rows, kvn), pos0, m, heads, kvn, hd, s);
+        else
+            gk::glm_read_attn(kv, r.f(R::QN), r.f(R::AOUT), pos0, m, heads, kvn, hd, local ? window : 0, s);
+        if (local) {   // the ring last: the attention above read the positions these records overwrite
+            if (ring_copy_) {
+                // the side records are already in the ring's format: copy them, run by run, instead of
+                // quantising the f32 K/V a second time (same bytes either way)
+                gk::GlmRingCopySeg segs[2];
+                const int64_t nseg = gk::glm_ring_copy_segments(pos0, m, r.ring.capacity, segs);
+                if (nseg > 0) {
+                    int64_t src = 0;
+                    for (int64_t i = 0; i < nseg; ++i) {
+                        const size_t bytes = (size_t) (segs[i].count * stride);
+                        gm::d2d_async((char*) r.ring.k + (size_t) (segs[i].dst_slot * stride), (char*) sk + (size_t) (src * stride), bytes, s);
+                        gm::d2d_async((char*) r.ring.v + (size_t) (segs[i].dst_slot * stride), (char*) sv + (size_t) (src * stride), bytes, s);
+                        src += segs[i].count;
+                    }
+                } else {
+                    gk::glm_read_append(r.f(R::KN), r.f(R::VV), gk::glm_read_ring_dst(r.ring, stride), pos0, m, kvn, hd, s);
+                }
+            } else {
+                gk::glm_read_append(r.f(R::KN), r.f(R::VV), gk::glm_read_ring_dst(r.ring, stride), pos0, m, kvn, hd, s);
+            }
+        }
         gm::event_record(mb.g.dev, r.kv[k], s);
         mk::glimmer_out_gate(r.f(R::AOUT), r.f(R::GATE), nullptr, r.f(R::GATED), m * qd, s);
         mk::quantize_q8_1(r.f(R::GATED), xq, qd, m, s);
@@ -2679,7 +2642,9 @@ struct GlimmerModel::Impl {
             cv.wait(lk, [&] { return err || ready(); });
             if (err) throw Stopped{};
         }
+        std::atomic<int64_t>* said = nullptr;   // Model::progress()'s count
         void say(int64_t& what, int64_t v) {
+            said->fetch_add(1, std::memory_order_relaxed);
             {
                 std::lock_guard lk(mu);
                 what = v;
@@ -2708,6 +2673,7 @@ struct GlimmerModel::Impl {
         }
     };
     std::unique_ptr<Reading> reading;
+    std::atomic<int64_t> read_said{0};
     struct {
         int64_t reads = 0;
         double ms = 0;
@@ -2721,6 +2687,7 @@ struct GlimmerModel::Impl {
     void read_start(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& rc, double share) {
         workspace({}, kReadSub);   // the head stands on the owned buffers
         reading = std::make_unique<Reading>();
+        reading->said = &read_said;
         Reading& R = *reading;
         R.row = row, R.rc = &rc, R.share = share;
         R.chunk.assign(chunk.begin(), chunk.end());
@@ -2752,6 +2719,7 @@ struct GlimmerModel::Impl {
             const int64_t m = R.rows_of(i, read_rows), pos0 = R.row.pos + i * read_rows;
             if (si == 0) {
                 mk::embd_norm(type_embd, w_embd, R.chunk.data() + i * read_rows, eps, E, m, read_host.x[slot], nullptr);
+                put_pictures(R.rc->pictures, pos0, m, read_host.x[slot]);
                 for (int64_t c = 0; c < m; ++c) read_host.pos[slot][c] = pos0 + c;
             }
             const Turn turn{[&](int64_t il) { R.until([&] { return mine[(size_t) (il - st.layer_begin)] >= i - 1; }); },
@@ -2799,6 +2767,8 @@ struct GlimmerModel::Impl {
         read_pump(true);
         for (std::thread& t : reading->workers) t.join();
         const std::unique_ptr<Reading> R = std::move(reading);
+        if (read_timing_switch())
+            std::fprintf(stderr, "%s\n", gk::glm_read_chunk_timing_line(R->row.pos, R->n, R->passes, ms_since(R->t0)).c_str());
         if (R->share >= 0) {
             beside.ms += ms_since(R->t0), ++beside.reads;
             beside.held.resize(placement.stages.size());
@@ -2868,9 +2838,16 @@ struct GlimmerModel::Impl {
         for (int64_t t0 = 0; t0 < n; t0 += kReadSub) {
             const int64_t m = std::min<int64_t>(kReadSub, n - t0);
             for (int64_t s = 0; s < m; ++s) set_slots(s, row.pos + t0 + s, row.kv.parts.data());
-            walk(chunk.data() + t0, m);
+            // gl-pictures-141 step 2: the read's picture rows (absolute positions) for this walk's splice
+            walk(chunk.data() + t0, m, rc.pictures, row.pos + t0);
             feed_drafter({&row, 1}, m);
             if (t0 + m == n && rc.logits) head_into(m - 1, 1, const_cast<float*>(rc.logits->rows));
+            // (the walks done stand, their taps are with the drafter.  The wide read ends at its call's end: its passes
+            //  overlap across stages, and it has fed the drafter for the length it was asked for)
+            if (stop_flag && stop_flag->load() && t0 + m < n) {
+                sync_all();
+                return sm::Status{true, "", true, t0 + m};
+            }
         }
         sync_all();
         return {};
@@ -2945,6 +2922,8 @@ sm::Status GlimmerModel::read_begin(const sm::SeqView& row, std::span<const int3
     }
 }
 
+// (matrices in host memory: the narrow walk, which says nothing)
+int64_t GlimmerModel::progress() const { return p_->read_rows > 0 ? p_->read_said.load() : -1; }   // (every wide read says so, beside steps or not)
 bool GlimmerModel::read_landed() { return !p_->reading || p_->read_pump(false); }
 
 sm::Status GlimmerModel::read_finish() {
@@ -3005,6 +2984,8 @@ sm::spec::ModelDrafter* GlimmerModel::drafter() { return p_->drafter.get(); }
 
 int64_t GlimmerModel::fallen_steps() { return g_fallen_steps; }
 int GlimmerModel::read_chunk() const { return p_->read_rows > 0 ? 4096 : 0; }
+void GlimmerModel::set_stop_flag(const std::atomic<bool>* flag) { p_->stop_flag = flag; }
+vision::Tower* GlimmerModel::tower() { return p_->vision_tower.get(); }
 
 const sm::ModelSpec& GlimmerModel::spec() const { return p_->spec; }
 

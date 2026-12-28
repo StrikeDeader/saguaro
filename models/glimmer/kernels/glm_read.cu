@@ -3,6 +3,8 @@
 // build takes the attention from glm_read_rdna4.cuh and shares the rest.
 #include "glimmer/kernels/glm_read.hpp"
 
+#include "glimmer/kernels/glm_attn.hpp"
+
 #include "saguaro/kernels/mmvq_tc.hpp"
 #include "saguaro/kernels/rdna_device.hpp"
 #include "saguaro/kernels/rdna_wmma.hpp"
@@ -354,6 +356,7 @@ __global__ __launch_bounds__(32 * kBlockPos, 2) void decode_attn_kernel(const Gl
 #endif
 }
 #include "glm_read_fp32.cuh"
+#include "glm_read_split.cuh"
 #endif   // __HIPCC__
 
 /// A warp a 32-value block; native_mmvq's activation block (d, the code-free sum, 32 codes), quantize_q8_1's rule.
@@ -440,6 +443,36 @@ void glm_read_attn(const GlmReadKv& kv, const float* q, float* out, int64_t pos0
     else go.template operator()<false>();
     check("glm_read_attn");
 }
+
+#if defined(__HIPCC__)
+bool glm_read_split_supported(int, int) { return false; }
+void glm_read_attn_split(const GlmReadKv&, const float*, float*, float*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
+    throw std::runtime_error("glm_read_attn_split: not in this build");
+}
+#else
+static int device_units() {
+    int dev = 0, n = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 1;
+    return n > 0 ? n : 1;
+}
+bool glm_read_split_supported(int fmt_ring, int fmt_global) {
+    return glm_read_supported(kHeads, kHd, fmt_ring, fmt_global) && fmt_global == kGlmKvInt4G32 && device_cc() >= 75;
+}
+void glm_read_attn_split(const GlmReadKv& kv, const float* q, float* out, float* partials, int64_t room, int64_t pos0,
+                         int64_t m, int64_t n_heads, int64_t n_kv, int64_t head_dim, void* stream) {
+    if (n_heads != n_kv * kHeads || head_dim != kHd) throw std::invalid_argument("glm_read_attn_split: 16 heads of 128");
+    if (kv.fmt != kGlmKvInt4G32 || kv.pos0 != 0 || kv.end[1] != kv.len || kv.len != pos0 + m)
+        throw std::invalid_argument("glm_read_attn_split: a global INT4-g32 store that ends at the chunk's last position");
+    const int64_t blocks = (m + kSplitPos - 1) / kSplitPos * n_kv;
+    if (m < 1 || !partials || blocks > room) throw std::invalid_argument("glm_read_attn_split: the partials' room");
+    const int64_t splits = glm_split_count(kv.len, m, n_kv, device_units(), room);
+    const float scale = (float) (1.4426950408889634 / std::sqrt((double) head_dim));
+    read_split_kernel<<<dim3((unsigned) blocks, (unsigned) splits), 32 * kSplitPos, 0, (cudaStream_t) stream>>>(
+        kv, q, partials, pos0, m, n_heads, n_kv, splits, scale);
+    check("glm_read_attn_split");
+    glm_merge_partials(partials, out, maya::kernels::GlmAttnShapes{m, n_heads, n_kv, head_dim}, splits, stream);
+}
+#endif
 
 #if defined(__HIPCC__)   // (glm_decode_rdna4.cuh has the step's attention, routed in glm_attn.cu)
 bool glm_decode_supported(const maya::kernels::GlmAttnShapes&, int) { return false; }

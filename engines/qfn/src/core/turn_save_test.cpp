@@ -355,6 +355,29 @@ int main() {
             check(sd.files() == 1 && tr5->saved_tokens.load() == 3700 && !tr5->gapped.load() &&
                   !tr5->broken.load() && file_is(tr5->path, live5.s), "both land, the delta onto the whole one's file");
             check(sd.whole_on_its_way(tr5.get()) == 0, "nothing is on its way any more");
+            // a whole capture the writer is actually writing (not just queued) is on its way too
+            {
+                SessionDir::Options ow = o2;
+                ow.dir = (fs::path(o2.dir) / "writing").string();
+                ow.turn_save_delay = std::chrono::seconds(0);
+                fs::create_directories(ow.dir);
+                SessionDir sw(ow);
+                sw.open();
+                Live lw;
+                lw.turn(0, 3000, 10);
+                auto tw = std::make_shared<SessionTurnTrack>();
+                SessionTurnJob jw;
+                jw.turn = lw.capture(0); jw.track = tw; jw.seq = 6; jw.label = "slot1";
+                stall = true; stalled = 0;
+                sw.write_turn(std::move(jw));
+                for (int i = 0; i < 2000 && !stalled.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                check(stalled.load() == 1, "whole capture: the writer is in it");
+                check(sw.whole_on_its_way(tw.get()) == 6, "whole capture: on its way while the writer writes it");
+                stall = false;
+                sw.flush();
+                check(tw->saved_tokens.load() == 3000 && sw.whole_on_its_way(tw.get()) == 0, "whole capture: landed, no longer on its way");
+                fs::remove_all(ow.dir);
+            }
             // a whole capture that lands after a later delta was dropped does not close the gap
             w = {}; d = {};
             w.turn = live5.capture(0); w.track = tr5; w.seq = 4; w.label = "slot1";
@@ -718,6 +741,69 @@ int main() {
             check(sd.files() == 0 && tr->gapped.load() && event_has("sess_why=min tokens"),
                   "env: SAGUARO_TURN_SAVE_MIN_TOKENS=3200 refuses the shorter turn");
         }
+    }
+    {   // #49 reproduction (pre-merge, on the code as it stands): a turn that rewrites part of what the file
+        // holds is dropped, the next turn only adds.  The keep mask is computed exactly as turn_capture does
+        // (generate.cpp: `lim` from the last capture's tokens, `dirty` since it, and the landed save when
+        // gapped; then ids equality against the last CAPTURE, not against the file).  After the dropped
+        // capture, dirty and the ids describe that capture, so a rewrite below the landed save is not
+        // captured again and the file keeps the old reply's K/V under the new tokens.
+        unsetenv("SAGUARO_TURN_SAVE_MIN_TOKENS"); unsetenv("SAGUARO_TURN_SAVE_DELAY_S"); unsetenv("SAGUARO_WRITE_BUDGET_GIB");
+        SessionDir::Options o49 = so;
+        o49.dir = (dir / "pr49-repro").string();
+        o49.turn_save_delay = std::chrono::seconds(60);
+        fs::create_directories(o49.dir);
+        SessionDir sd(o49);
+        sd.open();
+        Live live49;
+        auto tr49 = std::make_shared<SessionTurnTrack>();
+        std::vector<int32_t> cap_ids;   // TurnHold::ids: the last capture's tokens
+        int64_t cap_tokens = -1, dirty = INT64_MAX;   // TurnHold::tokens, ::dirty
+        strata::program::TurnBases bases49;   // TurnHold::bases (PR-49): what still stands of each capture
+        auto begin49 = [&](int64_t at) { dirty = std::min(dirty, at); bases49.wrote(at); };
+        auto keep49 = [&](const std::vector<int32_t>& next) {
+            int64_t lim = std::min<int64_t>({cap_tokens, dirty, (int64_t) cap_ids.size(), (int64_t) next.size()});
+            bool rebase49 = false;
+            if (tr49->gapped.load()) {   // turn_capture's merged rule
+                const int64_t landed = tr49->saved_tokens.load();
+                const uint64_t base = landed >= 0 ? tr49->written_seq.load() : sd.whole_on_its_way(tr49.get());
+                const int64_t stands = base > 0 ? bases49.same_as(base) : -1;
+                if (stands < 0) return (int64_t) 0;   // whole again
+                lim = std::min(lim, landed >= 0 ? std::min(landed, stands) : stands);
+                rebase49 = true;
+                bases49.settle(base);
+            }
+            int64_t same = 0;
+            while (same < lim && cap_ids[(size_t) same] == next[(size_t) same]) ++same;
+            return same;
+        };
+        auto queue49 = [&](size_t unchanged, uint64_t n, bool rebase) {
+            SessionTurnJob j;
+            j.turn = live49.capture(unchanged); j.track = tr49; j.seq = n; j.base_seq = n - 1;
+            j.rebased = rebase; j.label = "main";
+            sd.write_turn(std::move(j));
+            cap_ids = live49.s.live.ids; cap_tokens = (int64_t) cap_ids.size(); dirty = INT64_MAX;
+            bases49.settle(tr49->written_seq.load());
+            bases49.captured(n, cap_tokens);
+        };
+        live49.turn(0, 3000, 11);
+        queue49(0, 1, false);
+        sd.flush();
+        check(sd.files() == 1 && tr49->saved_tokens.load() == 3000, "pr49 repro: first turn landed");
+        begin49(2000);   // the client sent the reply back in other words
+        live49.turn(2000, 3400, 12);
+        queue49((size_t) keep49(live49.s.live.ids), 2, false);
+        sd.cancel_turn(tr49.get(), "went on", true);   // the write-behind delta is dropped
+        check(tr49->gapped.load() && tr49->saved_tokens.load() == 3000, "pr49 repro: dropped turn gaps the track at 3000");
+        begin49(3400);   // the next turn only adds
+        live49.turn(3400, 3800, 13);
+        const int64_t keep = keep49(live49.s.live.ids);
+        check(keep == 2000, "pr49 repro: the merged rule keeps 2000 (what the landed capture still stands at)");
+        queue49((size_t) keep, 3, true);
+        sd.flush();
+        check(tr49->saved_tokens.load() == 3800 && file_is(tr49->path, live49.s),
+              "pr49 repro: the file holds the rewritten turn's K/V, not the dropped reply's");
+        fs::remove_all(o49.dir);
     }
     {   // PLAN-slot-picture-saves: a batch slot's picture conversation is saved with its pictures' keys (the exit
         // save writes it as it writes any other), and after a restart it comes back only through the hash-checked

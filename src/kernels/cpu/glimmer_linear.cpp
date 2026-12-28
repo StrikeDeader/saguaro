@@ -18,7 +18,10 @@
 #include <stdexcept>
 #include <vector>
 
-namespace maya::kernels {
+// CPU backend entry points live in maya::kernels::cpu (kernel-names-143);
+// glimmer_linear.hpp forwards maya::kernels::* to them when this library is
+// the one linked.  No kernel code below changes with the namespace move.
+namespace maya::kernels::cpu {
 namespace {
 
 void require(int type, int64_t n_in) {
@@ -257,4 +260,4 @@ void sandwich_i8(const float* y, const float* xin, const float* post_w, const fl
     if (preq != nullptr) quantize_act_i8(pre, preq, n, rows, stream);
 }
 
-}  // namespace maya::kernels
+}  // namespace maya::kernels::cpu

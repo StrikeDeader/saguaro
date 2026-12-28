@@ -141,6 +141,34 @@ static void attention(bool local, int64_t pos0, int64_t m) {
     if (!dec.empty()) report(worst(cells, want) < (local ? 1e-5 : 3e-3), name + ": decode cells", worst(cells, want), local ? 1e-5 : 3e-3);
 }
 
+// A long conversation's attention goes out in slices of keys: the bits of one launch (which a window past every key is).
+static void slices(int64_t pos0, int64_t m, int fmt) {
+    const int64_t rec = fmt == gk::kGlmKvInt4G32 ? gk::glm_int4_record_bytes(kHd) : 256, n = pos0 + m;
+    const auto x = floats((size_t) (n * kKv * kHd));
+    Dev k(records(x, fmt, rec)), q(floats((size_t) (m * kHeads * kHd))), a(q.n), b(q.n);
+    gk::GlmReadKv kv;
+    for (int i = 0; i < 3; ++i) kv.k[i] = kv.v[i] = k.p, kv.end[i] = n;
+    kv.len = n, kv.stride = rec * kKv, kv.fmt = fmt;
+    gk::glm_read_attn(kv, q.f(), a.f(), pos0, m, kHeads, kKv, kHd, int64_t(1) << 40, nullptr);
+    const auto want = a.read<uint32_t>();
+    size_t bad = 0;
+    uint64_t most = 0;
+    gpu::Stream s;   // a new one has measured nothing: it starts with a slow GPU's short slices
+    must(gpu::stream_create(&s, 0));
+    for (int rep = 0; rep < 6; ++rep) {   // the slices' size follows the measured time: other cuts each time
+        must(gpu::memset_device(b.p, 0xEE, b.n));
+        const uint64_t before = gpu::metal::stats().dispatches;
+        gk::glm_read_attn(kv, q.f(), b.f(), pos0, m, kHeads, kKv, kHd, 0, s);
+        must(gpu::stream_synchronize(s));
+        most = std::max(most, gpu::metal::stats().dispatches - before);
+        const auto got = b.read<uint32_t>();
+        for (size_t i = 0; i < want.size(); ++i) bad += got[i] != want[i];
+    }
+    report(bad == 0, "slices " + std::to_string(pos0) + " + " + std::to_string(m) + " (up to " + std::to_string(most) + "): bits that differ", (double) bad, 0);
+    must(gpu::stream_destroy(s));
+    report(most > 1, "  more than one slice", (double) most, 1);
+}
+
 static std::vector<uint32_t> weights(int64_t in, int64_t out) {
     std::vector<uint32_t> w((size_t) (in / 256 * out * 36));
     for (auto& x : w) x = g_rng();
@@ -228,6 +256,7 @@ int main(int argc, char** argv) try {
     if (argc > 1 && !std::strcmp(argv[1], "--bench")) return bench(), bench_decode(), 0;
     if (argc > 1 && !std::strcmp(argv[1], "--bench-decode")) return bench_decode(), 0;
     for (const auto& [pos0, m] : {std::pair<int64_t, int64_t>{0, 512}, {100, 77}, {7001, 512}, {2000, 256}, {0, 1}, {0, 13}, {2059, 16}, {4120, 8}, {5000, 3}}) attention(true, pos0, m), attention(false, pos0, m);
+    slices(20000, 256, gk::kGlmKvInt4G32), slices(20001, 77, gk::kGlmKvInt4G32), slices(9000, 256, (int) mk::kGlmKvF16), slices(33333, 3, gk::kGlmKvInt4G32);
     multiply(6656, 4096, 64), multiply(4096, 6656, 45), multiply(6656, 256, 512), multiply(256, 100, 7);
     std::printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail != 0;

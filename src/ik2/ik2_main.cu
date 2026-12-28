@@ -70,6 +70,13 @@
 #define MAYA_RELEASE "?"
 #endif
 
+#ifdef SAGUARO_IK2_HOSTED   // (the model host's build of this file, ik2_host.hpp: stdout is the host's wire)
+#include "ik2_host.hpp"
+#include "ik2_hosted_call.hpp"
+#include "saguaro/platform/hosted_note.hpp"
+#define protocol_printf hosted_note
+#endif
+
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -145,8 +152,17 @@ namespace k = ik2::k;
 // A fatal error ends the engine at once: stdout and stderr are flushed, then out WITHOUT std::exit - its flush of every
 // stdio stream takes stdin's lock, which the --serve reader thread holds while it waits for input, and its static
 // destructors may wait on the GPU while our threads still use it (#1136).
+#ifdef SAGUARO_IK2_HOSTED
+struct HostedLoadError { std::string what; };
+std::function<bool(std::vector<ik2::host::HostLayer>&, std::string&)> g_hosted_experts;
+size_t g_hosted_keep = 0;
+thread_local bool g_hosted_load = false;   // (the engine's thread while it loads: a refusal goes back to the host)
+#endif
 [[noreturn]] inline void fatal_exit() {
     std::fflush(stderr);
+#ifdef SAGUARO_IK2_HOSTED
+    if (g_hosted_load) throw HostedLoadError{"the Inkling 2 engine's load failed (its line is above)"};
+#endif
     std::_Exit(1);
 }
 
@@ -168,6 +184,9 @@ namespace k = ik2::k;
 
 [[noreturn]] void die(const std::string& m) {
     std::fprintf(stderr, "saguaro ik2: %s\n", m.c_str());
+#ifdef SAGUARO_IK2_HOSTED
+    if (g_hosted_load) throw HostedLoadError{m};
+#endif
     fatal_exit();
 }
 
@@ -2022,7 +2041,7 @@ struct ExpertCache {
         if (Ly.host_contig && ((!Ly.hotpin.empty() && Ly.hotpin[e]) || (!Ly.pin_edge.empty() && Ly.pin_edge[e]))) {
             // (SAGUARO_IK2_HOT's copy, or one across a pinned piece's edge: split at its end pages, each
             const size_t nb = Ly.xb.empty() ? Ly.slot_bytes : Ly.xb[e];   // (a packed kMIX expert: its own bytes)
-            const uint8_t* s0 = Ly.host[0] + (size_t) e * Ly.slot_bytes;  //  maybe a neighbour's pinned run's)
+            const uint8_t* s0 = Ly.host[0] + (size_t) e * Ly.stride[0];   //  maybe a neighbour's pinned run's)
             const uintptr_t pm = hot_page() - 1;
             const uint8_t *s1 = s0 + nb, *a = (const uint8_t*) (((uintptr_t) s0 + pm) & ~pm),
                           *b = (const uint8_t*) ((uintptr_t) s1 & ~pm);
@@ -2035,7 +2054,7 @@ struct ExpertCache {
         }
         if (Ly.host_contig) {   // (a packed kMIX expert: its own bytes, at its slot's start)
             const size_t b = Ly.xb.empty() ? Ly.slot_bytes : Ly.xb[e];
-            CU(cudaMemcpyAsync(dst, Ly.host[0] + (size_t) e * Ly.slot_bytes, b, cudaMemcpyHostToDevice, st));
+            CU(cudaMemcpyAsync(dst, Ly.host[0] + (size_t) e * Ly.stride[0], b, cudaMemcpyHostToDevice, st));
             bytes_up += b;
             return;
         }
@@ -5611,7 +5630,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             const bool fork = g_off_dynamic && (g_split_mode == 1 || g_split_mode == 2);
             if (g_off_dynamic) {
                 const auto& dc = g_offs.dcache[g_dev[0].EC.layer_pool[l]];
-                k::off_cache_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], Ly.slot_bytes, dc, g_offs.fl, g_offs.cnt,
+                k::off_cache_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], Ly.stride[0], dc, g_offs.fl, g_offs.cnt,
                                   g_offs.heat, g_offs.cls_dyn, g_s);
                 if (fork) {   // the split: the copy stream fetches this visit's misses while the residents compute
                     CU(cudaEventRecord(g_cap_ev[2 * vis], g_s));
@@ -6607,6 +6626,9 @@ void hfetch_setup(const Model& M) {
 
 // (at load, after the tier: the buffers that can lend - every full visit's K and V in VRAM, no KV streaming)
 void lend_init(Model& M) {
+#ifdef SAGUARO_IK2_HOSTED
+    return;   // (the K / V is the host's)
+#endif
     const Config& c = M.c;
     if (getenv("SAGUARO_IK2_LEND") && !std::atoi(getenv("SAGUARO_IK2_LEND"))) return;
     if (getenv("SAGUARO_IK2_LEND_ROOM")) kLendRoom = std::max(kLendGuard + 8, std::atoi(getenv("SAGUARO_IK2_LEND_ROOM")));
@@ -8428,7 +8450,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             // tier's slot for a hit, an admission slot for a miss) and lists the misses for one fetch copy; the
             // group table then points each group at its leader pick's resolved slot)
             const auto& dc = g_offs.dcache[g_dev[0].EC.layer_pool[l]];
-            k::off_cache_plan(g_blk.blob_pp, rtop, S, l * c.E, g_offs.host[l], Ly.slot_bytes, dc, g_offs.fl,
+            k::off_cache_plan(g_blk.blob_pp, rtop, S, l * c.E, g_offs.host[l], Ly.stride[0], dc, g_offs.fl,
                               g_offs.cnt, g_offs.heat, split ? g_blk.cls : nullptr, g_s);
             if (split) {   // (the misses on the copy stream; the residents' experts below meanwhile)
                 auto& ev = *g_blk.ev;
@@ -9001,10 +9023,14 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
         if (cand) {
             const size_t cs = 2 + 2 * (size_t) kCandCap;
             k::softcap(W.logits, (size_t) T * c.n_rows, c.logit_cap, g_s);
+#ifdef SAGUARO_IK2_HOSTED
+            (void) cs;   // (the host samples from the rows' logits)
+#else
             for (int t = 0; t < T; ++t)
                 k::cand_topk(W.logits + (size_t) t * c.n_rows, c.n_vocab, -c.logit_cap, c.logit_cap, kCandK, kCandCap,
                              W.cand_part, g_parb.cand_d + t * cs, g_s);
             CU(cudaMemcpyAsync(g_parb.cand_h, g_parb.cand_d, (size_t) T * cs * 4, cudaMemcpyDeviceToHost, g_s));
+#endif
         }
     }
 }
@@ -10681,7 +10707,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     if (rg_off) {
                         const auto& P = EC.pools[EC.layer_pool[l]];
                         const int sl = EC.loc[(size_t) l * c.E + e];
-                        gb[g] = sl >= 0 ? P.data + (size_t) sl * P.slot_bytes : g_offs.host[l] + (size_t) e * Ly.slot_bytes;
+                        gb[g] = sl >= 0 ? P.data + (size_t) sl * P.slot_bytes : g_offs.host[l] + (size_t) e * Ly.stride[0];
                     } else {
                         gb[g] = Ly.tab_h[e];
                     }
@@ -12145,7 +12171,12 @@ bool keep_read_on() {
     return on;
 }
 
+#ifdef SAGUARO_IK2_HOSTED
+void hosted_serve(Model& M);
+int engine_main(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
     // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
     maya::platform::install_fatal_trace();
 #ifndef SAGUARO_BUILD_STAMP
@@ -12694,6 +12725,9 @@ int main(int argc, char** argv) {
         if (S.sv) exp_b = S.sv->compact_bytes();   // (a pack held resident: each expert packed - init_packed)
         if (g_tpn > 1) exp_b /= g_tpn;            // (a member's share; the dense weights counted whole)
         g_dense_bytes = dense_b, g_exp_bytes = exp_b;
+#ifdef SAGUARO_IK2_HOSTED
+        kv_b = kv_b_start = g_hosted_keep;   // (the host allocates it later)
+#endif
         size_t fr0 = 0, tot0 = 0;
         CU(mem_info(&fr0, &tot0));
 #ifdef MAYA_USE_HIP
@@ -12952,6 +12986,10 @@ int main(int argc, char** argv) {
                     fits && !g_off_want ? "every expert stays in VRAM"
                     : g_off_want ? "the experts in host memory, a tier of them in VRAM, the rest fetched by the GPU"
                                  : "the experts in host memory, a cache of them in VRAM");
+#ifdef SAGUARO_IK2_HOSTED
+        if (!g_fast_want && (g_tpn > 1 || !g_off_want || !g_off_dynamic || !g_hosted_experts || S.sv))
+            die("the experts do not fit in VRAM, and the host path keeps them in RAM only on one GPU with the dynamic cache");
+#endif
         // Drafting's defaults by layout (Ken 11-23, logs/saguaro/REPORT-ik2-draft-gain.md; each one set only where the
         // environment does not name it, so SAGUARO_IK2_<X>=0 / =1 still decides):
         // - wherever the drafter loads: DRAFT_SNAP (an agent's next turn reads only its new message, answers exact)
@@ -13300,6 +13338,10 @@ int main(int argc, char** argv) {
         const Layer& Ly = M.L[Vi.l];
         use_dev(Ly.dev);
         Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : g_kv_commit;   // (elastic start: g_kv_commit < ctx = the physical layout; VMM-backed it is the committed prefix of the ceiling's range)
+#ifdef SAGUARO_IK2_HOSTED
+        if (g_kv_q4) die("SAGUARO_IK2_KV=q4 on the host path");
+        continue;   // (the state is the host's: hosted_bind)
+#endif
         const bool kv_host = v < (int) g_kv_host.size() && g_kv_host[v];
         if (g_kv_q4) {
             if (c.D != 128) die("SAGUARO_IK2_KV=q4 requires head_dim == 128");
@@ -13639,6 +13681,25 @@ int main(int argc, char** argv) {
         }
         maya::platform::protocol_printf("experts: %.1f GiB, pinned once the VRAM tier is planned (only the ones it does not hold)\n",
                     host_total / 1073741824.0);
+#ifdef SAGUARO_IK2_HOSTED
+    } else if (g_off_want) {   // (the host's RAM store: each layer registered whole, read by the GPU where it is)
+        std::vector<ik2::host::HostLayer> hl;
+        std::string why;
+        if (!g_hosted_experts(hl, why)) die(why);
+        if ((int) hl.size() != c.n_layer) die("the host gave experts for " + std::to_string(hl.size()) + " layers");
+        const double tp0 = now();
+        for (int l = 0; l < c.n_layer; ++l) {
+            Layer& Ly = M.L[l];
+            Ly.host_contig = true;
+            Ly.slot_bytes = Ly.eb[0] + Ly.eb[1] + Ly.eb[2];
+            if (hl[l].bytes != Ly.slot_bytes || hl[l].stride < Ly.slot_bytes) die("layer " + std::to_string(l) + ": the host's experts have another size");
+            Ly.stride[0] = Ly.stride[1] = Ly.stride[2] = hl[l].stride;
+            Ly.host[0] = hl[l].base, Ly.host[1] = Ly.host[0] + Ly.eb[0], Ly.host[2] = Ly.host[1] + Ly.eb[1];
+            if (cudaHostRegister((void*) hl[l].base, hl[l].stride * c.E, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess)
+                die("the system would not lock layer " + std::to_string(l) + "'s experts in RAM for the GPU");
+        }
+        maya::platform::protocol_printf("experts in the host's RAM store: %.1f GiB, registered in %.1f s\n", host_total / 1073741824.0, now() - tp0);
+#endif
     } else {
         // Pinned host memory: anonymous mappings read into and then registered with CUDA, a layer as soon as its
         // reads are done (323 GiB in ~60 s from VAST); SAGUARO_IK2_ALLOC=hostalloc: cudaHostAlloc instead, which pins at
@@ -13874,10 +13935,12 @@ int main(int argc, char** argv) {
     };
     if (d == 0) {
         W.T_sup = 0;
+#ifndef SAGUARO_IK2_HOSTED   // (the host's reads go through forward(): no layer-major pass, so none of its scratch)
         if ((n_gpu == 1 || dual()) && c.n_pass == 1 && !g_fast_want && fr_sup >= (20ULL << 30)) {
             W.T_sup = 4096;
             while (W.T_sup < 16384 && W.T_sup < ctx && sup_bytes((size_t) W.T_sup * 2) * 9 <= fr_sup) W.T_sup *= 2;
         }
+#endif
         // SAGUARO_IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
         if (W.T_sup > 0 && getenv("SAGUARO_IK2_SUP")) W.T_sup = std::max(W.Tm, std::atoi(getenv("SAGUARO_IK2_SUP")));
         if (W.T_sup > 0)
@@ -14030,6 +14093,9 @@ int main(int argc, char** argv) {
     }
     for (auto& Vi : M.V) {   // the conv histories start at zero
         if (M.L[Vi.l].dev != d) continue;
+#ifdef SAGUARO_IK2_HOSTED
+        continue;   // (the host's: zeroed at a conversation's position 0)
+#endif
         CU(cudaMemset(Vi.h_k, 0, 3 * KD * 4));
         CU(cudaMemset(Vi.h_v, 0, 3 * KD * 4));
         CU(cudaMemset(Vi.h_attn, 0, 3 * C * 4));
@@ -14263,6 +14329,9 @@ int main(int argc, char** argv) {
     const size_t room = g_fast_want ? (size_t) 256 << 20
                       : g_off_want ? (size_t) (getenv("SAGUARO_IK2_ROOM_MB") ? std::atof(getenv("SAGUARO_IK2_ROOM_MB")) : 1024.0) << 20
                                    : (size_t) 2 << 30;
+#ifdef SAGUARO_IK2_HOSTED
+    fr -= std::min(fr, g_hosted_keep);
+#endif
     const size_t budget = std::min((size_t) (cache_gb * 1073741824.0),
                                    fr > room + g_lookup_room ? fr - room - g_lookup_room : (size_t) 0);
     EC.tp = g_tp ? d : -1;
@@ -15105,6 +15174,11 @@ int main(int argc, char** argv) {
         return v;
     };
 
+#ifdef SAGUARO_IK2_HOSTED
+    if (!g_fast && !(g_off && g_off_dynamic)) die("neither the resident nor the offload path is on (the lines above say why)");
+    hosted_serve(M);
+    return 0;
+#endif
     if (serve) {
         // --serve: requests on stdin, a line each - "GEN max_new temperature top_p seed stop,stop ids,ids,..." - and
         // the answer on stdout as "@TOK id" lines then "@END reason prompt_tokens cached_tokens prompt_s gen_s".  The
@@ -17785,3 +17859,238 @@ int main(int argc, char** argv) {
     g_offs.lane.reset();
     return 0;
 }
+
+#ifdef SAGUARO_IK2_HOSTED
+// ---- the model host's calls (ik2_host.hpp): one at a time, run on the engine's thread, where its CUDA state and the
+// load's locals live
+namespace {
+struct HostedCall {
+    std::span<const ik2::host::Row> rows;   // one row: its tokens are read; several: one token each, one step
+    float* logits = nullptr;                // [rows][n_vocab], each row's last token's
+    int dev = -1;
+    const std::atomic<bool>* stop = nullptr;
+    int64_t done = 0;
+    std::string err;
+};
+ik2::host::CallGate<HostedCall> g_hgate;
+int g_hchunk = 0;
+
+// The conversations the token graphs were recorded for: the graphs hold a conversation's addresses, so each slot keeps
+// its own (g_fgraph / g_tpgraph are the bound slot's) and a state at other addresses takes the slot longest unused.
+struct HostedSlot {
+    std::vector<ik2::host::VisitState> st;
+    FastGraph f[4], tp[4];
+    uint64_t used = 0;
+};
+std::vector<HostedSlot> g_hslots;
+int g_hcur = -1;
+uint64_t g_htick = 0;
+
+void hosted_drop(FastGraph& G) {
+    if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
+}
+
+// the slot of a state (`since`: slots used from this tick on are the step's own); its graphs dropped where it is new
+int hosted_slot(Model& M, const std::vector<ik2::host::VisitState>& st, uint64_t since) {
+    int s = -1;
+    for (int i = 0; i < (int) g_hslots.size() && s < 0; ++i)
+        if (g_hslots[i].st == st) s = i;
+    if (s < 0) {
+        for (int i = 0; i < (int) g_hslots.size(); ++i)
+            if (g_hslots[i].used < since && (s < 0 || g_hslots[i].used < g_hslots[s].used)) s = i;
+        for (int m = 0; m < g_tpn; ++m) {
+            use_dev(m);
+            CU(cudaStreamSynchronize(g_s));
+        }
+        use_dev(0);
+        HostedSlot& S = g_hslots[s];
+        for (int i = 0; i < 4; ++i) {
+            hosted_drop(s == g_hcur ? g_fgraph[i] : S.f[i]);
+            hosted_drop(s == g_hcur ? g_tpgraph[i] : S.tp[i]);
+        }
+        for (auto& G : g_pgraph)
+            if (G.first & (2 << s)) hosted_drop(G.second);
+        S.st = st;
+        for (int v = 0; v < M.c.n_visit; ++v) {
+            const auto& x = st[(size_t) v];
+            g_slots[s][v] = g_kv_fp8 ? SlotVisit{(uint8_t*) x.k, (uint8_t*) x.v, nullptr, nullptr, x.h_k, x.h_v, x.h_attn, x.h_mlp}
+                                     : SlotVisit{nullptr, nullptr, (uint16_t*) x.k, (uint16_t*) x.v, x.h_k, x.h_v, x.h_attn, x.h_mlp};
+        }
+        if (s == g_hcur) g_hcur = -1 - s - 1;   // (bound at its old addresses: bind it again)
+    }
+    g_hslots[s].used = ++g_htick;
+    return s;
+}
+
+// the visits at a slot's state, its graphs in place
+void hosted_bind(Model& M, int s) {
+    if (s == g_hcur) return;
+    const int was = g_hcur >= 0 ? g_hcur : g_hcur <= -2 ? -2 - g_hcur : -1;
+    if (was != s) {
+        for (int i = 0; i < 4; ++i) {
+            if (was >= 0) std::swap(g_hslots[was].f[i], g_fgraph[i]), std::swap(g_hslots[was].tp[i], g_tpgraph[i]);
+            std::swap(g_hslots[s].f[i], g_fgraph[i]), std::swap(g_hslots[s].tp[i], g_tpgraph[i]);
+        }
+    }
+    auto set = [](Visit& V, const ik2::host::VisitState& x) {
+        if (g_kv_fp8) V.kc8 = (uint8_t*) x.k, V.vc8 = (uint8_t*) x.v;
+        else V.kc = (uint16_t*) x.k, V.vc = (uint16_t*) x.v;
+        V.h_k = x.h_k, V.h_v = x.h_v, V.h_attn = x.h_attn, V.h_mlp = x.h_mlp, V.kv_cap = x.cap;
+    };
+    const int nv = M.c.n_visit;
+    for (int m = 0; m < g_tpn; ++m)
+        for (int v = 0; v < nv; ++v) {
+            const auto& x = g_hslots[s].st[(size_t) m * nv + v];
+            set(M.V[(size_t) m * nv + v], x);   // (under --tp the main model lists every member's visits)
+            if (m) set(g_tpm[m]->V[v], x);
+        }
+    g_hcur = s;
+}
+
+void hosted_clear_convs(Model& M, const std::vector<ik2::host::VisitState>& st) {   // (a new conversation)
+    const size_t KD = (size_t) M.c.KV * M.c.D, C = M.c.C;
+    for (int m = 0; m < g_tpn; ++m) {
+        use_dev(m);
+        for (int v = 0; v < M.c.n_visit; ++v) {
+            const auto& x = st[(size_t) m * M.c.n_visit + v];
+            for (float* h : {x.h_k, x.h_v}) CU(cudaMemsetAsync(h, 0, 3 * KD * 4, g_s));
+            for (float* h : {x.h_attn, x.h_mlp}) CU(cudaMemsetAsync(h, 0, 3 * C * 4, g_s));
+        }
+    }
+    use_dev(0);
+}
+
+// row r's tokens through forward(), its last token's logits where wanted; false: stopped between two passes
+bool hosted_row(Model& M, HostedCall& c, size_t r) {
+    const auto& R = c.rows[r];
+    if (c.stop && c.stop->load(std::memory_order_relaxed)) return false;
+    hosted_bind(M, hosted_slot(M, *R.st, ~uint64_t{0}));
+    if (R.pos == 0) hosted_clear_convs(M, *R.st);
+    std::vector<float> lo;
+    std::vector<int> am;
+    double t_exp = 0;
+    const int read = ik2::host::in_passes(R.n, g_hchunk, c.stop, [&](int at, int n, bool last) {
+        forward(M, R.tokens + at, n, (int) R.pos + at, false, last && c.logits ? OutMode::kLogits : OutMode::kNone,
+                std::string(), lo, &am, t_exp);
+        c.done += n;
+    });
+    if (read == R.n) {
+        for (int m = g_tpn - 1; m >= 0; --m) {
+            use_dev(m);
+            CU(cudaStreamSynchronize(g_s));
+        }
+        if (!c.logits) return true;
+        float* to = c.logits + r * (size_t) M.c.n_vocab;
+        if (c.dev < 0) std::memcpy(to, lo.data(), (size_t) M.c.n_vocab * 4);
+        else {
+            use_dev(c.dev);
+            CU(cudaMemcpy(to, lo.data(), (size_t) M.c.n_vocab * 4, cudaMemcpyHostToDevice));
+            use_dev(0);
+        }
+        return true;
+    }
+    use_dev(0);
+    CU(cudaStreamSynchronize(g_s));
+    return false;
+}
+
+// several rows of one token each in one pass (par_step): one GPU that holds every expert
+void hosted_par(Model& M, HostedCall& c) {
+    const int T = (int) c.rows.size();
+    const uint64_t since = g_htick + 1;
+    std::vector<std::pair<int, int>> by;   // (par_step takes its rows by slot)
+    for (int t = 0; t < T; ++t) by.push_back({hosted_slot(M, *c.rows[t].st, since), t});
+    std::sort(by.begin(), by.end());
+    int tok[kParMax], pos[kParMax], sl[kParMax], am[kParMax];
+    int cap = 0;
+    for (int i = 0; i < T; ++i) {
+        const auto& R = c.rows[by[i].second];
+        tok[i] = R.tokens[0], pos[i] = (int) R.pos, sl[i] = by[i].first;
+        for (int v = 0; v < M.c.n_visit; ++v)
+            if (!M.L[M.V[v].l].sliding) cap = std::max(cap, (*R.st)[(size_t) v].cap);
+    }
+    std::vector<int> caps;
+    for (Visit& V : M.V) {   // (a full visit's rows are at pos % cap: any cap past every row's position)
+        caps.push_back(V.kv_cap);
+        if (!M.L[V.l].sliding) V.kv_cap = cap;
+        else V.kv_cap = (*c.rows[0].st)[caps.size() - 1].cap;
+    }
+    par_step(M, T, tok, pos, sl, c.logits != nullptr, am);
+    for (size_t v = 0; v < M.V.size(); ++v) M.V[v].kv_cap = caps[v];
+    c.done += T;
+    if (!c.logits) return;
+    for (int i = 0; i < T; ++i)
+        CU(cudaMemcpyAsync(c.logits + (size_t) by[i].second * M.c.n_vocab, dev_work(0).logits + (size_t) i * M.c.n_rows,
+                           (size_t) M.c.n_vocab * 4, c.dev < 0 ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice, g_s));
+    CU(cudaStreamSynchronize(g_s));
+}
+
+void hosted_run(Model& M, HostedCall& c) {
+    for (const auto& R : c.rows)
+        if (R.st->size() != (size_t) M.c.n_visit * g_tpn) {
+            c.err = "the state has " + std::to_string(R.st->size()) + " visits, not " + std::to_string(M.c.n_visit * g_tpn);
+            return;
+        }
+    bool one = g_fast && g_tpn == 1 && c.rows.size() > 1 && c.rows.size() <= g_hslots.size();
+    for (const auto& R : c.rows) one = one && R.n == 1 && R.pos > 0;
+    static_assert(kParMax == ik2::host::kMaxRows);
+    if (one) return hosted_par(M, c);
+    for (size_t r = 0; r < c.rows.size(); ++r)   // (experts in RAM, a pair: the rows one after another)
+        if (!hosted_row(M, c, r)) return;
+}
+}  // namespace
+
+void hosted_serve(Model& M) {
+    g_hslots.resize(kParMax);
+    g_slots.assign(kParMax, std::vector<SlotVisit>(M.V.size()));
+    if (g_fast && g_tpn == 1) par_init(M);
+    g_hosted_load = false;
+    g_hgate.serve([&](HostedCall& c) { hosted_run(M, c); });
+    std::fprintf(stderr, "saguaro ik2: a call ended in an exception - the engine takes no more calls, start it again\n");
+    for (;;) std::this_thread::sleep_for(std::chrono::hours(1));   // (its VRAM is the process's; the host answers on)
+}
+
+namespace ik2::host {
+bool load(const Config& cfg, std::string& err) {
+    if (const char* kv = getenv("SAGUARO_IK2_KV"); kv && (!std::strcmp(kv, "q4") || !std::strcmp(kv, "int4"))) {
+        err = "SAGUARO_IK2_KV must be f16 or fp8 on the host";
+        return false;
+    }
+    if (strata_fmt::Pack::sniff(cfg.model)) {
+        err = "a Strata pack is not on the host path yet, a GGUF is";
+        return false;
+    }
+    if (!g_hgate.begin(err)) return false;
+    g_hchunk = cfg.chunk;
+    g_hosted_keep = cfg.keep;
+    g_hosted_experts = cfg.experts;
+    std::thread([cfg] {
+        std::vector<std::string> a = {"saguaro-ik2", "--model", cfg.model, "--serve", "--max-context", std::to_string(cfg.ctx),
+                                      "--chunk", std::to_string(cfg.chunk), "--tp", std::to_string(cfg.tp),
+                                      "--drafting", "off", "--kv-streaming", "off"};
+        if (cfg.cache_gb > 0) a.insert(a.end(), {"--cache-gb", std::to_string(cfg.cache_gb)});
+        std::vector<char*> av;
+        for (std::string& x : a) av.push_back(x.data());
+        std::string why = "the engine ended while it loaded";
+        g_hosted_load = true;
+        try {
+            engine_main((int) av.size(), av.data());
+        } catch (const HostedLoadError& e) {
+            why = e.what;
+        } catch (const std::exception& e) {
+            why = e.what();
+        }
+        g_hgate.failed(why);
+    }).detach();
+    return g_hgate.loaded(err);
+}
+
+bool forward(std::span<const Row> rows, float* logits, int dev, const std::atomic<bool>* stop, int64_t& done, std::string& err) {
+    HostedCall c;
+    c.rows = rows, c.logits = logits, c.dev = dev, c.stop = stop;
+    const bool ok = g_hgate.call(c, err);
+    done = c.done;
+    return ok;
+}
+}  // namespace ik2::host
+#endif

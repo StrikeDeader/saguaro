@@ -20,6 +20,13 @@
 #include <sys/mman.h>
 #endif
 
+// AMD on Linux: ROCm keeps a range's registration in the driver after hipHostUnregister returned success, and the
+// driver faults the discarded pages in again some ms later (RX 9070 XT, ROCm 7.1; tools/card_tests/host_lock_probe.cpp).
+// So a range given back is also locked, and commit_range opens it again before the next registration.
+#if (defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && defined(__linux__) && !defined(SAGUARO_RANGE_LOCK)
+#define SAGUARO_RANGE_LOCK 1
+#endif
+
 namespace strata::platform {
 
 /// `bytes` of address space, no RAM; nullptr when refused.
@@ -47,6 +54,8 @@ inline void release_range(void* p, uint64_t bytes) {
 inline bool commit_range(void* p, uint64_t bytes) {
 #if defined(_WIN32)
     return ::VirtualAlloc(p, (SIZE_T) bytes, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+#elif defined(SAGUARO_RANGE_LOCK)
+    return ::mprotect(p, (size_t) bytes, PROT_READ | PROT_WRITE) == 0;   // (discard_range locked it)
 #else
     (void) p, (void) bytes;
     return true;
@@ -61,6 +70,9 @@ inline int discard_range(void* p, uint64_t bytes) {
 #if defined(_WIN32)
     return ::VirtualFree(p, (SIZE_T) bytes, MEM_DECOMMIT) ? 0 : (int) ::GetLastError();
 #else
+#if defined(SAGUARO_RANGE_LOCK)
+    if (::mprotect(p, (size_t) bytes, PROT_NONE) != 0) return errno;
+#endif
     return ::madvise(p, (size_t) bytes, MADV_DONTNEED) == 0 ? 0 : errno;
 #endif
 }

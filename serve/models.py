@@ -41,6 +41,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # (the families/ descriptors at the root)
 import config_names  # noqa: E402  (tools/) the config name family: saguaro-<model>.json, the old maya- one found too
+import config_values as CV  # noqa: E402  (tools/) where a config keeps its context, answers at once, cards and files
 import data_folders  # noqa: E402  (tools/) the data folder beside the project: saguaro-data, else Saguaro-data, else
 #  Maya-data, else saguaro-data (the one rule; models_dirs lists every one that exists for the leftover scan)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see, and each config's family
@@ -117,6 +118,10 @@ IK2_KEYS = ("context", "images", "gpus", "env", "prefill_chunk", "cpu_threads", 
 HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
 LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "prefill_chunk", "cpu_threads",
              "parallel")                                                           # saguaro-ling's own (--parallel, L9)
+HOST_KEYS = ("context", "images", "gpus", "env", "parallel", "draft")   # the model host's (saguaro-model): Muse Glimmer,
+#                                                                      NemoChonk; keys of the config, not arguments
+HOST_MAX_PARALLEL = 256                                           # (its driver's MAX_SLOTS)
+HOST_DRAFTER = {"glimmer": "dflash2", "mistral5": "mtp"}
 HY4_KV = ("auto", "q8", "f16")                                    # saguaro-hy4 --kv (the latent cache's rows)
 LING_KV = ("f16", "q8")                                           # saguaro-ling --kv (fp16 / q8, its own two)
 # what the other engines have and these do not, said in plain words when a client asks for it
@@ -125,6 +130,7 @@ ONE_AT_A_TIME = {"hy4": "Answers at once: Hy4-Flash answers one request at a tim
 IK2_KV = ("f16", "fp8")                                           # saguaro-ik2's SAGUARO_IK2_KV (f16: its own)
 IK2_OTHER_ENV = re.compile(r"^SAGUARO_(?:GLM|MM3|DS4)_")         # another engine's settings: not added to its configs
 from families import ik2 as IK2F  # noqa: E402  where drafting runs: the family descriptor's own rules
+from families import glimmer as GLIMMERF, nemochonk as NEMOF  # noqa: E402  the model host's two: their contexts
 from families import ling as LINGF  # noqa: E402  Ling-3.2-air: the cache's rows, where they are read from
 
 
@@ -164,20 +170,7 @@ def ik2_chunk_max(cfg: dict, args: list, kv: str) -> int | None:
 
 
 # ------------------------------------------------------------------ the engine's arguments
-def flag(args: list, name: str, default=None):
-    """The value after `name` in the arguments, else `default`."""
-    args = [str(a) for a in args]
-    return args[args.index(name) + 1] if name in args[:-1] else default
-
-
-def set_flag(args: list, name: str, value) -> list:
-    """The arguments with `name value` (replaced where it was, else added at the end)."""
-    out = [str(a) for a in args]
-    if name in out[:-1]:
-        out[out.index(name) + 1] = str(value)
-    else:
-        out += [name, str(value)]
-    return out
+flag, set_flag, qfn_yarn_follow = CV.flag, CV.set_flag, CV.qfn_yarn_follow
 
 
 def drop_flag(args: list, name: str) -> list:
@@ -224,6 +217,7 @@ def gpus_of(cfg: dict) -> list:
 
 
 def pack_of(cfg: dict) -> Path | None:
+    """The pack folder Saguaro built (None: an engine that reads the GGUF itself)."""
     args = cfg.get("args") or []
     p = flag(args, "--glm-pack") or flag(args, "--pack")
     return Path(p) if p else None
@@ -231,8 +225,10 @@ def pack_of(cfg: dict) -> Path | None:
 
 def model_file_of(cfg: dict) -> Path | None:
     """Inkling 2's GGUF (saguaro-ik2 reads it in place: --model, no pack), Ling-3.2-air's (--gguf, the file or the
-    first shard of its set; -m is the engine's own short form of --model) or, on a Mac, GLM-5.3-Flash's (maya-metal
-    reads the GGUF files in place: --gguf, no pack)."""
+    first shard of its set; -m is the engine's own short form of --model), the model host's ("pack": the same) or, on a
+    Mac, GLM-5.3-Flash's (maya-metal reads the GGUF files in place: --gguf, no pack)."""
+    if CV.is_model_host(cfg):
+        return CV.host_pack(cfg)
     args = cfg.get("args") or []
     fam = family(cfg)
     if fam == "ik2":
@@ -249,6 +245,8 @@ def model_file_of(cfg: dict) -> Path | None:
 def home_of(cfg: dict) -> Path | None:
     """The folder Saguaro built beside a config's model files: its pack - or, for Inkling 2 and Ling-3.2-air, the
     setup's saguaro-ik2 / saguaro-ling folder (its tokenizer and the record of the GGUF it was made from)."""
+    if CV.is_model_host(cfg):                          # (nothing built: the GGUF, in its own folder)
+        return CV.host_pack(cfg)
     pack = pack_of(cfg)
     if pack is not None or family(cfg) not in ("ik2", "ling") or not cfg.get("tokenizer"):
         return pack
@@ -304,10 +302,12 @@ def ling_draft_of(args: list) -> str:
 # ------------------------------------------------------------------ the context a model was trained for
 def trained_context(model_dir) -> int | None:
     """The context the model was trained for (`<arch>.context_length` in its first GGUF's header; GLM-5.3-Flash:
-    1,048,576): the top of the dashboard's Context size.  None when there is no readable GGUF."""
+    1,048,576): the top of the dashboard's Context size.  `model_dir`: the model's folder, or its GGUF (the model
+    host's: a drafter's GGUF may lie beside it).  None when there is no readable GGUF."""
     try:
         from gguf_reader import GGUFFile                # (tools/, on the path above)
-        shards = sorted(Path(model_dir).glob("*-00001-of-*.gguf")) or sorted(Path(model_dir).glob("*.gguf"))
+        d = Path(model_dir)
+        shards = [d] if d.is_file() else sorted(d.glob("*-00001-of-*.gguf")) or sorted(d.glob("*.gguf"))
         if not shards:
             return None
         md = GGUFFile(shards[0]).metadata
@@ -342,7 +342,11 @@ def trained_context_of(cfg: dict) -> int | None:
     """A config's model's trained context, as the server reads it when it runs that config (GLM: its GGUF header
     beside --glm-pack; DeepSeek and MiniMax: --pack's own file); kept once found (a header read is not free)."""
     args = [str(x) for x in cfg.get("args") or []]
-    if "--glm-pack" in args[:-1]:
+    if CV.is_model_host(cfg):
+        if CV.host_pack(cfg) is None:
+            return None
+        key, read_it = ("gguf", str(CV.host_pack(cfg))), trained_context
+    elif "--glm-pack" in args[:-1]:
         key, read_it = ("gguf", str(Path(args[args.index("--glm-pack") + 1]).resolve().parent)), trained_context
     elif "--pack" in args[:-1]:
         key, read_it = ("pack", args[args.index("--pack") + 1]), trained_context_ds4
@@ -461,6 +465,10 @@ def qfn_max_parallel(cfg: dict) -> int:
 
 def choices(cfg: dict) -> dict:
     """What this config can be set to beyond what it is: a drafter and an image encoder that exist on this PC."""
+    if CV.is_model_host(cfg):                          # (images: nothing to switch, the host reads what the config names)
+        has = bool(cfg.get("mtp_pack")) or _int(cfg.get("draft"), 0) > 0
+        return {"draft": ([HOST_DRAFTER.get(family(cfg), "mtp")] if has else []) + ["none"],
+                "max_parallel": HOST_MAX_PARALLEL, "images": False}
     if family(cfg) == "ik2" and cfg.get("backend") == "intel":   # (Intel: plain decoding, text only for now)
         return {"draft": ["none"], "images": False}
     if family(cfg) == "ik2":                           # (images: its "vision" entry, on or kept off)
@@ -521,18 +529,20 @@ def settings_of(cfg: dict) -> dict:
 def _settings_of(cfg: dict) -> dict:
     args = cfg.get("args") or []
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
-    out = {"context": _int(flag(args, "--max-context"), 32768), "gpus": gpus_of(cfg), "env": env}
+    out = {"context": CV.context_of(cfg, 32768), "gpus": gpus_of(cfg), "env": env}
+    if CV.is_model_host(cfg):                          # (no "parallel": the host's own 2)
+        out.update(images=bool(cfg.get("mmproj")), parallel=CV.parallel_of(cfg, 2),
+                   draft=HOST_DRAFTER.get(family(cfg), "mtp") if _int(cfg.get("draft"), 0) > 0 else "none")
+        return out
     if family(cfg) == "ik2":                           # (saguaro-ik2: --ctx is its other name for --max-context)
-        out.update(context=_int(flag(args, "--max-context") or flag(args, "--ctx"), 32768),
-                   images=bool(cfg.get("vision")), prefill_chunk=_int(flag(args, "--chunk")),
+        out.update(images=bool(cfg.get("vision")), prefill_chunk=_int(flag(args, "--chunk")),
                    cpu_threads=_int(flag(args, "--threads")), draft=ik2_draft_of(args),
                    parallel=_int(flag(args, "--parallel"), 1),
                    kv="fp8" if env.get("SAGUARO_IK2_KV") in ("fp8", "e4m3") else "f16")
         return out
     if family(cfg) == "ling":                          # (saguaro-ling's own defaults where the config names none;
                                                        #  like saguaro-ik2, it takes --ctx for --max-context)
-        out.update(context=_int(flag(args, "--max-context") or flag(args, "--ctx"), 32768),
-                   images=bool(flag(args, "--mmproj")) and flag(args, "--vision") != "off",
+        out.update(images=bool(flag(args, "--mmproj")) and flag(args, "--vision") != "off",
                    kv=LINGF.normalize_kv(flag(args, "--kv", LINGF.DEFAULT_KV)), draft=ling_draft_of(args),
                    # (L9: --parallel N on the config: N conversations at once on the elastic cache; none: solo)
                    parallel=_int(flag(args, "--parallel"), 1), prefill_chunk=_int(flag(args, "--prefill-chunk")),
@@ -629,24 +639,6 @@ def _dec(s: dict, key: str, lo: float, hi: float, what: str):
     return v
 
 
-def qfn_yarn_follow(args: list) -> list:
-    """The QFN args with --rope-scale kept in step with --max-context: past the config's own --yarn-orig-ctx
-    the elastic YaRN extension reaches max / orig, so a context of 1M needs --rope-scale 4 (512K: 2,
-    384K: 1.5; the engine parses the factor as a double, so it is written as computed, never rounded).  At or
-    below it, and on a config without the YaRN pair, the args come back as they are (inside the trained
-    context the elastic engine never reads the YaRN table, so the written factor stays).  One rule for every
-    writer of a QFN context: the Models page (apply), the running server saving a live slider move
-    (serve/admin.py's _save_context - a 1M move that saved only --max-context left the next start spawning a
-    context its factor cannot reach, under-scaled and silent), and the driver rewriting its spawn command
-    (serve/qfn_engine.py's set_context, whose copy of this rule it matches - gate on the config's own
-    orig and compute with the same number, review finding 3: the constant gate could hand a hand-edited
-    config a factor under 1, which the engine refuses)."""
-    yctx, yorig = _int(flag(args, "--max-context"), 0), _int(flag(args, "--yarn-orig-ctx"), 0)
-    if yorig > 0 and yctx > yorig and flag(args, "--rope-scaling") == "yarn":
-        return set_flag(args, "--rope-scale", "%g" % (yctx / yorig))
-    return args
-
-
 def apply(cfg: dict, settings: dict) -> dict:
     """The config with `settings` written into it (a ValueError says what is wrong, nothing changed).  Keys left out
     keep the config's value.  ram_budget (RAM for Saguaro): the menu's recipe, after the engine's own settings."""
@@ -674,7 +666,8 @@ def _apply(cfg: dict, settings: dict) -> dict:
         raise ValueError("the settings must be a JSON object")
     fam = family(cfg)
     ds4 = fam == "deepseek"
-    known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qfn": QFN_KEYS, "ik2": IK2_KEYS,
+    host = CV.is_model_host(cfg)
+    known = HOST_KEYS if host else {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qfn": QFN_KEYS, "ik2": IK2_KEYS,
              "hy4": HY4_KEYS, "ling": LING_KEYS}.get(fam, GLM_KEYS)   # (QFN has its own field set: QFN_KEYS)
     if fam in ONE_AT_A_TIME and settings.get("parallel") not in (None, "", 1):
         raise ValueError(ONE_AT_A_TIME[fam])
@@ -686,11 +679,8 @@ def _apply(cfg: dict, settings: dict) -> dict:
     s = {**settings_of(cfg), **settings}
     can = choices(cfg)
     out = copy.deepcopy(cfg)
-    args = [str(a) for a in out.get("args") or []]
-    # (saguaro-ik2's and saguaro-ling's --ctx: a config that names its context so keeps the one flag)
-    ctx_flag = "--ctx" if fam in ("ik2", "ling") and "--ctx" in args[:-1] and "--max-context" not in args[:-1] \
-        else "--max-context"
-    args = set_flag(args, ctx_flag, _num(s, "context", 1024, 1048576, "Context size", none_ok=False))
+    CV.set_context(out, _num(s, "context", 1024, 1048576, "Context size", none_ok=False))
+    args = out.get("args") or []
 
     gpus = s.get("gpus")
     if not isinstance(gpus, list) or not gpus or not all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g < 64
@@ -699,7 +689,9 @@ def _apply(cfg: dict, settings: dict) -> dict:
     if fam == "ik2" and len(set(gpus)) > 2:
         raise ValueError("GPUs: Inkling 2 runs on one or two")
     if gpus != gpus_of(cfg):
-        out["gpu"] = sorted(set(gpus))
+        if "copies" in CV.set_gpus(out, sorted(set(gpus))):
+            raise ValueError('GPUs: this config runs several copies of the model ("copies"): its groups are for '
+                             f"{len(gpus_of(cfg))} GPUs - change them in the file")
 
     env = s.get("env") or {}
     if not isinstance(env, dict):
@@ -723,6 +715,9 @@ def _apply(cfg: dict, settings: dict) -> dict:
         out["env"] = clean
     else:
         out.pop("env", None)
+
+    if host:
+        return _apply_host(out, cfg, s, can)
 
     reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "ik2", "hy4") else None
     if fam == "hy4":
@@ -1019,6 +1014,38 @@ def _apply(cfg: dict, settings: dict) -> dict:
     return out
 
 
+def _apply_host(out: dict, cfg: dict, s: dict, can: dict) -> dict:
+    """The model host's own settings, into its config's keys."""
+    was = _settings_of(cfg)
+    par = _num(s, "parallel", 1, HOST_MAX_PARALLEL, "Answers at once", none_ok=False)
+    if par != was["parallel"]:
+        CV.set_parallel(out, par)
+    if s.get("draft") not in can["draft"]:
+        raise ValueError("Drafting: this model was set up without its drafter (the setup adds it)"
+                         if can["draft"] == ["none"] else f"Drafting: {' or '.join(can['draft'])}")
+    if s["draft"] != was["draft"]:
+        if s["draft"] == "none":
+            out["draft"] = 0
+        elif family(cfg) == "glimmer":
+            from tools.glimmer import setup as GL
+            out["draft"] = GL.DRAFT
+        else:
+            from tools.nemochonk import setup as NC
+            out["draft"] = NC.DRAFT
+    if bool(s.get("images")) != was["images"]:
+        raise ValueError("Images: this model reads text only here")
+    return out
+
+
+def as_set_up(cfg: dict) -> dict | None:
+    """The settings the setup wrote, kept at the page's first change (installer.as_set_up).  None: none kept - or, for
+    the model host, one kept up to 1.4.2, which read another engine's settings out of its config."""
+    was = (cfg.get("installer") or {}).get("as_set_up")
+    if not isinstance(was, dict) or (CV.is_model_host(cfg) and set(was) - set(HOST_KEYS)):
+        return None
+    return was
+
+
 def shown_env(env: dict | None) -> dict:
     """A config's environment as the page gets it: a secret's value (a name with key, token, secret or password in it,
     as the server's report leaves them out) masked - a save that sends the mask back keeps the config's value."""
@@ -1031,7 +1058,11 @@ def shown_settings(cfg: dict) -> dict:
 
 def command(cfg: dict) -> dict:
     """What the config runs: the engine, its arguments and its environment (the page's preview, secrets masked)."""
-    return {"exe": Path(str(cfg.get("exe") or "maya")).name, "args": [str(a) for a in cfg.get("args") or []],
+    args = [str(a) for a in cfg.get("args") or []]
+    if CV.is_model_host(cfg):
+        from serve.model_host import host_args
+        args = host_args(cfg)[1:] if cfg.get("exe") and cfg.get("pack") else []
+    return {"exe": Path(str(cfg.get("exe") or "maya")).name, "args": args,
             "env": shown_env(cfg.get("env"))}
 
 
@@ -1119,6 +1150,8 @@ def quant_label(cfg: dict, path: Path) -> str:
 def missing(cfg: dict) -> str | None:
     """What keeps a config from starting (saguaro.py stops at it - a switch to it would leave no model running): None when
     its engine and pack are named and the pack is on this PC."""
+    if CV.is_model_host(cfg):
+        return CV.host_missing(cfg)
     if family(cfg) in ("ik2", "ling"):   # (its GGUF and the tokenizer folder beside it)
         gguf, tok = model_file_of(cfg), cfg.get("tokenizer")
         if not cfg.get("exe") or gguf is None:
@@ -1173,7 +1206,7 @@ def describe(path: Path, running: str | None) -> dict:
     except OSError:
         used = None
     cur = shown_settings(cfg)
-    setup = dict(inst.get("as_set_up") or cur)
+    setup = dict(as_set_up(cfg) or cur)
     if family(cfg) == "qfn":                           # (an as_set_up from before QFN's own field set: its CYBER-
         setup = {k: v for k, v in setup.items() if k in QFN_KEYS + ("ram_budget",)}   # FROST keys (ram_gb!) would be refused on Reset)
     setup["env"] = shown_env(setup.get("env"))
@@ -1188,12 +1221,14 @@ def describe(path: Path, running: str | None) -> dict:
             "size": hy4_size(cfg) if family(cfg) == "hy4" else folder_size(pack) if pack else files_size(gguf),
             "ok": why is None, "missing": why,
             **({"needs": needs(cfg)} if needs(cfg) else {}),
+            **({"host": True} if CV.is_model_host(cfg) else {}),   # (the page shows the model host's settings)
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             **({"ram_budget": ram_budget_menu(cfg)} if ram_budget_menu(cfg) else {}),
             "contexts": (ERNIE_CONTEXTS if maya_quants.ernie_key(cfg) else
                          {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS,
                           "qfn": QFN_CONTEXTS, "hy4": HY4_CONTEXTS, "ik2": IK2_CONTEXTS,
-                          "ling": LING_CONTEXTS}.get(family(cfg), CONTEXTS)),
+                          "ling": LING_CONTEXTS, "glimmer": GLIMMERF.CONTEXTS,
+                          "mistral5": NEMOF.CONTEXTS}.get(family(cfg), CONTEXTS)),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": context_range(trained_context_of(cfg), cur.get("context"),
                                            {"deepseek": "ds4", "minimax": "mm3", "hy4": "hy4",
@@ -1224,8 +1259,13 @@ def machine_gpus(backend: str = "cuda") -> list:
     return found
 
 
+def described(root: Path, running: str | None) -> list:
+    """The installed models alone: files only, no question to the GPU driver (it can hang while a card is busy)."""
+    return [describe(p, running) for p in config_paths(root)]
+
+
 def listing(root: Path, running: str | None) -> dict:
-    models = [describe(p, running) for p in config_paths(root)]
+    models = described(root, running)
     backend = next((m["backend"] for m in models if m["running"]), models[0]["backend"] if models else "cuda")
     gpus = machine_gpus(backend)
     seen = {g["index"] for g in gpus}
@@ -1261,12 +1301,12 @@ def _commit(path: Path, cfg: dict, new: dict) -> dict:
     """`new` written over the config at `path` (`cfg` as it was): its settings before kept beside it (<config>.prev), and
     the first time the page changes it, what the setup wrote (installer.as_set_up).  "changed": the engine's command or
     environment is not what it was - a restart is due (a Turbo marker alone is not one)."""
-    engine = ("args", "env", "gpu", "vision", "vision_off", "parallel")
+    engine = ("args", "env", "gpu", "vision", "vision_off", "parallel", "max_context", "devices", "draft", "numa", "p2p")
     changed = any(new.get(k) != cfg.get(k) for k in engine)
     if new == cfg:
         return {"changed": False}
     inst = new.setdefault("installer", {})
-    if "as_set_up" not in inst:
+    if as_set_up(cfg) is None:
         inst["as_set_up"] = settings_of(cfg)
     prev = Path(path).with_name(Path(path).name + ".prev")
     prev.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
@@ -1323,7 +1363,7 @@ TURBO_DSPARK_FAMILIES = ("deepseek", "minimax")
 # The smallest quants (GLM and DeepSeek Maya-XS, experts at 1-2 bits) keep every expert a token routes to: on 3x V100 the
 # cap gained at most 2-6% there, and GLM Maya-XS with 4 of 8 experts invented three.js classes and rambled.
 TURBO_NO_TOPK = ("maya-xs",)
-TURBO_NONE = ("ik2", "hy4")                         # no Turbo: neither engine skips experts; no drafter set up
+TURBO_NONE = ("ik2", "hy4", "glimmer", "mistral5")  # no Turbo: none of these engines skips experts
 
 
 def turbo_smallest_quant(cfg: dict) -> bool:
@@ -1400,8 +1440,8 @@ def turbo_enable(path: Path) -> dict:
     if turbo_on(cfg):
         raise ValueError("Turbo is already on")
     if family(cfg) in TURBO_NONE:
-        raise ValueError(f"Turbo: {'Hy4-Flash' if family(cfg) == 'hy4' else 'Inkling 2'}'s engine has none (no expert "
-                         "skipping, one answer at a time)")
+        name = maya_quants.SHOWN.get(family(cfg), "this model")
+        raise ValueError(f"Turbo: {name}'s engine has none (no expert skipping)")
     cur, patch = settings_of(cfg), turbo_patch(cfg)
     held = turbo_held(patch)                           # (the server admits one answer at a time: nothing to start again)
     if held:
@@ -1534,7 +1574,7 @@ def runs_from(cfg: dict) -> list:
     """Every path a config runs from: its pack and the model files in it, its drafter, image encoder and tokenizer, and
     the folder or GGUF its setup named."""
     pack = pack_of(cfg)
-    found = ([pack] + pack_shards(pack)) if pack else []
+    found = ([pack] + pack_shards(pack)) if pack else CV.host_files(cfg)
     inst = cfg.get("installer") or {}
     found += [Path(inst[k]) for k in ("model_dir", "gguf", "gguf_dir") if isinstance(inst.get(k), str) and inst[k]]
     found += [Path(v) for v in (flag(cfg.get("args") or [], "--dflash"), flag(cfg.get("args") or [], "--mtp"),
@@ -1620,14 +1660,16 @@ def delete_plan(root: Path, path: Path) -> dict:
             and not _within(Path.home().resolve(), folder)):
         add(folder, "folder")                           # (its own folder: the files, the pack, the image encoder)
     else:                                               # (a folder other models' files are in too, or your own)
-        if not shared(pack):
+        host = CV.is_model_host(cfg)
+        if not host and not shared(pack):
             add(pack, "pack")
         if downloaded:
-            for f in pack_shards(pack):
+            for f in map(_res, CV.host_files(cfg)) if host else pack_shards(pack):
                 if not shared(f):
                     add(f, "gguf")
         else:
-            out["kept"].append(f"Your own model files in {folder} stay; only the pack Saguaro built from them goes.")
+            out["kept"].append(f"Your own model files in {folder} stay" +
+                               ("." if host else "; only the pack Saguaro built from them goes."))
     for v in map(_res, vision_files(cfg)):
         if v is not None and _within(v, models) and not shared(v):
             add(v, "vision")

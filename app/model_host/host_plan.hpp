@@ -9,11 +9,15 @@
 // state at the full context on that card, the logits window on the head's card.  Pure: no allocation, no device.
 #pragma once
 
+#include "saguaro/config/tuning_table_generated.hpp"
+#include "saguaro/conv/store.hpp"
 #include "saguaro/exec/facts.hpp"
+#include "saguaro/mem/evictable.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/mem/planner.hpp"
 #include "saguaro/mem/pressure.hpp"
 #include "saguaro/model/model.hpp"
+#include "saguaro/sched/img1.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -21,6 +25,7 @@
 #include <cstdlib>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -38,7 +43,7 @@ inline constexpr uint64_t kCardMarginBytes = 256ull << 20;
 // run_main's value, a PCIe 3.0 x16 peer copy.
 inline constexpr double kPeerGbs = 10.0;
 
-// The facts for `devices` (in their order): VRAM from the memory seat's total, the NUMA node and the P2P pairs from
+// The facts for `devices` (in their order): VRAM and the compute capability from the memory seat, the NUMA node and the P2P pairs from
 // the flags when given (`numa`: one node per device; `p2p`: device-id pairs), else the seat's probe.
 inline exec::TopologyFacts topology_of(const std::vector<int>& devices, const std::vector<int>& numa,
                                        const std::vector<std::pair<int, int>>& p2p, bool p2p_given,
@@ -54,6 +59,7 @@ inline exec::TopologyFacts topology_of(const std::vector<int>& devices, const st
         memory.mem_info(devices[i], &fr, &tot);
         f.vram_bytes = tot;
         f.numa_node = i < numa.size() ? numa[i] : memory.numa_node(devices[i]);
+        memory.compute_capability(devices[i], &f.cc_major, &f.cc_minor);   // (not known: 0)
         t.devices.push_back(f);
     }
     if (p2p_given) {
@@ -120,6 +126,12 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
             d.expert_bytes += (uint64_t) dp.cache_slots * dp.cache_slot_bytes;
         }
     }
+    d.expert_ram_bytes = pl.expert_ram_bytes;
+    d.expert_ram_whole = pl.expert_ram_whole;
+    d.expert_ram_pinned = pl.expert_ram_pinned;
+    d.expert_ram_must = pl.expert_ram_must;
+    d.expert_ram_always = pl.expert_ram_always;
+    d.expert_file_bytes = pl.expert_file_bytes;
     const bool windowing = window > 0 && (ctx <= 0 || window < ctx);
     const uint64_t R = (uint64_t) std::max(1, rows);
     const uint64_t cells = (uint64_t) std::max<int64_t>(1, ctx);
@@ -135,6 +147,12 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
         if (pdev[k] < 0) {   // the host tier: per cell in the pinned total, fixed in the host's overhead
             d.kv_bytes_per_token += p.bytes_per_cell;
             d.overhead_host_bytes += p.fixed_bytes * R;
+            if (windowing && p.pinned) {   // (its card's node: the one that runs its layers; past them - a drafter - the last)
+                const model::DevicePlace* at = &pl.devices.back();
+                for (const model::DevicePlace& dp : pl.devices)
+                    if (p.layers.begin >= dp.layers.begin && p.layers.begin < dp.layers.end) at = &dp;
+                d.device_pinned_bytes_per_token[(size_t) index_of(devices, at->dev)] += p.bytes_per_cell;
+            }
             continue;
         }
         const int i = index_of(devices, pdev[k]);
@@ -167,7 +185,7 @@ inline std::string card_demand(const model::ModelSpec& s, const std::vector<int>
     // host-pictures-141 step 3: the tower's loan is booked in the plan (D-031) - the planner counts it into
     // the first card's must and the K/V guarantee yields to it (Q9: the weights stay in the tower's RAM and
     // go to the card per encode; only the activations are a loan)
-    if (s.vision) d.vision_loan_bytes = s.vision->peak_bytes;
+    if (s.vision) d.vision_loan_bytes = s.vision->peak_bytes, d.overhead_host_bytes += sched::kPicCacheBytes;
     *out = std::move(d);
     return {};
 }
@@ -383,6 +401,21 @@ inline CacheFit cache_fit(const model::ModelSpec& s, const std::vector<int>& dev
     return f;
 }
 
+// The bytes of the experts the cards hold with every conversation at the context (what the RAM store's grant is taken
+// against: an expert that gives way later is served from RAM too).
+inline uint64_t cards_experts(const CacheFit& f) {
+    uint64_t b = 0;
+    for (size_t i = 0; i < f.full.size(); ++i) b += (uint64_t) std::max<int64_t>(0, f.full[i]) * f.slot_bytes[i];
+    return b;
+}
+
+// The host RAM the conversations may take (parked chats and host tiers, F8): the host's room less what the experts were
+// granted, or what they hold after the load where the family says it (Model::expert_ram_held). At least 1: 0 means no limit.
+inline uint64_t chats_room(const mem::PlanResult& r, int64_t held = -1) {
+    const uint64_t experts = held >= 0 ? (uint64_t) held : r.expert_ram_asked ? r.expert_ram : 0;
+    return r.host_capacity > experts ? r.host_capacity - experts : 1;
+}
+
 inline std::string cache_lines(const CacheFit& f, const std::vector<int>& devices) {
     std::string o;
     for (size_t i = 0; i < devices.size() && i < f.slots.size(); ++i)
@@ -398,6 +431,17 @@ inline std::string cache_lines(const CacheFit& f, const std::vector<int>& device
                                     (f.width[i] > 0 ? " (" + std::to_string(f.width[i]) + " wide)" : std::string())
                               : std::string()) + "\n";
     return o;
+}
+
+// Why this family does not keep its K/V in the format asked for (empty: it does, or none was named).
+inline std::string kv_refusal(const model::ModelSpec& s, const std::string& kv) {
+    if (kv.empty() || s.info.vocab <= 0) return {};   // (a pack that did not read: bind names that)
+    std::string known;
+    for (const std::string& f : s.caps.kv_formats) {
+        if (f == kv) return {};
+        known += (known.empty() ? "" : ", ") + f;
+    }
+    return "family '" + s.info.family + "' has no K/V format '" + kv + "' (" + (known.empty() ? "it offers no choice" : known) + ")";
 }
 
 // What each card holds now against what the plan booked for it (the device seat): `base` its bytes in use before the
@@ -419,6 +463,15 @@ inline std::vector<uint64_t> cache_bytes(const CacheFit& f) {
     return b;
 }
 
+// The compiled give-way table's rank for a step id, or -1 (a wiring error: the id is not in the table).  The
+// ids are the table's own wording (config::kGiveWayOrder's `id`), read from there and never retyped (D-002);
+// QFN's give_way_rank, engines/qfn/src/program/evict_conversations.hpp:58-62, the host's copy of it.
+inline int give_way_rank(std::string_view id) {
+    for (const config::GiveWayStep& s : config::kGiveWayOrder)
+        if (id == s.id) return s.rank;
+    return -1;
+}
+
 // Book as used, per card (QFN's give-way against its resident budget): `state` is what the plan left the
 // conversations past the card's must and its cache at load; a growth past it makes the family's cache give way
 // (the budget grows by what it gave), a quiet point takes back what the conversations no longer fill. The cache
@@ -430,8 +483,23 @@ struct CardBudget {
     std::vector<int> devs;
     std::vector<uint64_t> state, room, given;
     std::vector<char> gave;   // a give-way since the last quiet point
+    std::vector<uint64_t> lent;   // of `given`, what the picture encoder has: no conversation's budget meanwhile
     std::vector<char> floor_said;
     std::function<uint64_t(int dev, uint64_t bytes)> give_way, take_back;   // the family's (Model::give_way/take_back)
+    // SAGUARO_HOST_GIVEWAY_TABLE (ref/ELASTIC-HOST-PLAN.md 5.1): the compiled give-way table's sources.  Each
+    // answers one of config::kGiveWayOrder's ranks (`rank`, read by give_way_rank from the table's ids); the walk
+    // asks them in the table's order, not the single give_way at one floor.  `cache`: this source is the card's own
+    // cache - its give is at most down to the floor in whole slots (G3) and is booked into state/given; the other
+    // ranks give host RAM (saved copies, the expert RAM tier), which frees no card byte: logged with their rank,
+    // not booked.  Empty (the switch off): make_room is the single give_way path below, byte for byte.
+    struct Source {
+        int rank = 0;
+        std::string owner;
+        bool cache = false;
+        std::function<uint64_t(int dev, uint64_t want)> release;
+    };
+    std::vector<Source> sources;
+    bool table = false;
     uint64_t floor_hits = 0;
     std::string name = "expert cache";
 
@@ -441,6 +509,7 @@ struct CardBudget {
         state = st;
         state.resize(d.size(), 0);
         room.assign(d.size(), 0);
+        lent.assign(d.size(), 0);
         given.assign(d.size(), 0);
         gave.assign(d.size(), 0);
         floor_said.assign(d.size(), 0);
@@ -461,13 +530,16 @@ struct CardBudget {
         return used + bytes > b ? used + bytes - b : 0;
     }
     // `bytes` more on `dev` beside `used`: the cache gives way what the budget is short (failed: the card refused
-    // it, `bytes` itself), at most down to its floor; the bytes it gave
-    uint64_t make_room(int dev, uint64_t used, uint64_t bytes, bool failed) {
+    // it, `bytes` itself), at most down to its floor; the bytes it gave.  `conv` is the conversation the
+    // allocation is for (0: none - the give still logs, with for_conv=0).  `least`: what the family wants given for it
+    // (Model::short_of).
+    uint64_t make_room(int dev, uint64_t used, uint64_t bytes, bool failed, uint64_t conv = 0, uint64_t least = 0) {
+        if (table && !sources.empty()) return make_room_table(dev, used, bytes, failed, conv);
         const int i = index(dev);
         if (i < 0 || !give_way) return 0;
         const size_t k = (size_t) i;
         uint64_t want = failed ? bytes : shortfall(dev, used, bytes);
-        if (!want) return 0;
+        if (!want && !least) return 0;
         const uint64_t left = room[k] > given[k] ? room[k] - given[k] : 0;
         const uint64_t cap = slot[k] ? left / slot[k] * slot[k] : left;   // (whole slots: the family rounds up)
         if (want > cap) {
@@ -477,37 +549,237 @@ struct CardBudget {
                              "refused past it (it parks, or the request fails)\n", dev, name.c_str(), (double) bytes / (1 << 20));
             floor_said[k] = 1;
             want = cap;
-            if (!want) return 0;
         }
+        want = std::max(want, std::min(least, cap));
+        if (!want) return 0;
         const uint64_t got = give_way(dev, want);
         state[k] += got;
         given[k] += got;
         if (got) gave[k] = 1;
         if (got || failed)
-            std::fprintf(stderr, "[host] card %d: the %s gave way %.2f MiB for a conversation's %.2f MiB%s\n",
-                         dev, name.c_str(), (double) got / (1 << 20), (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
+            std::fprintf(stderr, "[host] card %d: mem.give owner=%s bytes=%llu (%.2f MiB) for_conv=%llu for a "
+                                 "conversation's %.2f MiB%s\n",
+                         dev, name.c_str(), (unsigned long long) got, (double) got / (1 << 20),
+                         (unsigned long long) conv, (double) bytes / (1 << 20), failed ? " (the card refused it)" : "");
         return got;
     }
+    // The picture encoder's room: the cache gives way for it down to its floor.
+    uint64_t lend(int dev, uint64_t bytes) {
+        const int i = index(dev);
+        if (i < 0 || !give_way) return 0;
+        const size_t k = (size_t) i;
+        const uint64_t left = room[k] > given[k] ? room[k] - given[k] : 0;
+        const uint64_t want = slot[k] ? std::min((bytes + slot[k] - 1) / slot[k] * slot[k], left / slot[k] * slot[k]) : std::min(bytes, left);
+        if (want == 0) return 0;
+        const uint64_t got = give_way(dev, want);
+        given[k] += got;
+        lent[k] += got;
+        std::fprintf(stderr, "[host] card %d: mem.give owner=%s bytes=%llu (%.2f MiB) for the picture encoder\n", dev, name.c_str(),
+                     (unsigned long long) got, (double) got / (1 << 20));
+        return got;
+    }
+    void lend_back(int dev) {   // (the next quiet point gives it to the cache)
+        const int i = index(dev);
+        if (i < 0) return;
+        state[(size_t) i] += lent[(size_t) i];
+        lent[(size_t) i] = 0;
+    }
     // a quiet point: the budget the conversations no longer fill back to the cache; the bytes it took
-    uint64_t quiet(int dev, uint64_t used) {
+    // `settled`: no chat is opening or being read, so a give-way just before is no growth under way; `least`: less than
+    // that is not worth landing the steps for.
+    uint64_t quiet(int dev, uint64_t used, bool settled = false, uint64_t least = 0) {
         const int i = index(dev);
         if (i < 0 || !take_back) return 0;
         const size_t k = (size_t) i;
-        if (gave[k]) return gave[k] = 0, 0;   // (a growth under way: the next quiet point)
-        if (state[k] <= used) return 0;
+        if (std::exchange(gave[k], 0) && !settled) return 0;   // (a growth under way: the next quiet point)
+        if (state[k] <= used || state[k] - used < least) return 0;
         const uint64_t got = take_back(dev, state[k] - used);
         state[k] -= std::min(state[k], got);
         room[k] += got > given[k] ? got - given[k] : 0;   // (past the load's size: it can give that way too)
         given[k] -= std::min(given[k], got);
         if (got) {
             floor_said[k] = 0;
-            std::fprintf(stderr, "[host] card %d: the %s took back %.2f MiB\n", dev, name.c_str(), (double) got / (1 << 20));
+            std::fprintf(stderr, "[host] card %d: mem.take_back owner=%s bytes=%llu (%.2f MiB) for_conv=none\n",
+                         dev, name.c_str(), (unsigned long long) got, (double) got / (1 << 20));
         }
         return got;
     }
 
 private:
     std::vector<uint64_t> slot;
+
+    // The table walk (SAGUARO_HOST_GIVEWAY_TABLE): the compiled give-way order (config::kGiveWayOrder) through its
+    // ranks 1..7, each rank's source asked for what is still wanted - the Broker's walk
+    // (runtime/mem/broker.hpp:368-393, give_through_table) over the host's sources, with the card's own floor (G3)
+    // on the cache rank.  Ranks with no source here (page cache, PLE rows, and the idle-VRAM split of ranks 3/6,
+    // which is the Store's idle pass's job) are passed over; ranks 8/9 pause rather than give (SCHED-9), so the
+    // walk ends and the request waits as it does today - a running answer never ends because of the walk.  The
+    // cache rank's give is booked into state/given as the single give_way's is; the RAM ranks' (saved copies, the
+    // expert RAM tier) free host RAM, not card bytes: logged with their rank, not booked.  The bytes given, every
+    // rank.  One mem.give line per rank that gave, with its owner and rank (the gap table's per-give logging).
+    uint64_t make_room_table(int dev, uint64_t used, uint64_t bytes, bool failed, uint64_t conv) {
+        const int i = index(dev);
+        if (i < 0) return 0;
+        const size_t k = (size_t) i;
+        uint64_t want = failed ? bytes : shortfall(dev, used, bytes);
+        if (!want) return 0;
+        uint64_t got = 0;
+        for (const config::GiveWayStep& step : config::kGiveWayOrder) {
+            if (!want) break;
+            if (step.rank < mem::kBrokerFirstRank) continue;   // (rank 0: idle time only)
+            if (step.rank > mem::kBrokerLastRank) break;       // (ranks 8/9 pause rather than give)
+            for (const Source& s : sources) {
+                if (s.rank != step.rank || !s.release) continue;
+                uint64_t ask = want;
+                if (s.cache) {
+                    const uint64_t left = room[k] > given[k] ? room[k] - given[k] : 0;
+                    const uint64_t cap = slot[k] ? left / slot[k] * slot[k] : left;   // (whole slots: the family rounds up)
+                    if (ask > cap) {
+                        ++floor_hits;
+                        if (!floor_said[k])
+                            std::fprintf(stderr, "[host] card %d: the %s is at its floor - a conversation's %.2f MiB is "
+                                         "refused past it (it parks, or the request fails)\n", dev, name.c_str(), (double) bytes / (1 << 20));
+                        floor_said[k] = 1;
+                        ask = cap;
+                    }
+                    if (!ask) continue;   // (the cache is at its floor: nothing more from it)
+                }
+                const uint64_t n = s.release(dev, ask);
+                if (!n) continue;
+                want -= n < want ? n : want;
+                got += n;
+                if (s.cache) {
+                    state[k] += n;
+                    given[k] += n;
+                }
+                std::fprintf(stderr, "[host] card %d: mem.give owner=%s bytes=%llu (%.2f MiB) for_conv=%llu rank=%d "
+                             "for a conversation's %.2f MiB\n",
+                             dev, s.owner.c_str(), (unsigned long long) n, (double) n / (1 << 20),
+                             (unsigned long long) conv, step.rank, (double) bytes / (1 << 20));
+            }
+        }
+        if (got) gave[k] = 1;
+        if (failed && !got)   // (the card refused it and nothing gave: said once, as the single path's line is)
+            std::fprintf(stderr, "[host] card %d: mem.give owner=%s bytes=0 (0.00 MiB) for_conv=%llu for a "
+                                 "conversation's %.2f MiB (the card refused it)\n",
+                         dev, name.c_str(), (unsigned long long) conv, (double) bytes / (1 << 20));
+        return got;
+    }
+};
+
+// ---- SAGUARO_HOST_WINDOW_GROWS (ref/ELASTIC-HOST-PLAN.md step 7; OFF until measured): the K/V window is
+// elastic - at a quiet point it takes free card memory (Store::resize_window), and under a card's need it gives
+// back first (Store::give_window, asked by the Store's dev_alloc before the idle parking and before the family's
+// cache gives way again) and takes last (its quiet step runs after CardBudget::quiet has taken the cache's bytes
+// back). QFN is the reference and its numbers are used, named (the plan's "use its numbers, name them"):
+//   trigger 512 MiB - engines/qfn/include/saguaro_qfn/core/vram_giveway.hpp:37 (below_bytes,
+//                     SAGUARO_VRAM_GIVEWAY_MIB): free bytes under it are the card being taken; the window gives
+//                     back BEFORE the cache gives (engines/qfn/src/program/generate.cpp's kv_window_step shrink
+//                     trigger: "the window gives back BEFORE the cache gives to the driver ... the window is the
+//                     FIRST to give (design 3.6's priority rule)").
+//   band    512 MiB - vram_giveway.hpp:41 (band_bytes): the band IS the hysteresis - a grow runs only above
+//                     trigger + band (band_top, vram_giveway.hpp:48), so a give-way that left the card AT the
+//                     band top is never grown back by the sample that sees it there (vram_giveway.hpp:60-67):
+//                     no swinging around one line.
+//   step    256 MiB - vram_giveway.hpp:44 (step_bytes): the most one round moves, either way.
+//   cell step 8192  - engines/qfn/src/core/layer.cpp:720 (g_kv_win_step, SAGUARO_KV_RESIDENT_ELASTIC_STEP): the
+//                     window's target moves in whole steps; the settle asks at most one step a round
+//                     (kvw_settle_target, engines/qfn/include/saguaro_qfn/core/kv_resident_elastic.hpp:88-92).
+// A running answer never waits for it: the grow runs only at the loop's quiet point (no row in flight -
+// runtime/sched/src/host_loop.cpp's run()), the give is one soft pass inside the allocating answer's own path.
+struct WindowGrow {
+    uint64_t trigger_bytes = 512ull << 20;
+    uint64_t band_bytes = 512ull << 20;
+    uint64_t step_bytes = 256ull << 20;
+    int64_t step_cells = 8192;
+
+    uint64_t band_top() const { return trigger_bytes + band_bytes; }
+    // The bytes the window may take at a quiet point with `free` bytes free on the card: 0 at or under the band
+    // top (the hysteresis), else the excess over it, at most `step_bytes` and at most `room` - the bytes the
+    // window can still take (Store::WindowFacts::room).
+    uint64_t grow_ask(uint64_t free_bytes, uint64_t room) const {
+        if (free_bytes <= band_top() || !room) return 0;
+        return std::min(std::min(free_bytes - band_top(), step_bytes), room);
+    }
+    // The bytes the window gives back with `free` bytes free on the card: 0 at or above the trigger (the card is
+    // not being taken), else the ask tops the card up to the band top, at most `step_bytes` and `shrinkable`.
+    uint64_t shrink_ask(uint64_t free_bytes, uint64_t shrinkable) const {
+        if (free_bytes >= trigger_bytes || !shrinkable) return 0;
+        return std::min(std::min(band_top() - free_bytes, step_bytes), shrinkable);
+    }
+};
+
+// The host's wiring of the window's elasticity (host_main.cpp: the switch's load line, StoreConfig's window_give
+// and the quiet hook). `on` is SAGUARO_HOST_WINDOW_GROWS - off until measured, and then nothing runs: the window
+// stays exactly the load's resolve_window decision. `gave` per card records a give since the last quiet point: a
+// quiet point right after a give takes nothing back - the host's own rule for the cache (CardBudget::quiet's G5)
+// and QFN's "a round that gives does not also grow" (generate.cpp's kv_window_step: the shrink half runs and
+// returns before the grow half). The quiet point's order is the plan's: the cache takes back first (CardBudget::
+// quiet ran before this), the window takes last - and only what is still free above the band top.
+struct WindowElastic {
+    WindowGrow grow;
+    bool on = false;
+    std::vector<int> devs;
+    std::vector<char> gave;
+
+    void init(const std::vector<int>& d) {
+        devs = d;
+        gave.assign(d.size(), 0);
+    }
+    int index(int dev) const {
+        for (size_t i = 0; i < devs.size(); ++i)
+            if (devs[i] == dev) return (int) i;
+        return -1;
+    }
+    // The allocation path (the Store's dev_alloc asks it): the window gives `bytes` back on `dev` first. A give
+    // arms the no-swing rule: the next quiet point takes nothing back.
+    uint64_t give(conv::Store& store, int dev, uint64_t bytes, uint64_t conv = 0) {
+        if (!on) return 0;
+        const uint64_t got = store.give_window(dev, bytes, conv);
+        if (got) {
+            const int i = index(dev);
+            if (i >= 0) gave[(size_t) i] = 1;
+        }
+        return got;
+    }
+    // The quiet point, per card - after CardBudget::quiet (the cache takes its bytes back first: the window is
+    // the last to take). Two halves in QFN's kv_window_step order: the SHRINK first (under the trigger - the card
+    // is being taken - the window gives back; a give proceeds even after a give since the last quiet point,
+    // because it is a give and not a take-back, and a round that gives does not also grow), then the GROW (above
+    // the band top the window grows into the free bytes, at most one step of whole cells - WindowGrow's numbers -
+    // bounded by what the card's records can use). No swinging: a give since the last quiet point takes NOTHING
+    // BACK - the grow half is skipped (the host's G5 rule for the cache, CardBudget::quiet, and QFN's round
+    // rule); the next quiet point with no give between takes. One log line per move (mem.grow / mem.give).
+    void quiet(conv::Store& store, mem::PartMemory& memory) {
+        if (!on) return;
+        for (size_t k = 0; k < devs.size(); ++k) {
+            const int dev = devs[k];
+            const bool gave_since = gave[k];
+            gave[k] = 0;
+            size_t fr = 0, tot = 0;
+            memory.mem_info(dev, &fr, &tot);
+            const conv::Store::WindowFacts f = store.window_facts(dev);
+            const uint64_t shrink = grow.shrink_ask(fr, f.bytes);
+            if (shrink) {
+                const uint64_t got = give(store, dev, shrink);
+                if (got) continue;   // (a round that gives does not also grow)
+            }
+            if (gave_since) continue;   // (memory given back since the last quiet point is not taken again now)
+            const uint64_t ask = grow.grow_ask(fr, f.room);
+            if (!ask) continue;
+            int64_t cells = std::max<int64_t>(1, grow.step_cells);
+            cells = std::min(cells, std::max<int64_t>(0, store.config().max_cells - 1 - f.cap));
+            if (f.records && f.cell_bytes)
+                cells = std::min<int64_t>(cells, std::max<int64_t>(0, (int64_t) (ask / (f.cell_bytes * (uint64_t) f.records))));
+            if (cells <= 0) continue;
+            std::string err;
+            const int64_t from = f.cap;
+            if (store.resize_window(f.cap + cells, err))
+                std::fprintf(stderr, "[host] card %d: mem.grow owner=kv-window cells %lld -> %lld for_conv=none - "
+                                     "the window took free card memory at a quiet point\n",
+                             dev, (long long) from, (long long) store.config().window_cells);
+        }
+    }
 };
 
 inline std::string card_use_lines(const mem::PlanResult& r, const std::vector<int>& devices, mem::PartMemory& memory,
@@ -556,6 +828,10 @@ inline std::string refusal(const mem::PlanResult& r, const std::vector<int>& dev
                " of pinned host memory, the pinned room is " + gib(r.host_pinned_capacity) +
                (r.host_pinned_capacity < r.host_capacity ? " (ROCm's TTM pages_limit, less its margin)" : "") +
                " - a smaller --max-context or --parallel, or a larger TTM pages_limit";
+    if (r.expert_ram_short) {   // (settle_expert_ram: the cards hold their part)
+        return "the experts off the cards need " + gib(r.expert_ram + r.expert_ram_short) + " of RAM, " + gib(r.expert_ram) +
+               " are left beside the conversations - a smaller --max-context or --parallel, a card that holds every expert, or more RAM";
+    }
     if (why.empty()) why = "the plan is short on " + r.largest_term + " by " + gib(r.shortfall);
     if (r.suggestions.max_context > 0)
         why += "; at --parallel " + std::to_string(r.g) + " a --max-context up to " +

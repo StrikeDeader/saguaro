@@ -300,6 +300,7 @@ export function fieldsOf(m, d) {
     hint=${glm ? "For the driver, the desktop and other programs. Empty: 700 MiB." : "Per GPU, for the driver, the desktop and other programs. Empty: the engine's own."}
     warn=${whole(d.reserve_mib) ? null : "A whole number of MiB, or empty for the default."}>
     <${Num} label="VRAM kept free" value=${d.reserve_mib} ph=${glm ? "700" : "default"} unit="MiB / GPU" on=${(v) => setDraft({reserve_mib: v})}/><//>`;
+  if (m.host) return hostFields(m, d, ch, gpus);
   if (m.family === "ik2") return ik2Fields(m, d, ch, gpus);
   if (m.family === "hy4") return hy4Fields(m, d, s, ch, images, gpus);
   if (m.family === "minimax") return mm3Fields(m, d, s, ch, images, gpus);
@@ -372,6 +373,24 @@ export function fieldsOf(m, d) {
         hint="Where the answer repeats earlier text (code edits, quotes), the words that followed it there are checked as drafts: the same answer, often much faster. Off: --suffix-draft 0.">
         <${Switch} label="Prompt lookup" on=${d.prompt_lookup} onChange=${(v) => setDraft({prompt_lookup: v})}/><//>`,
       draftConf(d, ch, 0.5)].filter(Boolean)},
+  ];
+}
+
+// The model host's (saguaro-model: Muse Glimmer, NemoChonk): serve/models.py's HOST_KEYS
+function hostFields(m, d, ch, gpus) {
+  const drafter = m.choices.draft.find((x) => x !== "none"), kvb = engineKvBytes(m, ch);
+  return [
+    {label: "Model", rows: [
+      contextRow(m, d, ch, !kvb ? {} : {vram: kvb}, ["parallel"]),
+      html`<${Row} label="Answers at once" flag="--parallel" changed=${ch("parallel")}
+        hint="The engine decodes that many conversations together; more wait their turn. Each extra one takes its share of the memory for contexts.">
+        <${Stepper} label="Answers at once" value=${d.parallel} min=${1} max=${m.choices.max_parallel} on=${(v) => setDraft({parallel: v})}/><//>`,
+      html`<${Row} label="Drafting" flag="--draft" changed=${ch("draft")}
+        hint=${drafter ? `${DRAFTS[drafter]} drafts a few tokens at a time for the model to check: the same answer, faster.`
+          : "This model was set up without its drafter: the setup adds it."}>
+        <${Seg} label="Drafting" value=${d.draft} options=${m.choices.draft.map((x) => ({id: x, label: x === "none" ? "Off" : DRAFTS[x]}))}
+          onChange=${(v) => setDraft({draft: v})}/><//>`]},
+    {label: "GPUs and memory", rows: [gpus]},
   ];
 }
 
@@ -844,9 +863,13 @@ function watchPull() {
   }, 2000);
 }
 
-async function startPull(c) {
+async function startPull(c, leaf) {
+  // a flat row pulls by its id; a tree leaf pulls by its spec (the setup's --model name + --quant <leaf>, the
+  // setup's own routing) - the pull's id is "<lowercased model>:<leaf>" (the server lowercases the family name
+  // before building it), what the progress below matches on
+  const body = leaf && c.quant ? {model: c.model, quant: leaf, detach: true} : {model: c.id, detach: true};
   try {
-    const out = await api("api/pull", {method: "POST", body: {model: c.id, detach: true}});
+    const out = await api("api/pull", {method: "POST", body});
     MS.cat.pull = out.pull;
   } catch (e) {
     toast("error", "The download did not start", e.message, 8000);
@@ -872,9 +895,17 @@ export function needsLine(m) {
 }
 function Download() {
   const C = MS.cat, p = C && C.pull, busy = pulling(p);
+  const bar = (name, mine) => {
+    if (!mine) return null;
+    const pct = p.percent != null ? p.percent : null;
+    return html`<div class="mdl-dl__bar" role=${busy ? "progressbar" : "alert"} aria-valuemin="0" aria-valuemax="100" aria-valuenow=${pct == null ? undefined : pct}
+        aria-label=${`Downloading ${name}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></div>
+      <span class="mdl-dl__txt">${p.state === "error" ? `It stopped: ${p.error}`
+        : p.total ? `${bytes(p.completed)} of ${bytes(p.total)}${pct != null ? ` (${pct}%)` : ""}${p.bytes_per_s ? ` · ${fmt(p.bytes_per_s / 1e6, 0)} MB/s` : ""}`
+        : p.message || "The setup is starting…"}</span>`;
+  };
   const row = (c) => {
     const mine = p && p.model === c.id && (busy || p.state === "error");
-    const pct = mine && p.percent != null ? p.percent : null;
     return html`<div class="mdl-dl" key=${c.id}>
       <span class="mdl-dl__name"><b>${c.name}${c.recommended && !c.installed ? html` <span class="pill pill--accent">Recommended for this PC</span>` : null}</b>
         <span>${c.size_gb ? `about ${fmt(c.size_gb, 0)} GB` : "size shown when it starts"}</span>
@@ -882,17 +913,39 @@ function Download() {
       ${c.installed ? html`<span class="pill pill--accent">Installed</span>`
         : mine && busy ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
         : html`<button type="button" class="btn btn--secondary btn--sm" disabled=${busy} onClick=${() => startPull(c)}><${Icon} name="download" sm/>Download</button>`}
-      ${mine ? html`<div class="mdl-dl__bar" role=${busy ? "progressbar" : "alert"} aria-valuemin="0" aria-valuemax="100" aria-valuenow=${pct == null ? undefined : pct}
-          aria-label=${`Downloading ${c.name}`}><i style=${`width:${pct == null ? 4 : pct}%`}></i></div>
-        <span class="mdl-dl__txt">${p.state === "error" ? `It stopped: ${p.error}`
-          : p.total ? `${bytes(p.completed)} of ${bytes(p.total)}${pct != null ? ` (${pct}%)` : ""}${p.bytes_per_s ? ` · ${fmt(p.bytes_per_s / 1e6, 0)} MB/s` : ""}`
-          : p.message || "The setup is starting…"}</span>` : null}
+      ${bar(c.name, mine)}
     </div>`;
   };
+  // the file trees (GET /api/catalog's "trees"): every file the catalog publishes for each model - the setup's
+  // picks first (the * is the recommendation for this PC), then every file of every quant maker.  A leaf the
+  // engine cannot run here ("not supported yet") is listed, not offered; a leaf the setup does not pack as a
+  // pack downloads with its companions and the setup says plainly its pack / config wiring is an open item.
+  const leafKey = (f) => `${String(f.pull.model).toLowerCase()}:${f.leaf}`;
+  const leafRow = (f, t) => {
+    const mine = p && f.pull && p.model === leafKey(f) && (busy || p.state === "error");
+    const state = f.state ? ` - ${f.state}${f.why ? ` (${f.why})` : ""}` : (f.note ? ` - ${f.note}` : "");
+    return html`<div class="mdl-dl" key=${f.leaf}>
+      <span class="mdl-dl__name"><b>${f.shown}${f.leaf === t.rec ? " *" : ""}</b>
+        <span>${f.gb ? `about ${fmt(f.gb, 0)} GB` : "size shown when it starts"}${state}</span></span>
+      ${mine && busy ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
+        : f.pull ? html`<button type="button" class="btn btn--secondary btn--sm" disabled=${busy} onClick=${() => startPull(f.pull, f.leaf)}><${Icon} name="download" sm/>Download</button>`
+        : html`<span class="pill">not offered here</span>`}
+      ${bar(f.shown, mine)}
+    </div>`;
+  };
+  const tree = (t) => html`<div class="mdl-tree" key=${t.id}>
+    <b>${t.name} - every file</b>
+    <span>The catalog's files for ${t.name}: the setup's picks first${t.rec ? " (* the recommendation for this PC)" : ""}, then every file of every quant maker, under its own maker.</span>
+    ${t.front.map((f) => leafRow(f, t))}
+    ${t.branches.map((b) => html`<details class="mdl-tree__branch" key=${b.maker}><summary>${b.maker} (${b.files.length} file${b.files.length === 1 ? "" : "s"})</summary>
+      ${b.files.map((f) => leafRow(f, t))}</details>`)}
+  </div>`;
   return html`<section class="card mdl-add" aria-label="Download a model">
     <b>Download a model</b>
     <span>The setup's own download: it resumes where it stopped, checks every file's sha256, then builds the pack and writes the model's config, which appears in the list.</span>
-    ${MS.catErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.catErr}</div>` : !C ? html`<span role="status">Reading the catalog…</span>` : C.models.map(row)}
+    ${MS.catErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.catErr}</div>`
+      : !C ? html`<span role="status">Reading the catalog…</span>`
+      : html`${C.models.map(row)}${(C.trees || []).map(tree)}`}
   </section>`;
 }
 

@@ -31,6 +31,14 @@
 #include <unistd.h>
 #endif
 
+// AMD on Linux: ROCm keeps a granule's registration in the driver after hipHostUnregister returned success, and
+// the driver faults the discarded pages in again (tools/card_tests/host_lock_probe.cpp).  So a granule given
+// back is also locked, and back_ opens it again before the next pin - the same SAGUARO_RANGE_LOCK rule as
+// engines/qfn/include/saguaro_qfn/platform/address_range.hpp.
+#if (defined(MAYA_USE_HIP) || defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)) && defined(__linux__) && !defined(SAGUARO_RANGE_LOCK)
+#define SAGUARO_RANGE_LOCK 1
+#endif
+
 namespace maya::core {
 
 namespace granule_detail {
@@ -110,8 +118,9 @@ public:
 
     // Pin every granule that [off, off+len) touches, so a device may read or write that range.  Already-pinned
     // granules cost a byte of bookkeeping; the rest cost one Pinner::pin each, zero-filled and backed first.  False
-    // with err: the range runs past the arena or the driver refused to pin (the WSL cap of about 1 GB pinned in all,
-    // a host out of RAM) - what was pinned by this call before the refusal stays pinned, the caller's request ends.
+    // with err: the range runs past the arena, the pages could not be made writable (fault 2), or the driver refused
+    // to pin (the WSL cap of about 1 GB pinned in all, a host out of RAM) - what was pinned by this call before the
+    // refusal stays pinned, the caller's request ends.
     bool ensure(uint64_t off, uint64_t len, Pinner& p, std::string& err) {
         std::lock_guard<std::mutex> lk(mu_);
         if (base_ == nullptr) { err = "granule arena: not open"; return false; }
@@ -126,7 +135,10 @@ public:
             if (state_[(size_t) i] != 0) continue;
             const uint64_t at = i * granule_;
             const uint64_t bytes = at + granule_ <= total_ ? granule_ : total_ - at;
-            back_(base_ + at, bytes);
+            if (!back_(base_ + at, bytes)) {
+                err = "granule arena: cannot make the pages at +" + std::to_string(at >> 20) + " MB writable";
+                return false;
+            }
             if (!p.pin(base_ + at, bytes)) {
                 unback_(base_ + at, bytes);
                 err = "granule arena: the driver refused to pin " + std::to_string(bytes >> 20) + " MB at +" +
@@ -142,18 +154,24 @@ public:
     // Give every pinned granule back: unregister, then hand its pages to the kernel.  The addresses stay, so the
     // pointers into the arena stay valid and a later ensure() re-pins (zero-filled) whatever the next writer needs.
     // The caller must have nothing in flight that touches the arena - its own stream/device synchronize first.
-    void release(Pinner& p) {
+    // Returns the bytes really given back to the kernel: a granule whose unback_ could not lock its pages away
+    // (fault 2, ref/SECOND-LOOKS-142B.md section 1) was unregistered but is still resident, so it is not counted -
+    // the give-back figure never overstates the RAM returned.  pinned_bytes() still reads 0 afterwards: every
+    // granule was unregistered from the driver, which is what that figure counts.
+    uint64_t release(Pinner& p) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (base_ == nullptr) return;
+        if (base_ == nullptr) return 0;
+        uint64_t returned = 0;
         for (size_t i = 0; i < state_.size(); ++i) {
             if (state_[i] == 0) continue;
             const uint64_t at = (uint64_t) i * granule_;
             const uint64_t bytes = at + granule_ <= total_ ? granule_ : total_ - at;
             p.unpin(base_ + at, bytes);
-            unback_(base_ + at, bytes);
+            if (unback_(base_ + at, bytes)) returned += bytes;
             state_[i] = 0;
         }
         pinned_ = 0;
+        return returned;
     }
 
     // The whole arena, mapping and all.  This does NOT release first - unregistering is the Pinner's business
@@ -191,24 +209,40 @@ private:
     }
     // Pages the driver is about to pin must exist and be zeroed (a cudaHostAlloc'd arena starts zeroed; a reader of a
     // position this engine has not written must still read what it has not written as zero, as it did before).
-    void back_(void* p, uint64_t bytes) {
+    // False when the pages could not be made writable (fault 2, ref/SECOND-LOOKS-142B.md section 1): ensure() then
+    // refuses with this reason instead of pinning against PROT_NONE and losing the cause to the driver's refusal.
+    bool back_(void* p, uint64_t bytes) {
+#if defined(SAGUARO_RANGE_LOCK)
+        if (::mprotect(p, (size_t) bytes, PROT_READ | PROT_WRITE) != 0) return false;   // (unback_ locked it)
+#endif
 #if defined(MADV_POPULATE_WRITE)
-        if (::madvise(p, (size_t) bytes, MADV_POPULATE_WRITE) == 0) return;   // the kernel zeroes it faster than we can
+        if (::madvise(p, (size_t) bytes, MADV_POPULATE_WRITE) == 0) return true;   // the kernel zeroes it faster than we can
 #endif
 #if defined(_WIN32)
         ::VirtualAlloc(p, (SIZE_T) bytes, MEM_COMMIT, PAGE_READWRITE);
 #else
         std::memset(p, 0, (size_t) bytes);
 #endif
+        return true;
     }
-    // ... and back to nothing: the RAM is given up, the address stays reserved.
-    void unback_(void* p, uint64_t bytes) {
+    // ... and back to nothing: the RAM is given up, the address stays reserved.  False when the pages could not be
+    // given back (fault 2): the SAGUARO_RANGE_LOCK mprotect that keeps the driver from faulting them back in failed,
+    // so the MADV_DONTNEED below never ran and the RAM is still resident - release() then counts only what it really
+    // returned, not the whole granule.
+    bool unback_(void* p, uint64_t bytes) {
 #if defined(_WIN32)
         ::VirtualFree(p, (SIZE_T) bytes, MEM_DECOMMIT);
+        return true;   // (best-effort on this path, as before)
+#elif defined(SAGUARO_RANGE_LOCK)
+        if (::mprotect(p, (size_t) bytes, PROT_NONE) != 0) return false;   // (the driver must not fault the pages back in)
+        ::madvise(p, (size_t) bytes, MADV_DONTNEED);
+        return true;
 #elif defined(MADV_DONTNEED)
         ::madvise(p, (size_t) bytes, MADV_DONTNEED);
+        return true;
 #else
         (void) p, (void) bytes;
+        return true;   // (this platform has nothing to give back)
 #endif
     }
 

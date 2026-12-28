@@ -92,6 +92,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp -o "$RUNNER_TEMP/ling_unit_test"
           "$RUNNER_TEMP/ling_unit_test"
+      - name: Ling first-capture failure falls back to a direct run (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc/ling tests/ling_capture_test.cpp -o "$RUNNER_TEMP/ling_capture_test"
+          "$RUNNER_TEMP/ling_capture_test"
       - name: Saved conversations' disk reads off the serve thread, every engine's use (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude tests/restore_test.cpp -o "$RUNNER_TEMP/restore_test"

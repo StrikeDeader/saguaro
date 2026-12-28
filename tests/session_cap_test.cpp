@@ -85,6 +85,21 @@ static void pure_rules() {
     p = sc::plan_room(1 * G, 0, 0, {});
     CHECK(!p.fits, "cap 0: nothing written");
 
+    // the wording: a size drop names the size cap, its value and the present figure - never "the folder's cap",
+    // which read as the file-count limit when the 64-file one was hit
+    sc::Plan sp;
+    sp.cap = 68700000000ull, sp.used = 71200000000ull, sp.need = 500000000ull;
+    const std::string sline = sc::size_limit_line(sp, 7);
+    CHECK(sline.find("size cap") != std::string::npos && sline.find("68.7 GB at most") != std::string::npos &&
+          sline.find("71.2 GB in the folder") != std::string::npos && sline.find("the 7 oldest go") != std::string::npos,
+          "size_limit_line: %s", sline.c_str());
+    sp.need = 0;
+    CHECK(sc::size_limit_line(sp, 2).find("GB to write") == std::string::npos, "size_limit_line, no write: %s",
+          sc::size_limit_line(sp, 2).c_str());
+    const std::string cline = sc::count_limit_line(64, 71, 7);
+    CHECK(cline.find("64 files at most") != std::string::npos && cline.find("71 found") != std::string::npos &&
+          cline.find("the 7 oldest go") != std::string::npos, "count_limit_line: %s", cline.c_str());
+
     // cap_setting
     CHECK(sc::cap_setting(nullptr, 16) == 16ull << 30, "default");
     CHECK(sc::cap_setting("auto", 16) == 0, "auto");

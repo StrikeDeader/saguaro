@@ -257,6 +257,7 @@ struct Seat {
         });
         broker->set_log_sink([this](std::string_view line) { logs.emplace_back(line); });
         broker->add(ev.get());
+        broker->add_slot(Where::unified, 0);   // (as generate.cpp)
         UnifiedGiveDrain::Ops dop;
         dop.give = [this](size_t want) { return broker->external_pressure(Where::unified, 0, want); };
         dop.regrow = [this](size_t limit) {   // generate.cpp's wiring: the Broker's room bounded by the limit
@@ -1030,6 +1031,79 @@ int main() {
         for (void* p : seat.idle_kv) gf::free_device(p);
         seat.idle_kv.clear();
     }
+    // ---- the size that brought a warn is forgotten once an idle K/V gave: it was the size beside that K/V ----------------
+    // (M2 Max 32 GB, 12-25: a step at 30 % free, the warn 0.6 s later; the K/V gave, 29 % free, and no step for 5 minutes)
+    // (or once a slot's K/V shrank to a shorter conversation that took it: kv_gave)
+    for (const int how : {0, 1, 2}) {
+        const bool kv = how == 1;
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        UnifiedGiveDrain::Config c;
+        c.step_bytes = 1 * M;
+        seat.arm_ops(c, 64 * M, true);
+        seat.arena.fill(12);
+        const PressureRequest clear{Where::unified, 0, 0, false, HostCause::none, 40 * M};
+        if (kv) {
+            void* p = nullptr;
+            check(gf::malloc_device(&p, 2 * M) == gf::kSuccess, "an idle conversation's K/V");
+            seat.idle_kv.push_back(p);
+        }
+        auto run = [&](double from, double to) { for (double t = from; t <= to; t += 1000) seat.tick(t); };
+        seat.running_now = true;
+        seat.pct_now = 15;
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false});
+        run(0, 6000);
+        seat.pct_now = 30;
+        seat.drain->run(clear);
+        check(seat.arena.retired() == 5, "one step");
+        seat.level_now = 1;
+        seat.pct_now = 20;
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 1 * M, false});
+        check(seat.drain->own_warns() == 1 && seat.arena.retired() == 6, "it brings the warn at once, and is given back");
+        run(7000, 67000);
+        check(seat.drain->kv_yields() == (kv ? 1u : 0u), "a minute of warn: the idle K/V, if there is one");
+        seat.level_now = 0;
+        seat.pct_now = 29;
+        if (how == 2) seat.drain->kv_gave();
+        seat.drain->run(clear);
+        run(68000, 130000);
+        check(how > 0 ? seat.arena.retired() == 0 : seat.arena.retired() == 6,
+              how > 0 ? "it gave: the arena goes on past that size" : "nothing gave: the arena stays below that size");
+    }
+
+    // ---- no warn, but the free share holds the regrow back: the idle K/V gives as under a warn, and the arena goes on ----
+    for (const bool room : {false, true}) {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        seat.arm_ops({}, 64 * M, true);
+        seat.arena.fill(12);
+        void* p = nullptr;
+        check(gf::malloc_device(&p, 2 * M) == gf::kSuccess, "an idle conversation's K/V");
+        seat.idle_kv.push_back(p);
+        auto run = [&](double from, double to) { for (double t = from; t <= to; t += 1000) seat.tick(t); };
+        seat.running_now = true;
+        seat.pct_now = 22;
+        run(0, 6000);
+        seat.level_now = 1;
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 6 * M, false});   // macOS last asked at 22 %
+        run(7000, 30000);
+        seat.level_now = 0;
+        if (room) seat.pct_now = 60;
+        seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 2 * M});
+        run(31000, 66000);
+        if (room) {
+            check(seat.arena.retired() == 0 && seat.drain->kv_yields() == 0, "room enough: the arena is back, the idle K/V stays");
+        } else {
+            check(seat.arena.retired() == 6 && seat.drain->kv_yields() == 0, "held at the warn's share: no step, not yet a minute");
+            run(67000, 67000);
+            check(seat.drain->kv_yields() == 1 && seat.idle_kv.empty(), "a minute short, the warn's time included: the idle K/V gives");
+            seat.pct_now = 34;
+            run(68000, 130000);
+            check(seat.arena.retired() == 0, "its room lets the arena go on, to its size");
+        }
+        for (void* q : seat.idle_kv) gf::free_device(q);
+        seat.idle_kv.clear();
+    }
     for (const int level : {1, 2}) {   // nobody answers beside it, or macOS is critical: not this rule's
         gf::configure(mac_shape());
         Seat seat(3 * M);
@@ -1047,6 +1121,56 @@ int main() {
               level == 1 ? "no answer beside it: a single user's chat stays" : "critical: the engine's own give-way");
         gf::free_device(p);
         seat.idle_kv.clear();
+    }
+
+    // ---- a read took the arena's memory (past the broker), macOS never asked: the regrow still comes --------------------
+    // (M2 Max 32 GB, 12-26: 4 GB given to two 100K reads, the CLEAR of a stale ask, 31 % free, and no step for 13 minutes)
+    for (const bool clear : {true, false}) {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        UnifiedGiveDrain::Config c;
+        c.step_bytes = 1 * M;
+        seat.arm_ops(c, 64 * M, true);
+        seat.arena.fill(12);
+        check(seat.arena.give(4 * M) == 4 * M && seat.arena.retired() == 4, "the read's room, not through the broker");
+        if (clear) seat.drain->run(PressureRequest{Where::unified, 0, 0, false, HostCause::none, 40 * M});
+        seat.running_now = true;
+        seat.pct_now = 31;
+        seat.level_now = 1;
+        if (!clear) {
+            for (double t = 0; t <= 20000; t += 1000) seat.tick(t);
+            check(seat.arena.retired() == 4 && !seat.drain->armed(), "while macOS warns nothing starts");
+        }
+        seat.level_now = 0;
+        for (double t = 21000; t <= 61000; t += 1000) seat.tick(t);
+        check(seat.arena.retired() == 0, clear ? "after a CLEAR alone: back to its size" : "without a CLEAR: back to its size");
+        // macOS asks: the regrow waits for the CLEAR as before
+        seat.pct_now = 20;
+        (void) seat.drain->run(PressureRequest{Where::unified, 0, 2 * M, false});
+        seat.pct_now = 31;
+        const size_t gone = seat.arena.retired();
+        for (double t = 62000; t <= 90000; t += 1000) seat.tick(t);
+        check(gone > 0 && seat.arena.retired() == gone && !seat.drain->armed(), "asked, no CLEAR yet: no step");
+    }
+
+    // ---- the no-CLEAR start waits for the share as well as the level (the level lags the count: gate 1) -----------
+    {
+        gf::configure(mac_shape());
+        Seat seat(3 * M);
+        UnifiedGiveDrain::Config c;
+        c.step_bytes = 1 * M;
+        seat.arm_ops(c, 64 * M, true);
+        seat.arena.fill(12);
+        check(seat.arena.give(4 * M) == 4 * M && seat.arena.retired() == 4, "the read's room, not through the broker");
+        seat.running_now = true;
+        seat.level_now = 0;   // normal, but the share is still the warn's: 20%
+        seat.pct_now = 20;
+        for (double t = 0; t <= 20000; t += 1000) seat.tick(t);
+        check(seat.arena.retired() == 4 && !seat.drain->armed(),
+              "level normal at 20% available: no start, the share is below gate 1's bar");
+        seat.pct_now = 31;
+        for (double t = 21000; t <= 61000; t += 1000) seat.tick(t);
+        check(seat.arena.retired() == 0, "the share at the bar: the regrow starts without a CLEAR");
     }
 
     // ---- the size at which a step of our own made macOS warn is remembered -----------------------------------------

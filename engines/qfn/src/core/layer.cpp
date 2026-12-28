@@ -11,6 +11,7 @@
 #include "saguaro_qfn/core/host_ring.hpp"   // P125z2: the silent host-range event ring (pins, unpins, bound failures)
 #include "saguaro_qfn/core/host_grow_room.hpp"
 #include "saguaro_qfn/core/kv_host_growth.hpp"
+#include "saguaro_qfn/core/conversation_buffer.hpp"   // ram-after-long-chat-142: anon_resident_bytes() for the trim step's RssAnon line
 #include "saguaro_qfn/core/kv_resident_elastic.hpp"   // SAGUARO_KV_RESIDENT_ELASTIC: the window's pure sizing arithmetic
 #include "saguaro_qfn/core/vram_policy.hpp"           // the card's paging floor (the window's fresh-VRAM cap)
 #include "saguaro_qfn/core/layer.hpp"
@@ -1441,6 +1442,9 @@ saguaro::mem::HostArena& host_arena() {
         };
         ops.free = [](void* p, size_t) { (void) strata::platform::numa_unmap(p); };
         ops.reg = [](void* p, size_t bytes, int) {
+#if defined(SAGUARO_RANGE_LOCK)
+            if (!strata::platform::commit_range(p, bytes)) return false;   // (an adopted range may be locked)
+#endif
             return strata::mem_route::routed_cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess;
         };
         ops.unreg = [](void* p) { return strata::mem_route::routed_cudaHostUnregister(p) == cudaSuccess; };   // (review N4: the ROUTED unregister - the route's Record stays balanced against ops.reg)
@@ -1881,63 +1885,94 @@ static bool qsa_host_grow_step(const QsaState& st, int64_t cells) {
         return false;
     }
 }
+// ram-after-long-chat-142 (amd-host-trim-fix): the bounded steps repeat until the ask is covered - the
+// grow-524k rule for the grow (qsa_host_grow's loop above), ported to the trim.  A park's trim used to give
+// back ONE bounded step and leave the rest to "the next trim" (hang-2111 follow-up 2's note in the step below)
+// - but for a parked slot there IS no next trim: elastic_idle skips a slot once its ring is at the keep and
+// skips host-only slots outright (generate.cpp's elastic_idle), and every park path fits a state exactly once.
+// So a finished long chat's K/V stayed pinned and resident under the ledger's give-back line (mortar's RX 9070
+// XT soak: K/V -3.18 GiB, RssAnon flat - docs/research/RAM-AFTER-LONG-CHAT.md).  Each step is still one bounded
+// give-back; the pool lock and the card's quiet drop between the steps, so decode runs between them (hang-2111)
+// and each finished step beats the watchdog (host_prefix_reregister_locked's progress_beat).  With
+// SAGUARO_DEBUG_VA=1 each step also says RssAnon before and after it - the deciding line for the card check.
 uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
     if (st.host_elastic < 0) return 0;
-    const strata::core::QuietDevice quiet(host_pool_dev(st));   // (before the locks: the serving thread wants them too)
-    if (!quiet.ok()) return 0;
-    std::lock_guard<std::mutex> lk(g_host_mu);
-    HostPool& p = *g_host_pools[(size_t) st.host_elastic];
-    const int64_t pages = kv_host_pages_for(cells, p.page_size);
-    if (p.prefix) {   // give the prefixes back to the step the conversation still needs (P124e); same ownership
-                      // rule as the grow above: park/reset/end run on the thread that launches this state's copies
-        // hang-2111 follow-up 2: bounded release - one call gives back at most SAGUARO_KV_HOST_PIN_STEP_MIB
-        // (the give-back re-registers the prefix; a whole conversation's worth at once stopped the card just the
-        // same).  The remainder goes at the next trim, so decode runs between them.
-        const int64_t keep = kv_host_bounded_trim_pages(p.backed, std::min(pages, p.pages), p.unit, p.unit,
-                                                        host_pin_step_pages(p));
-        if (keep >= p.backed) return 0;
-        // P125z2 Part 1: exclusive first, then the device sync: no enqueue may reach the bytes being given back,
-        // in flight or about to start.  The remap moves (or shortens) the prefix, so the epoch always bumps -
-        // graphs baked against the old extent re-capture rather than write past the smaller mapping.
-        host_pool_quiesce(p);   // nothing on the card may still read or write the bytes given back
+    uint64_t gave = 0;   // (summed under the lock: between two steps another pool may grow the shared count)
+    int64_t want = -1;   // the full ask's keep in pages (kv_host_trim_pages at entry; -1: not read yet)
+    for (;;) {
+        const strata::core::QuietDevice quiet(host_pool_dev(st));   // (before the locks: the serving thread wants them too)
+        if (!quiet.ok()) break;
+        std::lock_guard<std::mutex> lk(g_host_mu);
+        HostPool& p = *g_host_pools[(size_t) st.host_elastic];
+        const int64_t pages = kv_host_pages_for(cells, p.page_size);
+        if (want < 0) want = kv_host_trim_pages(p.backed, std::min(pages, p.pages), p.unit, p.unit);
         const uint64_t before = g_kv_host_bytes.load();
-        bool ok = false;
-        (void) host_prefix_reregister_locked(p, keep, ok, false);   // a trim is not a growth step (no announce)
-        p.gate.backed.store(p.backed * p.page_size, std::memory_order_release);   // the new (smaller) bound
-        strata::core::host_gate_unlock(p.gate, /*bump=*/true);
-        if (!ok)   // the smaller prefix was refused: the fallback left the copy standing on MORE pages than the
-                   // park needs (or none) - the conversation keeps running, but the room did not come back (nit)
-            std::fprintf(stderr, "saguaro: KV streaming: giving K/V pages back failed to re-register the smaller "
-                                 "prefix; the copy keeps what it could (%.2f GiB pinned for K/V in all)\n",
+        const double rss0 = va_debug_on() ? (double) anon_resident_bytes() / 1048576.0 : 0.0;
+        bool done = false;
+        if (p.prefix) {   // give the prefixes back to the step the conversation still needs (P124e); same ownership
+                          // rule as the grow above: park/reset/end run on the thread that launches this state's copies
+            // hang-2111 follow-up 2: bounded release - one call gives back at most SAGUARO_KV_HOST_PIN_STEP_MIB
+            // (the give-back re-registers the prefix; a whole conversation's worth at once stopped the card just the
+            // same).  The remainder goes at the next round of this call's loop, so decode runs between them.
+            const int64_t keep = kv_host_bounded_trim_pages(p.backed, std::min(pages, p.pages), p.unit, p.unit,
+                                                            host_pin_step_pages(p));
+            if (keep >= p.backed) break;   // nothing to give (the ask is at or under the keep): done
+            // P125z2 Part 1: exclusive first, then the device sync: no enqueue may reach the bytes being given back,
+            // in flight or about to start.  The remap moves (or shortens) the prefix, so the epoch always bumps -
+            // graphs baked against the old extent re-capture rather than write past the smaller mapping.
+            host_pool_quiesce(p);   // nothing on the card may still read or write the bytes given back
+            bool ok = false;
+            (void) host_prefix_reregister_locked(p, keep, ok, false);   // a trim is not a growth step (no announce)
+            p.gate.backed.store(p.backed * p.page_size, std::memory_order_release);   // the new (smaller) bound
+            strata::core::host_gate_unlock(p.gate, /*bump=*/true);
+            if (!ok) {   // the smaller prefix was refused: the fallback left the copy standing on MORE pages than the
+                         // park needs (or none) - the conversation keeps running, but the room did not come back (nit)
+                std::fprintf(stderr, "saguaro: KV streaming: giving K/V pages back failed to re-register the smaller "
+                                     "prefix; the copy keeps what it could (%.2f GiB pinned for K/V in all)\n",
+                             (double) g_kv_host_bytes.load() / 1073741824.0);
+                done = true;
+            } else {
+                done = p.backed <= want;   // covered: the bounded steps reached the ask's keep
+            }
+        } else {
+            // hang-2111 follow-up 2: bounded release - one call gives back at most SAGUARO_KV_HOST_PIN_STEP_MIB of pieces
+            // (the unpins are per-piece, so this bounds the call's work directly; the prefix path above caps its keep
+            // instead).  A whole step's worth even when the step is under the growth unit (progress: a trim that gives
+            // nothing back re-does the same unregistration for nothing).  The remainder goes at the next round of this
+            // call's loop.
+            // (Review N1: this is the bounded trim INLINE, not kv_host_bounded_trim_pages's answer - the give-back is
+            // not rounded down to whole growth units first.  host_pieces rounds the target up to a whole step
+            // (kv_host_pieces, kv_host_growth.hpp), so the unpin target lands where the helper's whole-step rounding
+            // lands; the inline form bounds the per-piece unpin loop directly.  tools/test_hang_2111_bounded_steps.py
+            // pins this wiring.)
+            const int64_t step_pages = host_pin_step_pages(p);
+            const int64_t pin_pages = step_pages > 0
+                ? std::max(pages, pieces_backed_cells(p) / p.page_size - std::max(step_pages, p.unit))
+                : pages;
+            bool more = false;
+            for (size_t i = 0; i < p.per.size(); ++i) more = more || p.pinned[i] > std::max<int64_t>(1, host_pieces(p, i, pin_pages));
+            if (!more) break;   // nothing to give: done
+            // P125z2 Part 1: exclusive first (no new enqueue against the pieces being given back), then the device sync
+            // drains the queued writers; the pieces' unregistration moves no base, but the range shrinks and the epoch
+            // bumps so a replayed graph re-checks its backed bound.
+            host_pool_quiesce(p);   // nothing on the card may still read or write the pages given back
+            host_unpin_locked(p, pin_pages);
+            p.gate.backed.store(pieces_backed_cells(p), std::memory_order_release);
+            strata::core::host_gate_unlock(p.gate, /*bump=*/true);
+            strata::core::progress_beat();   // hang-2111: a finished give-back step beats (the prefix cycle's note)
+            done = pieces_backed_cells(p) / p.page_size <= want;
+        }
+        gave += before - g_kv_host_bytes.load();
+        if (va_debug_on())
+            std::fprintf(stderr, "saguaro va: trim step dev %d: RssAnon %.1f -> %.1f MiB, %s (%.2f GiB pinned for "
+                                 "K/V in all)\n", p.dev, rss0, (double) anon_resident_bytes() / 1048576.0,
+                         done ? "the trim is done" : "another bounded step follows",
                          (double) g_kv_host_bytes.load() / 1073741824.0);
-        return before - g_kv_host_bytes.load();
+        if (done) break;
+        // (the pool lock and the card's quiet drop here - the next bounded step is the next round's, and decode
+        //  runs between them, as hang-2111 follow-up 2 requires)
     }
-    // hang-2111 follow-up 2: bounded release - one call gives back at most SAGUARO_KV_HOST_PIN_STEP_MIB of pieces
-    // (the unpins are per-piece, so this bounds the call's work directly; the prefix path above caps its keep
-    // instead).  A whole step's worth even when the step is under the growth unit (progress: a trim that gives
-    // nothing back re-does the same unregistration for nothing).  The remainder goes at the next trim.
-    // (Review N1: this is the bounded trim INLINE, not kv_host_bounded_trim_pages's answer - the give-back is
-    // not rounded down to whole growth units first.  host_pieces rounds the target up to a whole step
-    // (kv_host_pieces, kv_host_growth.hpp), so the unpin target lands where the helper's whole-step rounding
-    // lands; the inline form bounds the per-piece unpin loop directly.  tools/test_hang_2111_bounded_steps.py
-    // pins this wiring.)
-    const int64_t step_pages = host_pin_step_pages(p);
-    const int64_t pin_pages = step_pages > 0
-        ? std::max(pages, pieces_backed_cells(p) / p.page_size - std::max(step_pages, p.unit))
-        : pages;
-    bool more = false;
-    for (size_t i = 0; i < p.per.size(); ++i) more = more || p.pinned[i] > std::max<int64_t>(1, host_pieces(p, i, pin_pages));
-    if (!more) return 0;
-    // P125z2 Part 1: exclusive first (no new enqueue against the pieces being given back), then the device sync
-    // drains the queued writers; the pieces' unregistration moves no base, but the range shrinks and the epoch
-    // bumps so a replayed graph re-checks its backed bound.
-    host_pool_quiesce(p);   // nothing on the card may still read or write the pages given back
-    const uint64_t before = g_kv_host_bytes.load();
-    host_unpin_locked(p, pin_pages);
-    p.gate.backed.store(pieces_backed_cells(p), std::memory_order_release);
-    strata::core::host_gate_unlock(p.gate, /*bump=*/true);
-    strata::core::progress_beat();   // hang-2111: a finished give-back step beats (the prefix cycle's note)
-    return before - g_kv_host_bytes.load();
+    return gave;
 }
 uint64_t qsa_host_backed_bytes(const QsaState& st) {
     if (st.host_elastic < 0) return 0;
@@ -3713,6 +3748,31 @@ float qsa_rope_yarn_spare_scale() {
     return c[0];
 }
 
+// A state whose sequence arrays lie outside it (session_init's slot 3): the caller points them at their memory.
+static thread_local bool g_state_external = false;
+void qsa_set_state_external(bool on) { g_state_external = on; }
+// Its card window of a streamed K/V is backed as the conversation grows (qsa_window_back): nothing at the start.
+static bool ext_window_grows(int mode) {
+    return g_state_external && mode == 1 && g_kv_int8 && !g_kv_q4 && !g_kv_hybrid && !g_kv_win_elastic && strata::core::vmm_available();
+}
+bool qsa_window_back(const QsaState& st, int64_t cells) {
+    if (st.kv_mode != 1 || st.kv_elastic < 0) return true;
+    ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
+    if (pool_slots_mapped(p) >= pool_slots(p, cells)) return true;
+    if (!pool_grow(p, cells, [] { return (strata::core::VmmChunk) 0; })) return false;
+    // the clock sweep keeps to the slots that hold memory
+    const int32_t live = (int32_t) pool_slots_mapped(p);
+    return strata::core::legacy_copy(st.map.ctl + strata::kernels::kKvCtlLiveSlots, &live, 4, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+uint64_t qsa_window_short(const QsaState& st, int64_t cells) {
+    if (st.kv_mode != 1 || st.kv_elastic < 0) return 0;
+    const ElasticPool& p = *g_pools[(size_t) st.kv_elastic];
+    const int64_t have = pool_slots_mapped(p), want = pool_slots(p, cells);
+    int64_t chunks = 0;
+    for (size_t a = 0; want > have && a < p.off.size(); ++a) chunks += pool_chunks(p, a, want) - pool_chunks(p, a, have);
+    return (uint64_t) chunks * strata::core::vmm_granularity();
+}
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells,
                          bool elastic_slot, bool follow) {
     const QsaShapes s = qsa_shapes(g);
@@ -3729,7 +3789,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     // without VMM, or a non-streamed state: the pool arrays are carved / pooled exactly as today, byte for byte.
     const bool win = g_kv_win_elastic && p.mode == 1 && strata::core::vmm_available();
     const int64_t win_slots = win ? kvw_slots(kv_window_limits(max_cells).max_cells, s.page_size) : p.slots;
-    const uint64_t G = elastic_slot || (g_vram_main && ring_cells == 0) ? gran : 0;
+    const bool ext = g_state_external;
+    const uint64_t G = !ext && (elastic_slot || (g_vram_main && ring_cells == 0)) ? gran : 0;
     const uint64_t FG = foll ? gran : 0;
     const bool pt_pool = FG > 0 && strata::core::slot_array_elastic((uint64_t) p.pages * 4, FG);
     const bool rows_pool = strata::core::slot_array_elastic(
@@ -3742,14 +3803,17 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
             for (const uint64_t b : kv_per_slot(s, hybrid, !hybrid && g_kv_q4, !hybrid && g_kv_int8 && !g_kv_q4))
                 if (!strata::core::slot_array_elastic((uint64_t) p.slots * b, G)) n += align_up16((uint64_t) p.slots * b);
         n += 64 + 4 * 16;
-    } else if (!win && !(g_kv_elastic && p.mode == 0))
+    } else if (ext_window_grows(p.mode)) {
+        const std::vector<uint64_t> per = kv_per_slot(s, false, false, true);
+        n += align_up16((uint64_t) p.slots * per[2]) + align_up16((uint64_t) p.slots * per[3]) + 4 * 16;   // (the scales stay carved)
+    } else if (!win && !((g_kv_elastic || ext) && p.mode == 0))
         n += kv_pool_bytes(s, p.slots, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     if (!pt_pool) n += (uint64_t) p.pages * 4;                               // page_table (else in the follow pool)
     if (p.mode == 1) n += strata::kernels::kv_stream_map_bytes(win ? win_slots : p.slots) + 6 * 16;   // the residency map (over-carved to the window's ceiling when win)
-    n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
-    n += (uint64_t) s.idx_dim * 4;                                             // dead
-    if (!rows_pool)
+    if (!ext) n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;               // tail
+    if (!ext) n += (uint64_t) s.idx_dim * 4;                                   // dead
+    if (!rows_pool && !ext)
         n += (uint64_t) p.pooled_rows * s.idx_dim *
              strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16());   // pooled
     n += 16;                                                                   // block_pos
@@ -3800,12 +3864,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // as qsa_state_bytes decided (a solo session's state under qsa_set_vram_elastic_main too: session_vram_fit)
     const uint64_t gran = strata::core::vmm_granularity();
     const bool foll = p.mode != 0 && (follow || qsa_vram_follow_wanted());   // P124e round 4: streamed states only
-    const uint64_t slot_G = elastic_slot || (g_vram_main && ring_cells == 0) ? gran : 0;
+    const bool ext = g_state_external;
+    const uint64_t slot_G = !ext && (elastic_slot || (g_vram_main && ring_cells == 0)) ? gran : 0;
     const uint64_t fG = foll ? gran : 0;
     const bool rows_b = slot_G > 0 && strata::core::slot_array_elastic(
                             (uint64_t) p.pooled_rows * s.idx_dim * strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16()),
                             slot_G);
-    const bool rows_f = !rows_b && fG > 0 && strata::core::slot_array_elastic(
+    const bool rows_f = !ext && !rows_b && fG > 0 && strata::core::slot_array_elastic(
                             (uint64_t) p.pooled_rows * s.idx_dim * strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16()),
                             fG);
     const bool pt_f = fG > 0 && strata::core::slot_array_elastic((uint64_t) pages * 4, fG);
@@ -3894,8 +3959,28 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                                         : c.take_bytes((uint64_t) p.slots * per[i]);
             assign(a);
         }
-    } else
-    if (g_kv_elastic && p.mode == 0) {
+    } else if (ext && p.mode == 0) {
+        // (the K/V pools are the caller's)
+    } else if (ext_window_grows(p.mode)) {
+        const std::vector<uint64_t> per = kv_per_slot(s, false, false, true);
+        auto pool = std::make_unique<ElasticPool>();
+        const uint64_t G = strata::core::vmm_granularity(), one = ((uint64_t) p.slots * per[0] + G - 1) / G * G;
+        pool->off = {0, one};
+        pool->per_slot = {per[0], per[1]};
+        pool->n_slots = p.slots;
+        pool->page_size = s.page_size;
+        pool->range.set_va_tag("kv window (a seat's)");
+        if (!pool->range.reserve(2 * one)) {
+            std::fprintf(stderr, "saguaro: a seat's K/V window could not reserve its addresses\n");
+            return 0;
+        }
+        uint8_t* a[4] = {pool->range.base(), pool->range.base() + one, nullptr, nullptr};
+        a[2] = c.take_bytes((uint64_t) p.slots * per[2]);
+        a[3] = c.take_bytes((uint64_t) p.slots * per[3]);
+        assign(a);
+        st.kv_elastic = (int32_t) g_pools.size();
+        g_pools.push_back(std::move(pool));
+    } else if (g_kv_elastic && p.mode == 0) {
         // the elastic K/V: each array at a chunk boundary of the state's own range, the first cells mapped
         const std::vector<uint64_t> per = kv_per_slot(s, st.kv_hybrid, st.kv_q4, st.kv_int8);
         auto pool = std::make_unique<ElasticPool>();
@@ -3994,11 +4079,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             cudaMemsetAsync(st.map.miss_slot, 0xFF, (size_t) map_slots * 4, nullptr);
         }
     }
-    st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
-    st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
+    st.idx_tail = ext ? nullptr : c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
+    st.idx_dead = ext ? nullptr : c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
     st.idx_fp16 = strata::kernels::qsa_idx_fp16();
-    if (rows_idx >= 0) st.idx_pooled = (float*) (spool->range.base() + spool->arr[(size_t) rows_idx].off);
+    if (ext) st.idx_pooled = nullptr;
+    else if (rows_idx >= 0) st.idx_pooled = (float*) (spool->range.base() + spool->arr[(size_t) rows_idx].off);
     else if (f_rows_idx >= 0) st.idx_pooled = (float*) (fpool->range.base() + fpool->arr[(size_t) f_rows_idx].off);
     else st.idx_pooled = st.idx_fp16
                             ? reinterpret_cast<float*>(c.take<uint16_t>((uint64_t) p.pooled_rows * s.idx_dim))
@@ -4057,7 +4143,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // for the whole --max-context at load while only the solo session grew (262144: 6.18 GiB pinned for them,
     // 1048576: ~24.7).  An elastic host copy is orthogonal to the VRAM ring: the same helper, the same step,
     // given back on park/reset/end, ring carved or elastic alike.
-    if (((p.mode == 1 && (slot_G > 0 || g_host_main || g_host_slot)) || (p.mode == 2 && host_elastic)) && host_elastic_on())
+    if (!ext && ((p.mode == 1 && (slot_G > 0 || g_host_main || g_host_slot)) || (p.mode == 2 && host_elastic)) && host_elastic_on())
         st.host_elastic = host_pool_make(kv_per_slot(s, st.kv_hybrid, st.kv_q4, st.kv_int8), pages, s.page_size, hel, st);
     if (st.host_elastic >= 0) {   // (kv_per_slot's order, as the carve below)
         if (st.kv_hybrid) { st.host.k_q = (int8_t*) hel[0]; st.host.k_scale = (uint16_t*) hel[1]; st.host.v_q4 = hel[2]; }
@@ -4068,7 +4154,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.host.k_scale = (uint16_t*) hel[2];
             st.host.v_scale = (uint16_t*) hel[3];
         } else { st.host.k_pool = (uint16_t*) hel[0]; st.host.v_pool = (uint16_t*) hel[1]; }
-    } else if (p.mode != 0) {
+    } else if (p.mode != 0 && !ext) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
         uint8_t* h = nullptr;

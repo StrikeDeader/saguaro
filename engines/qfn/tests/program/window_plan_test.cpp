@@ -545,14 +545,52 @@ void drafter_need() {
     check(slot_need(262140, 8, 8, 8, 262144) == 262144, "the last cells: the need stops at the context");
 }
 
+// qfn-ask-cap-142 (B6, B7): cap_host_grow_ask - the one pure cap both host-grow asks use
+// (verify.cpp's host_grow_rows / host_grow_solo and mtp.cpp's host_backed_grow), at the state's own
+// max_cells.  At the limit, just below it, far below it, and two chats with different limits: without
+// the cap every "past the limit" check below fails (the ask goes on as computed).
+void cap_host_grow_ask_test() {
+    const int64_t big = 262144, little = 32768;
+    const int max_t = 8;
+    // at the limit: an ask of exactly max_cells is untouched; one past it (pos0 + T + 1 at the last cell)
+    // and a whole window past it (launch_end_cell at the last cell) stop at the limit.
+    check(cap_host_grow_ask(big, big) == big, "cap: an ask of exactly the limit is unchanged");
+    check(cap_host_grow_ask(big + 1, big) == big, "cap: max+1 stops at the limit");
+    check(cap_host_grow_ask(launch_end_cell(big - 1, max_t), big) == big,
+          "cap: a launch ask from the last cell stops at the limit");
+    check(cap_host_grow_ask(drafter_end_cell(big - 1, max_t), big) == big,
+          "cap: a drafter ask from the last cell stops at the limit");
+    // just below: a launch ask one cell short of the limit, and one landing exactly on it, are both unchanged.
+    check(launch_end_cell(big - 2 - max_t, max_t) == big - 1, "cap: just-below fixture lands one short");
+    check(cap_host_grow_ask(big - 1, big) == big - 1, "cap: just below the limit is unchanged");
+    check(launch_end_cell(big - 1 - max_t, max_t) == big, "cap: just-below fixture lands on the limit");
+    check(cap_host_grow_ask(big, big) == big, "cap: an ask landing on the limit is not lowered");
+    // far below: untouched, however far the limit is.
+    check(cap_host_grow_ask(100, big) == 100, "cap: far below the limit is unchanged");
+    check(cap_host_grow_ask(0, big) == 0, "cap: a zero ask is unchanged");
+    // two chats with different limits, the same raw ask: each caps at its own state's bound.
+    const int64_t raw = 40000;   // past the small chat's limit, inside the big one's
+    check(cap_host_grow_ask(raw, big) == raw, "cap: the same ask is inside the big chat's limit");
+    check(cap_host_grow_ask(raw, little) == little, "cap: the same ask stops at the little chat's limit");
+    const int64_t pos = 39991;   // launch_end_cell(pos, max_t) == raw
+    check(host_grow_end_cell(pos, max_t, big) == raw, "cap: host_grow_end_cell, big chat, unchanged");
+    check(host_grow_end_cell(pos, max_t, little) == little, "cap: host_grow_end_cell, little chat, capped");
+    // and each chat's own last cell stops at its own limit, not the other's.
+    check(cap_host_grow_ask(launch_end_cell(little - 1, max_t), little) == little,
+          "cap: the small chat's last cell stops at its own limit");
+    check(cap_host_grow_ask(launch_end_cell(big - 1, max_t), big) == big,
+          "cap: the big chat's last cell stops at its own limit");
+}
+
 // host-small-141 point 3: the verifier's host-grow ASK stops at the conversation's own limit, exactly as the
 // pump's need does.  drafter_need pins the need side ("the last cells: the need stops at the context"); this
 // pins the ask side.  One slot at the last cells of max_context: the uncapped launch_end_cell runs past the
 // limit (a row's widest window reaches max_t past it), but the slot is backed only to the capped need, so the
 // arena's bound refuses the ask (verify.cpp's qsa_host_grow, "host copy is not backed") and the pump holds the
-// slot to its 120 s memory end instead of the verdict's `length` (CTX-2).  host_grow_end_cell - what
-// verify.cpp's host_grow_rows / host_grow_solo now ask with - caps the ask at the limit, inside what the slot
-// is backed for; inside the context the cap never binds, so it never lowers a legitimate ask.
+// slot to its 120 s memory end instead of the verdict's `length` (CTX-2).  cap_host_grow_ask - what
+// verify.cpp's host_grow_rows / host_grow_solo and mtp.cpp's host_backed_grow now ask with - caps the ask at
+// the limit, inside what the slot is backed for; inside the context the cap never binds, so it never lowers
+// a legitimate ask.
 void host_grow_ask_at_the_end() {
     const int64_t max_context = 262144;
     const int max_t = 8;
@@ -604,8 +642,34 @@ void keeps() {
 }
 }  // namespace
 
+// a draft round stops once the windows after it have all they can take
+static void rounds_end() {
+    const auto drafts = [](std::vector<float> p, int after, int most) {   // how many a round makes
+        int n = 0;
+        while (n < (int) p.size()) {
+            ++n;
+            if (round_ends(n, after, most, 0.69f, [&](int j) { return p[(size_t) j]; })) break;
+        }
+        return n;
+    };
+    const std::vector<float> all(7, 0.9f);
+    check(drafts(all, 0, 3) == 7, "off: the round runs on");
+    check(drafts(all, 1, 3) == 5, "all clear: the window's three and the two of the one ahead");
+    check(drafts({0.5f, 0.9f, 0.9f, 0.9f}, 1, 3) == 2, "the first one misses: it and the next");
+    check(drafts({0.9f, 0.5f, 0.3f, 0.9f, 0.9f}, 1, 3) == 3, "the second one misses");
+    check(drafts({0.9f, 0.5f, 0.3f, 0.9f, 0.9f}, 2, 3) == 4, "three rows ahead: one more");
+    // edges: a negative `after` is off too; the prob accessor is never asked at or past `n`, nor before `after` drafts land
+    check(drafts(all, -1, 3) == 7, "negative after: off");
+    check(!round_ends(1, 1, 3, 0.69f, [](int) { return 0.0f; }), "one draft: not yet `after` back");
+    check(!round_ends(2, 2, 3, 0.69f, [](int) { return 0.0f; }), "n == after: the prob accessor is not asked");
+    check(round_ends(3, 2, 3, 0.69f, [](int j) { return j == 0 ? 0.1f : 0.9f; }), "n == after + 1: the first draft is two back");
+    check(drafts({0.9f, 0.9f, 0.9f}, 1, 0) == 2, "most 0: the window's none and the two of the one ahead");
+    check(drafts({0.69f, 0.69f, 0.69f}, 1, 1) == 3, "at sure: clears (the test is strictly below)");
+}
+
 int main() {
     widths();
+    rounds_end();
     ends();
     prompt_rows();
     copies();
@@ -619,6 +683,7 @@ int main() {
     cells();
     launch_end();
     drafter_need();
+    cap_host_grow_ask_test();
     host_grow_ask_at_the_end();
     rope_cells();
     keeps();

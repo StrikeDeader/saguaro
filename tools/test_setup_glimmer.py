@@ -53,7 +53,8 @@ def partly() -> dict:
     cat = GL.catalog()
     files = cat["packs"][cat["default_pack"]]["files"]
     files[0].update({"name": "m.gguf", "size": 15690000000, "sha256": "a" * 64})
-    files[1].update({"name": None, "size": None, "sha256": None})
+    for e in files[1:]:
+        e.update({"name": None, "size": None, "sha256": None})
     return cat
 
 
@@ -84,15 +85,15 @@ class TestCatalogEntries(unittest.TestCase):
     def test_the_default_pack_is_the_q5_default(self):
         self.assertEqual(GL.default_pack_name(), "int4_q4_k")
         pack = GL.default_pack()
-        self.assertEqual([e["role"] for e in pack], ["model", "drafter"])
+        self.assertEqual([e["role"] for e in pack], ["model", "drafter", "mmproj"])
         model = pack[0]
         self.assertEqual(model["name"], "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")   # (the tree's name, GL0.1's fetch note)
         self.assertEqual(model["repo"], "meta-models/Muse-Glimmer-1.5-30B-GGUF")
         self.assertEqual(model["revision"], GL.catalog()["revision"])
         self.assertTrue(model["revision"].startswith("916bf4e6737f"))
-        # (ref/PLAN-glimmer.md §0: the model 15.69 GB, the DFlash-2 drafter Q4_K 1.88 GB; no mmproj - the model
-        #  host serves no pictures in this release, text only)
-        self.assertEqual([e["gb"] for e in pack], [15.69, 1.88])
+        # (ref/PLAN-glimmer.md §0: the model 15.69 GB, the DFlash-2 drafter Q4_K 1.88 GB; gl-pictures-141:
+        #  the default pack also carries its mmproj, 1.66 GB, so it reads pictures and video)
+        self.assertEqual([e["gb"] for e in pack], [15.69, 1.88, 1.66])
         # (the pack is pinned - the manager's pins: name, exact size and sha256 all there, so it downloads)
         for e in pack:
             self.assertTrue(GL.pinned(e), f"{e['role']} is not pinned")
@@ -108,8 +109,9 @@ class TestCatalogEntries(unittest.TestCase):
         self.assertEqual(sorted(GL.first_screen() + GL.more_packs()), sorted(GL.packs()))
         for pname in GL.packs():
             pack = GL.pack(pname)
-            self.assertEqual([e["role"] for e in pack["files"]], ["model", "drafter"],
-                             f"{pname}: every pack is the model + its DFlash-2 drafter, no mmproj")
+            want = ["model", "drafter", "mmproj"] if pname == GL.default_pack_name() else ["model", "drafter"]
+            self.assertEqual([e["role"] for e in pack["files"]], want,
+                             f"{pname}: the default pack carries its mmproj, the others are model + drafter")
             for e in pack["files"]:
                 self.assertTrue(GL.pinned(e), f"{pname}/{e['name']} is not pinned")
                 self.assertRegex(e["sha256"], r"^[0-9a-f]{64}$")
@@ -124,22 +126,26 @@ class TestCatalogEntries(unittest.TestCase):
         self.assertAlmostEqual(GL.main_gb("ud_q6_k_xl"), 26.25, places=2)
 
     def test_the_held_files_are_not_offered_and_not_importable(self):
-        # (PLAN-nc-gl-quant-menu.md, updated 12-23 (PLAN-int-14w.md): nc-gl-quant-types merged - supported()
-        #  now carries IQ2_XXS / IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS / BF16, and the BF16 files and UD-IQ4_XS left
-        #  the hold into others() - importable as published, the menu unchanged.  Still held: the remaining
-        #  IQ2..IQ3 / Q2_K_XL / Q3_K_XL files (the 12-22 record of the group's types includes IQ2_XS 17 /
-        #  IQ1_S 19 / MXFP4 39, which supported() still lacks; the per-file headers are not on record in the
-        #  worktree), the NVFP4 files (Blackwell-only) and every mmproj (text only in this release) - pinned on
-        #  record, offered nowhere, importable nowhere)
+        # (REVIEW-RESULT F2 / manager decision 12-25 - the runtime decides: the NVFP4 files (their type is not
+        #  in supported(), Blackwell-only) and the other repos' mmprojs are held - pinned on record, offered
+        #  nowhere, importable nowhere.  What sits here is the verdict tools/glimmer/supported.py derives
+        #  from the tree's headers, and GlimmerVerdictIsTheRuntime below holds it to the compiled
+        #  supported(); the IQ2 / Q2_K_XL / Q3_K_XL files nc-gl-quant-types made readable came out.)
         held = GL.held()
+        # (gl-pictures-141: the default pack's INT4 mmproj left the hold into the pack; the other
+        #  mmprojs stay held)
         self.assertEqual({k: len(v["files"]) for k, v in held.items()},
-                         {"meta-models": 1, "ggml-org": 2, "unsloth": 12})
+                         {"ggml-org": 2, "unsloth": 5})
         held_names = {path for o in held.values() for path in o["files"]}
+        self.assertTrue(all("NVFP4" in n or "mmproj" in n for n in held_names),
+                        f"a held file is neither NVFP4 nor an mmproj: {sorted(held_names)}")
         offered_names = {e["name"] for e in GL.offered()}
         importable_names = {e["name"] for e in GL.importable()}
         self.assertFalse(held_names & offered_names, "a held file is offered")
         self.assertFalse(held_names & importable_names, "a held file is importable")
-        self.assertFalse(any("mmproj" in n for n in offered_names), "an mmproj is offered (text only)")
+        self.assertEqual({n for n in offered_names if "mmproj" in n},
+                         {"mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"},
+                         "only the default pack's mmproj is offered")
         # (the files that returned on 12-23 are importable, pins unchanged from the hold's record)
         returned = {"Muse-Glimmer-1.5-30B-BF16.gguf", "dflash-Muse-Glimmer-1.5-30B-BF16.gguf",
                     "dflash/dflash-Muse-Glimmer-1.5-30B-BF16.gguf", "Muse-Glimmer-1.5-30B-UD-IQ4_XS.gguf"}
@@ -193,7 +199,8 @@ class TestCatalogEntries(unittest.TestCase):
         #  pinned.  nc-gl-quant-types merged 12-23 (PLAN-int-14w.md) and returned the BF16 files and UD-IQ4_XS
         #  from the hold into others; the still-held files are not importable.)
         imp = GL.importable()
-        self.assertEqual(len(imp), 2 * len(GL.packs())
+        # (+1: the default pack's mmproj, gl-pictures-141)
+        self.assertEqual(len(imp), 2 * len(GL.packs()) + 1
                          + len(GL.others()["ggml-org"]["files"]) + len(GL.others()["unsloth"]["files"]))
         for e in imp:
             self.assertEqual(set(e), {"name", "size", "sha256", "repo", "revision"})
@@ -251,7 +258,8 @@ class TestMenuOffer(unittest.TestCase):
         self.assertEqual(roles.count("model"), len(GL.packs()))
         self.assertEqual(roles.count("drafter"), len(GL.packs()))
         self.assertEqual(roles.count("license"), 2, "LICENSE + USAGE_POLICY.md (Q16)")
-        self.assertEqual(len(off), 2 * len(GL.packs()) + 2)
+        self.assertEqual(roles.count("mmproj"), 1, "only the default pack's mmproj (gl-pictures-141)")
+        self.assertEqual(len(off), 2 * len(GL.packs()) + 3)
 
     def test_an_unknown_pack_or_host_is_refused(self):
         with self.assertRaises(KeyError):
@@ -267,7 +275,7 @@ class TestShaPinning(PinnedCatalogCase):
         self.use(unfilled())
         self.assertEqual(GL.downloadable(GL.default_pack_name()), [])
         self.assertEqual(GL.download_gb(GL.default_pack_name()), 0.0)
-        self.assertEqual(GL.unpinned(GL.pack_files(GL.default_pack_name())), ["model", "drafter"])
+        self.assertEqual(GL.unpinned(GL.pack_files(GL.default_pack_name())), ["model", "drafter", "mmproj"])
 
     def test_entry_refuses_while_the_pack_is_unpinned(self):
         self.use(unfilled())
@@ -293,7 +301,7 @@ class TestShaPinning(PinnedCatalogCase):
         # (synthetic: the default pack's model pinned with a stand-in digest, its drafter not - the gate lets
         #  the model through, holds the drafter, and the licenses come down by name)
         self.use(partly())
-        self.assertEqual(GL.unpinned(GL.pack_files(GL.default_pack_name())), ["drafter"])
+        self.assertEqual(GL.unpinned(GL.pack_files(GL.default_pack_name())), ["drafter", "mmproj"])
         got = [(e["role"], e["name"]) for e in GL.downloadable(GL.default_pack_name())]
         self.assertEqual(got, [("model", "m.gguf")])
         self.assertAlmostEqual(GL.download_gb(GL.default_pack_name()), 15.69, places=2)
@@ -306,12 +314,13 @@ class TestShaPinning(PinnedCatalogCase):
         self.assertEqual(m["repo"], "meta-models/Muse-Glimmer-1.5-30B-GGUF")
         self.assertEqual(m["revision"], GL.catalog()["revision"])
         self.assertEqual(set(m["files"]), {"Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
-                                           "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"})
+                                           "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+                                           "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf"})
         self.assertEqual(m["sha256"]["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
                          "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91")
         self.assertEqual(m["sources"]["Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"],
                          ("meta-models/Muse-Glimmer-1.5-30B-GGUF", GL.catalog()["revision"]))
-        self.assertAlmostEqual(m["download_gb"], 17.57, places=2)
+        self.assertAlmostEqual(m["download_gb"], 19.23, places=2)
         self.assertEqual(m["license_files"], ["LICENSE", "USAGE_POLICY.md"])
         self.assertEqual(m["notice"], GL.notice())
         q8 = GL.entry("q8_0")
@@ -440,10 +449,262 @@ class TestAbout(unittest.TestCase):
         self.assertIn("extra model", a)                       # (Q17)
         self.assertIn("Apache-2.0", a)
         self.assertIn("USAGE_POLICY.md", a)
-        self.assertIn("text only", a)                         # (12-22: the model host serves no pictures)
+        self.assertIn("reads pictures and video", a)          # (gl-pictures-141: the default pack's mmproj)
+        self.assertIn("vision tower", a)
         self.assertIn("more published files", a)              # (the menu's last entry)
-        # (no speed claim: G3 has not measured the family yet)
-        self.assertNotIn("tok/s", a)
+        # (the Mac figures, measured on an M2 Max 32 GB - PLAN-glimmer-setup-mac-142 step 2; the speeds name
+        #  their prompts, PLAN-glimmer-mac-fixes-143 step 4)
+        self.assertIn("about 19 GiB of the Mac's memory, also with the 256K chat full", a)
+        self.assertIn("code at 44", a)
+        self.assertIn("prose at 19", a)
+        self.assertIn("500-660-token prompts", a)
+        self.assertIn("54 on one short code answer", a)
+        self.assertIn("109-112 tokens/s", a)
+        self.assertIn("Apple Silicon", a)
+
+
+class TestMacFit(unittest.TestCase):
+    """families.glimmer's Metal fit: the plan's own figures (tools/glimmer/setup.py's, the single source) in
+    GiB against the Mac's working set, and the contexts each Mac's GPU working set (0.85 of its unified
+    memory) backs - a 16 GB Mac fits none, and is warned and asked rather than refused
+    (PLAN-glimmer-setup-mac-142 steps 1-2, PLAN-glimmer-mac-fixes-143 step 1)."""
+
+    def test_the_measured_need(self):
+        from families import glimmer as G
+        self.assertAlmostEqual(G.metal_need_gib(262144), 17.5, places=1)
+        self.assertEqual(G.METAL_MEASURED_USED_GIB, 19)
+        self.assertTrue(G.metal_fit(27.2, 262144)["runs"])      # (32 GB: 0.85 * 32)
+        self.assertFalse(G.metal_fit(13.6, 32768)["runs"])      # (16 GB: 0.85 * 16, even the smallest context)
+
+    def test_the_need_is_the_plans_figures_not_a_second_table(self):
+        # (PLAN-glimmer-mac-fixes-143 step 1: the need comes from the planner's own numbers - the plan's
+        #  section-3 figures in tools/glimmer/setup.py, the single source.  A figure changed there moves the
+        #  fit here; the family's module keeps no table of its own.)
+        from families import glimmer as G
+        with patch.object(GL, "KV_GIB_PER_M", 8.12):
+            self.assertAlmostEqual(G.metal_need_gib(262144), 18.5387, places=3)
+        with patch.object(GL, "WEIGHTS_GIB", 20.0):
+            self.assertAlmostEqual(G.metal_need_gib(32768), 22.6531, places=3)
+        with patch.object(GL, "LOCAL_RING_MB", 164):
+            self.assertAlmostEqual(G.metal_need_gib(262144), 17.5545, places=3)
+
+    def test_the_fit_keeps_gib_and_gb_apart(self):
+        # (the need and the working set are GiB; the measured footprint's GB is decimal - the fit's line names
+        #  its own unit, GiB, and never calls a GiB figure GB)
+        from families import glimmer as G
+        why = G.metal_fit(27.2, 262144)["why"]
+        self.assertIn("GiB", why)
+        self.assertNotIn(" GB", why)
+
+    def test_contexts_by_mac_size(self):
+        from families import glimmer as G
+        self.assertEqual(G.metal_contexts(13.6), [32768])       # (16 GB: the smallest, warned and asked)
+        self.assertEqual(G.metal_context(13.6), 32768)
+        self.assertEqual(G.metal_context(27.2), 262144)         # (32 GB: the measured context)
+        self.assertEqual(G.metal_context(54.4), 262144)         # (64 GB: still the measured one)
+        self.assertIn(131072, G.metal_contexts(27.2))
+        self.assertNotIn(1048576, G.metal_contexts(27.2))       # (beyond the measured context)
+
+    def test_pack_gates_the_fit(self):
+        # (the fit prices the chosen pack, not only INT4 Q4_K: Q8_0's 29.6 GB main file does not fit a
+        #  32 GB Mac's 27.2 GB working set at any context, INT4 Q4_K does at 256K)
+        from families import glimmer as G
+        self.assertTrue(G.metal_fit(27.2, 262144, pack="int4_q4_k")["runs"])
+        self.assertFalse(G.metal_fit(27.2, 32768, pack="q8_0")["runs"])
+        self.assertIn("q8_0", G.metal_fit(27.2, 32768, pack="q8_0")["why"])
+        self.assertEqual(G.metal_contexts(27.2, pack="q8_0"), [32768])   # (the smallest, warned and asked)
+        self.assertEqual(G.metal_contexts(27.2, pack="int4_q4_k")[-1], 262144)
+
+
+class TestMacSetup(unittest.TestCase):
+    """set_up_glimmer on a Mac: the Metal build, one conversation, the contexts that fit, no picture
+    reader, and a config with backend metal - on 16, 32 and 64 GB, and an update of the config written."""
+
+    def setUp(self):
+        for name in ("ok", "say", "step", "warn"):
+            p = patch.object(maya, name, lambda *a, **kw: None)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_mac(self, ram: float, prev: dict | None = None, **kw):
+        ws = 0.85 * ram
+        exe = Path(tempfile.mkdtemp()) / "build-metal" / "saguaro-model"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text("")
+        written = []
+        def write_cfg(a, pc, meta, d, pack, files, ctx, par, models, prev=None, vision_exe=None):
+            cfg = {"engine": "model-host", "family": "glimmer", "backend": pc.get("backend"),
+                   "pack": pack, "max_context": ctx, "parallel": par, "vision_exe": vision_exe,
+                   "installer": {"family": "glimmer", "quant": pack}}
+            written.append(cfg)
+            return Path(tempfile.mkdtemp()) / "saguaro-muse-glimmer-1.5-30b.json"
+        files = {"model": Path("/m/model.gguf"), "drafter": Path("/m/drafter.gguf"),
+                 "mmproj": Path("/m/mmproj.gguf")}
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            with patch.object(maya, "check_pc", return_value={"backend": "metal",
+                       "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": ws}]}) as check, \
+                 patch.object(maya, "choose_glimmer_pack", return_value="int4_q4_k"), \
+                 patch.object(maya, "models_folder", return_value=t / "models"), \
+                 patch.object(maya, "glimmer_dir", return_value=t / "models" / maya.GLIMMER), \
+                 patch.object(maya, "tools_step", return_value=t), \
+                 patch.object(maya, "build_step", return_value={"backend": "metal"}) as build, \
+                 patch.object(maya, "MODEL_HOST_EXE", exe), \
+                 patch.object(maya, "glimmer_vision_reader", side_effect=AssertionError("no reader on a Mac")) \
+                 as reader, \
+                 patch.object(maya, "glimmer_model_step", return_value=files) as model_step, \
+                 patch.object(maya, "write_config_glimmer", side_effect=write_cfg) as write, \
+                 patch.object(maya, "setup_plan_check", side_effect=lambda a, p, *a2, **k: p), \
+                 patch.object(maya, "ask", side_effect=lambda q, opts, default, yes:
+                              "y" if opts == ["y", "n"] else default) as ask:
+                base = dict(model=maya.GLIMMER, model_dir=None, models_dir=None, backend="metal", yes=True,
+                            port=None, host=None, api_key=None, env=[], parallel=None, context=None,
+                            rebuild=False)
+                base.update(kw)
+                args = SimpleNamespace(**base)
+                path = maya.set_up_glimmer(args, prev or {})
+        return written, {"check": check, "build": build, "reader": reader, "write": write, "ask": ask,
+                         "model_step": model_step}
+
+    def test_mac_16_32_64_gb(self):
+        for ram, ctx in ((16.0, 32768), (32.0, 262144), (64.0, 262144)):
+            written, calls = self.run_mac(ram)
+            self.assertEqual(len(written), 1, ram)
+            cfg = written[0]
+            self.assertEqual((cfg["backend"], cfg["max_context"], cfg["parallel"]), ("metal", ctx, 1), ram)
+            self.assertIsNone(cfg["vision_exe"])                 # (no picture reader on a Mac)
+            self.assertEqual(calls["build"].call_args.args[3], maya.MODEL_HOST_TARGET)
+            calls["reader"].assert_not_called()
+            # (32/64 GB fit: no question; 16 GB: warned and asked - --yes answers it, never a refusal)
+            yn = sum(1 for c in calls["ask"].call_args_list if c.args[1] == ["y", "n"])
+            self.assertEqual(yn, 0 if ram >= 32 else 1, ram)
+
+    def test_mac_context_cap_and_parallel_one(self):
+        # (--context beyond the measured cap and a --parallel / previous config's parallel are not taken
+        #  verbatim on a Mac: the largest offered context, one conversation)
+        written, _ = self.run_mac(32.0, context=1048576)
+        self.assertEqual((written[0]["max_context"], written[0]["parallel"]), (262144, 1))
+        written, _ = self.run_mac(16.0, context=131072, prev={"parallel": 4})
+        self.assertEqual((written[0]["max_context"], written[0]["parallel"]), (32768, 1))
+        written, _ = self.run_mac(32.0, parallel=4)
+        self.assertEqual(written[0]["parallel"], 1)
+
+    def test_mac_offers_no_mmproj_to_download(self):
+        # (PLAN-glimmer-mac-fixes-143 step 2: pictures are refused on the Mac, so the model step is told
+        #  metal - the entry it offers carries no mmproj, and the ~2 GB picture file is never downloaded there)
+        _, calls = self.run_mac(32.0)
+        self.assertTrue(calls["model_step"].call_args.args[3])
+        _, calls = self.run_mac(16.0)
+        self.assertTrue(calls["model_step"].call_args.args[3])
+
+    def test_the_context_menu_says_no_expert_cache(self):
+        # (PLAN-glimmer-mac-fixes-143 step 3: Glimmer is dense and has no expert cache - its context question
+        #  gets its own words, never the default line's "takes VRAM from the expert cache", which is the MoE
+        #  families' line)
+        seen = []
+        real = maya.choose_context
+
+        def spy(a, prev_ctx, contexts, recommended=None, extra=None, intro=None, cap_to_contexts=False):
+            seen.append(intro)
+            return real(a, prev_ctx, contexts, recommended, extra, intro, cap_to_contexts)
+
+        with patch.object(maya, "choose_context", side_effect=spy):
+            self.run_mac(32.0)
+            self.run_mac(16.0)
+        self.assertTrue(seen)
+        for intro in seen:
+            self.assertEqual(intro, maya.GLIMMER_CONTEXT_INTRO)
+            self.assertNotIn("expert cache", " ".join(intro))
+
+    def test_mac_update_keeps_the_config(self):
+        written, _ = self.run_mac(32.0)
+        written2, _ = self.run_mac(32.0, prev=written[0])
+        self.assertEqual(len(written2), 1)
+        self.assertEqual((written2[0]["backend"], written2[0]["max_context"]), ("metal", 262144))
+
+    def test_metal_modelhost_build_line(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            stamp = t / "MAYA-BUILD.json"
+            confs, builds = [], []
+            with patch.object(maya, "pick_cmake", return_value="cmake"), \
+                 patch.object(maya, "metal_cpp_step", return_value=t / "metal-cpp"), \
+                 patch.object(maya, "cmake_steps", side_effect=lambda conf, build, *a, **k:
+                              confs.append(conf) or builds.append(build) or 0), \
+                 patch.object(maya, "clean_build_start", return_value=False), \
+                 patch.object(maya, "clean_build_done", lambda *a, **k: None), \
+                 patch.object(maya, "read_json", return_value={}), \
+                 patch.object(maya.BS, "compute_stamp", return_value="stamp"), \
+                 patch.object(maya, "BUILD", t), patch.object(maya, "STAMP", stamp), \
+                 patch.object(maya, "MODEL_HOST_EXE", t / "saguaro-model"), \
+                 patch.object(maya, "maya_version", return_value="test"):
+                meta = maya.compile_engine_metal_modelhost(Path("/llama"), "src")
+            self.assertIn("-DMAYA_KERNELS_METAL=ON", confs[0])
+            self.assertIn("-DMAYA_ENABLE_METAL=OFF", confs[0])   # (a GLM build's cache must not leak in: CMakeLists
+            self.assertNotIn("-DMAYA_ENABLE_METAL=ON", confs[0])   #  returns early on it, before the kernels section)
+            self.assertIn(f"-DMETAL_CPP_DIR={t / 'metal-cpp'}", confs[0])
+            self.assertEqual(builds[0][builds[0].index("--target") + 1], "saguaro-model")
+            self.assertEqual(meta["targets"], ["saguaro-model"])
+
+    def test_refresh_engine_rebuilds_the_metal_model_host(self):
+        with tempfile.TemporaryDirectory() as t:
+            exe = Path(t) / "saguaro-model"
+            (Path(t) / "llama" / "ggml").mkdir(parents=True)
+            (Path(t) / "llama" / "ggml" / "CMakeLists.txt").write_text("")
+            with patch.object(maya, "MODEL_HOST_EXE", exe), \
+                 patch.object(maya, "version_engine_targets", return_value={exe.resolve(): maya.MODEL_HOST_TARGET}), \
+                 patch.object(maya, "refresh_metal_inputs", lambda cfg: None), \
+                 patch.object(maya, "read_json", return_value={"backend": "metal", "src": "old",
+                                                               "llama": str(Path(t) / "llama"),
+                                                               "targets": []}), \
+                 patch.object(maya.S, "source_hash", return_value="new"), \
+                 patch.object(maya, "compile_engine_metal_modelhost", return_value={}) as build, \
+                 patch.object(maya, "compile_engine_metal", side_effect=AssertionError("maya-metal")):
+                maya.refresh_engine({"exe": str(exe), "backend": "metal"})
+            build.assert_called_once()
+
+    def test_rebuild_engine_target_metal_model_host(self):
+        # (--update's stamp-clean path: a stale saguaro-model.stamp rebuilds the model host, not GLM's
+        #  maya-metal - rebuild_engine_target's Metal branch dispatches on the target, as refresh_engine does)
+        llama = Path(tempfile.mkdtemp())
+        (llama / "ggml").mkdir()
+        (llama / "ggml" / "CMakeLists.txt").write_text("")
+        with patch.object(maya, "compile_engine_metal_modelhost", return_value={}) as host, \
+                patch.object(maya, "compile_engine_metal", side_effect=AssertionError("maya-metal")):
+            maya.rebuild_engine_target({}, {}, "metal", "src", llama, maya.MODEL_HOST_TARGET)
+        host.assert_called_once_with(llama, "src", soft=True, clean=True)
+        with patch.object(maya, "compile_engine_metal", return_value={}) as metal, \
+                patch.object(maya, "compile_engine_metal_modelhost", side_effect=AssertionError("model host")):
+            maya.rebuild_engine_target({}, {}, "metal", "src", llama, "maya-metal")
+        metal.assert_called_once_with(llama, "src", soft=True, target="maya-metal", clean=True)
+
+    def test_build_step_metal_model_host_reconfigures_after_a_glm_build(self):
+        # (build-metal's cache left MAYA_ENABLE_METAL=ON by GLM: the src/target shortcut must not return the
+        #  stale model host - it reconfigures with MAYA_KERNELS_METAL; with the kernels cache it skips)
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            exe = t / "saguaro-model"
+            exe.write_text("")
+            stamp = t / "MAYA-BUILD.json"
+            stamp.write_text(json.dumps({"backend": "metal", "src": "abc",
+                                         "targets": ["saguaro-model", "maya-metal"]}))
+            args = SimpleNamespace(rebuild=False)
+            with patch.object(maya, "BUILD", t), patch.object(maya, "STAMP", stamp), \
+                    patch.object(maya, "MODEL_HOST_EXE", exe), \
+                    patch.object(maya.S, "source_hash", return_value="abc"), \
+                    patch.object(maya, "compile_engine_metal_modelhost", return_value={}) as host, \
+                    patch.object(maya, "compile_with_migration",
+                                 side_effect=lambda cfg, meta, backend, src, llama, target, fn: fn()):
+                (t / "CMakeCache.txt").write_text("MAYA_ENABLE_METAL:BOOL=ON\nMAYA_KERNELS_METAL:BOOL=OFF\n")
+                self.assertEqual(maya.build_step(args, {"backend": "metal"}, Path("/llama"),
+                                                 maya.MODEL_HOST_TARGET), {})
+                host.assert_called_once_with(Path("/llama"), "abc", clean=False)
+                host.reset_mock()
+                (t / "CMakeCache.txt").write_text("MAYA_ENABLE_METAL:BOOL=OFF\nMAYA_KERNELS_METAL:BOOL=ON\n")
+                self.assertEqual(maya.build_step(args, {"backend": "metal"}, Path("/llama"),
+                                                 maya.MODEL_HOST_TARGET),
+                                 {"backend": "metal", "src": "abc", "targets": ["saguaro-model", "maya-metal"]})
+                host.assert_not_called()
 
 
 def gl_args(**kw):
@@ -488,6 +749,22 @@ class TestSetupWiring(unittest.TestCase):
         self.assertAlmostEqual(m["download_gb"], sum(e["size"] for e in GL.default_pack()) / 1e9, places=3)
         self.assertEqual(m["format"], "glimmer-gguf")
 
+    def test_the_mac_entry_leaves_the_mmproj_out(self):
+        # (PLAN-glimmer-mac-fixes-143 step 2: pictures are refused on the Mac, so the setup downloads no
+        #  picture file there - the Mac's offer is the model + the drafter and download_gb is what the Mac
+        #  fetches; a PC's offer still carries the pack's mmproj)
+        m = maya.glimmer_entry(GL.default_pack_name(), metal=True)
+        full = maya.glimmer_entry(GL.default_pack_name())
+        mm = [e["name"] for e in GL.default_pack() if e["role"] == "mmproj"]
+        self.assertEqual(len(mm), 1)
+        self.assertNotIn(mm[0], m["files"])
+        self.assertNotIn(mm[0], m["sha256"])
+        self.assertEqual(sorted(m["files"]),
+                         sorted(e["name"] for e in GL.default_pack() if e["role"] != "mmproj"))
+        self.assertAlmostEqual(m["download_gb"],
+                               sum(e["size"] for e in GL.default_pack() if e["role"] != "mmproj") / 1e9, places=3)
+        self.assertIn(mm[0], full["files"])
+
     def test_the_gate_holds_an_unpinned_pack(self):
         cat = unfilled()                                  # (the real catalog with the default pack's pins nulled)
         with patch.object(GL, "catalog", lambda: copy.deepcopy(cat)):
@@ -521,6 +798,23 @@ class TestSetupWiring(unittest.TestCase):
         self.assertEqual(cfg["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 64})
         self.assertEqual(cfg["reasoning_effort"], "xhigh")
         self.assertEqual(cfg["installer"]["cards"], 1)
+
+    def test_write_config_on_metal_omits_the_mmproj_without_a_reader(self):
+        # (the real writer on a Mac, not the TestMacSetup mock: the default pack's mmproj is in the files,
+        #  but vision_exe is None - host_config names neither the mmproj nor a reader, text only)
+        d = self.root / "models" / maya.GLIMMER
+        files = {"model": d / "m.gguf", "drafter": d / "d.gguf", "mmproj": d / "mmproj.gguf"}
+        pc = {"backend": "metal", "gpus": [{"index": 0, "vram_gb": 27.2}]}
+        with patch.object(maya, "ROOT", self.root), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            path = maya.write_config_glimmer(gl_args(), pc, {"lib_dirs": []}, d, GL.default_pack_name(), files,
+                                             262144, 1, self.root / "models", {})
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["backend"], "metal")
+        self.assertEqual(cfg["parallel"], 1)
+        self.assertNotIn("mmproj", cfg)
+        self.assertNotIn("vision_exe", cfg)
+        self.assertTrue(cfg["mtp_pack"].endswith("d.gguf"))
 
     def test_setup_family_reads_a_written_config(self):
         cfg = {"engine": "model-host", "exe": "/x/saguaro-model", "family": "glimmer",

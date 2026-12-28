@@ -248,59 +248,115 @@ class LayerPauseConfigWriter(unittest.TestCase):
         self.assertEqual(tc["args"][tc["args"].index("--session-dir") + 1], str(self.OUT / "sessions"))
 
 
-def layer_pause_heredoc(marker: str) -> str:
-    """The python body of one of layer_pause.sh's `"$PYTHON" - ... <<'PY'` heredocs, found by a unique
-    fragment of its invocation line - the test runs the script's real comparator, not a copy of it."""
-    text = LAYER_PAUSE_SH.read_text(encoding="utf-8")
-    i = text.index(marker)
-    i = text.index("\n", i) + 1              # the body starts on the invocation line's next line
-    j = text.index("\nPY\n", i)
-    return text[i:j]
-
-
-CMP_L_C = '"$DIR/resp_L.json" "$DIR/resp_C.json" <<'
-CMP_C_C2 = '"$DIR/resp_C.json" "$DIR/resp_C2.json" <<'
+VERDICT_PY = CARD_TESTS / "layer_pause_verdict.py"
 
 
 class LayerPauseVerdict(unittest.TestCase):
-    """The verdict block's two comparators (PLAN-g4-pin-residency item 3), on fabricated response files
-    - no card, no server: L vs C answers (equal -> 0, differ -> 3) and the residency-floor probe's
-    C vs C2 (the control reproduces -> 4, the control's own runs differ -> a NOTE with both answers, 0)."""
+    """The verdict the script stands on (PLAN-layer-pause-test-142), through its CLI on fabricated
+    response files - no card, no server: identical answers pass, a difference exits 3 for a retry, a broken
+    answer (empty, a fragment repeated back to back, M = 0) or a large logprob gap fails the round, a near
+    tie passes with a NOTE, and decide() carries the rounds - a later round reproducing passes with the
+    first differing character named, every round differing fails.  The same function's unit tests are
+    tools/card_tests/test_layer_pause_verdict.py."""
 
     OUT = ROOT / "scratch" / "test_layer_pause_verdict"
 
-    def resp(self, path, text):
+    def resp(self, path, text, lp=None):
         self.OUT.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"choices": [{"message": {"reasoning_content": text, "content": None}}]}),
-                        encoding="utf-8")
+        r = {"choices": [{"message": {"reasoning_content": text, "content": None}}]}
+        if lp is not None:
+            r["choices"][0]["logprobs"] = {"content": lp}
+        path.write_text(json.dumps(r), encoding="utf-8")
         return path
 
-    def run_body(self, marker, *files):
-        return subprocess.run([sys.executable, "-c", layer_pause_heredoc(marker),
-                               *map(str, files)], capture_output=True, text=True, timeout=60)
+    def run_cli(self, *args):
+        return subprocess.run([sys.executable, str(VERDICT_PY), *map(str, args)],
+                              capture_output=True, text=True, timeout=60)
 
     def test_equal_answers_pass_and_a_difference_exits_3(self):
         a = self.resp(self.OUT / "L.json", "the same answer")
         b = self.resp(self.OUT / "C.json", "the same answer")
-        r = self.run_body(CMP_L_C, a, b)
+        r = self.run_cli("judge", "--cut", a, "--control", b)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("answers identical", r.stdout)
-        c = self.resp(self.OUT / "C2.json", "a different answer")
-        r = self.run_body(CMP_L_C, a, c)
+        c = self.resp(self.OUT / "C.json", "a different answer")
+        r = self.run_cli("judge", "--cut", a, "--control", c)
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("answers differ at char", r.stdout)
 
-    def test_a_reproducing_control_fails_and_a_floor_is_a_note(self):
-        c1 = self.resp(self.OUT / "C.json", "the control's answer")
-        c2 = self.resp(self.OUT / "C2.json", "the control's answer")     # the control reproduces
-        r = self.run_body(CMP_C_C2, c1, c2)
+    def test_a_broken_answer_and_a_reused_zero_fail_the_round(self):
+        a = self.resp(self.OUT / "L.json", "the answer")
+        e = self.resp(self.OUT / "C.json", "")
+        r = self.run_cli("judge", "--cut", a, "--control", e)
         self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
-        c3 = self.resp(self.OUT / "C2.json", "the control's answer, parted at a near-tie")
-        r = self.run_body(CMP_C_C2, c1, c3)                              # control != control
+        self.assertIn("broken", r.stdout)
+        c = self.resp(self.OUT / "C.json", "a different answer")
+        r = self.run_cli("judge", "--cut", a, "--control", c, "--reused", "0")
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("reused nothing", r.stdout)
+
+    def test_the_logprobs_judge_the_first_differing_token(self):
+        # a near tie (the candidates within TIE_GAP nats in every run that sees them) passes with a NOTE;
+        # a large gap in one run fails at once
+        lp_a = [{"token": "enormous", "logprob": -0.1,
+                 "top_logprobs": [{"token": "enormous", "logprob": -0.1}, {"token": "massive", "logprob": -0.14}]}]
+        lp_tie = [{"token": "massive", "logprob": -0.2,
+                   "top_logprobs": [{"token": "massive", "logprob": -0.2}, {"token": "enormous", "logprob": -0.23}]}]
+        lp_gap = [{"token": "massive", "logprob": -0.2,
+                   "top_logprobs": [{"token": "massive", "logprob": -0.2}, {"token": "enormous", "logprob": -4.0}]}]
+        a = self.resp(self.OUT / "L.json", "an enormous block", lp=lp_a)
+        b = self.resp(self.OUT / "C.json", "a massive block", lp=lp_tie)
+        r = self.run_cli("judge", "--cut", a, "--control", b)
+        self.assertEqual(r.returncode, 5, r.stdout + r.stderr)
+        self.assertIn("NOTE", r.stdout)
+        self.assertIn("near tie", r.stdout)
+        b = self.resp(self.OUT / "C.json", "a massive block", lp=lp_gap)
+        r = self.run_cli("judge", "--cut", a, "--control", b)
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+
+    def test_logprobs_are_asked_only_where_the_engine_reports_them(self):
+        # (an engine without them answers such a request with a 400: the whole check would fail)
+        import http.server
+        import threading
+        text = LAYER_PAUSE_SH.read_text(encoding="utf-8")
+        i = text.index("\n", text.index('> "$DIR/body_$2.json"')) + 1
+        body = text[i:text.index("\nPY\n", i)]
+        self.OUT.mkdir(parents=True, exist_ok=True)
+        (self.OUT / "prompt.txt").write_text("words", encoding="utf-8")
+        for reports, asked in (0, None), (20, 5):
+            class Health(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    raw = json.dumps({"status": "ok", "capabilities": {"logprobs": reports}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def log_message(self, *a):
+                    pass
+            srv = http.server.HTTPServer(("127.0.0.1", 0), Health)
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            r = subprocess.run([sys.executable, "-c", body, str(self.OUT / "prompt.txt"), "m", "64", str(srv.server_port)],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            req = json.loads(r.stdout)
+            self.assertEqual((req.get("logprobs"), req.get("top_logprobs")), (True if asked else None, asked))
+
+    def test_decide_carries_the_rounds(self):
+        a = self.resp(self.OUT / "L.json", "the answer of the cut read")
+        c1 = self.resp(self.OUT / "C.json", "the answer of the control")
+        c2 = self.resp(self.OUT / "C2.json", "the answer of the cut read")   # round 2 reproduces
+        r = self.run_cli("decide", "--pair", f"{a}:{c1}", "--pair", f"{a}:{c2}")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("NOTE: residency floor", r.stdout)
-        self.assertIn("the control's answer", r.stdout)                  # both answers ...
-        self.assertIn("parted at a near-tie", r.stdout)                  # ... carried in the NOTE
+        self.assertIn("NOTE", r.stdout)
+        self.assertIn("at char", r.stdout)
+        c3 = self.resp(self.OUT / "C3.json", "another answer of the control")
+        c4 = self.resp(self.OUT / "C4.json", "a third answer of the control")
+        r = self.run_cli("decide", "--pair", f"{a}:{c1}", "--pair", f"{a}:{c3}", "--pair", f"{a}:{c4}")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("every round", r.stdout)
 
 
 def layer_pause_slot_read_block() -> str:

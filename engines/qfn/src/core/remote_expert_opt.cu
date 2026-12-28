@@ -3,12 +3,14 @@
 #include "saguaro_qfn/core/remote_experts.hpp"
 #include "saguaro_qfn/core/kernel_geo.hpp"
 #include "saguaro_qfn/core/on_device.hpp"
+#include "saguaro_qfn/core/reader_fence.hpp"
 #include "saguaro_qfn/kernels/cpu/expert_layout.hpp"
 #include "saguaro_qfn/kernels/elementwise.hpp"
 #include "saguaro_qfn/kernels/verify_kernels.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace strata::core {
 namespace {
@@ -193,13 +195,21 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
         if ((int) swaps.size() > max_swaps) swaps.resize((size_t) max_swaps);
         if (swaps.empty()) continue;
         const OnDevice on(r.device_);
+        // PLAN-relief-fence-fix-142: one hold per swap, taken BEFORE the latch and dropped once the stream sync
+        // below has landed the fills.  This runs on the adaptive tier's own thread (generate.cpp spawns
+        // "saguaro-adapt" around RemoteExpertOpt::adapt), while a K/V grow's give-way runs on whichever thread
+        // grew (layer.cpp:1361/1739/1878) - so a relief can flip the source's offsets between the latch and the
+        // cudaMemcpyAsync, and the handler's device_sync covers only work already queued at its instant.
+        std::vector<reader_fence::AsyncHold> fill_holds;
         for (const auto& s : swaps) {
+            fill_holds.push_back(source.mark_reads_async());
             const uint8_t* in_blob = source.blob(s.layer, s.in);
             if (!r.cache_.fill_slot(r.cache_.slot_of(s.layer, s.out), in_blob,
                                     r.stream_, err, (int64_t) lay.blob_bytes(s.layer))) return false;
             source.note_async_read(in_blob, r.stream_);   // #1237
         }
         if (!check(cudaStreamSynchronize(r.stream_), err)) return false;
+        fill_holds.clear();   // every fill has landed: the holds release now
         for (const auto& s : swaps) {
             r.cache_.replace(s.layer, s.out, s.in);
             const size_t base = (size_t) s.layer * r.n_expert_;

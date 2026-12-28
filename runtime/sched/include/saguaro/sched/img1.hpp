@@ -27,6 +27,8 @@ inline constexpr int32_t kImg1MaxCount = 4096;
 inline constexpr int32_t kImg1MaxSide = 8192;
 inline constexpr int32_t kImg1MaxPixels = 4194304;
 inline constexpr int32_t kSve1Magic = 0x31455653;
+// The host RAM the kept picture encodings take at most (HostConfig::pic_cache_bytes): booked in the host's plan.
+inline constexpr uint64_t kPicCacheBytes = 512ull << 20;
 
 // One IMG1 picture record's header (the pixels skipped: the tower reads them, the host does not).
 struct Img1Header {

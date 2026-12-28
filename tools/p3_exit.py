@@ -668,9 +668,10 @@ def checks_for(host: str, a) -> list:
         script=_gate_script(host, a, "GS", "", "claim"))
     # PLAN-g4-pressure-cleanup: gm/g4-saves/g4-smoke run a saving step through _wrap, which carries no
     # _save_room_block (the release gate's own steps get one via _prod_wrap) - so the plan's disk-space
-    # pre-check is prepended HERE, before the wrap: it refuses with the numbers before anything is claimed,
-    # stopped or loaded when the install's filesystem cannot hold the step's saves plus the margin (12-22: a
-    # full disk failed g4-saves mid-run, "auto session cap 0 MiB").  The step's own saves are deleted when the
+    # pre-check is prepended HERE, before the wrap: it refuses as "disk full at <the install path>" with the
+    # numbers before anything is claimed, stopped or loaded when the install's filesystem cannot hold the
+    # step's saves plus the margin (12-22: a full disk failed g4-saves mid-run, "auto session cap 0 MiB").
+    # The step's own saves are deleted when the
     # step ends (the qwen4 tools' gate_work) unless --keep-work kept them.
     add("gm", wrap="full",
         script=(RG.save_room_precheck(RG.STEP_SAVE_MIB["long-ctx"], a.beta, "gm")
@@ -1010,12 +1011,14 @@ def run_host(host: str, a, out_dir: Path, ssh=None) -> tuple:
                 print(f"REFUSED {name} ({host}): {refusals[0]}", flush=True)
                 continue
         hold = RG.PAUL_HOLD if (host == "paul" and c["wrap"] == "full") else None
+        hold_owned = False
         if hold:
-            ssh(hold[0], f"touch {hold[1]}")
+            rc_h, out_h = ssh(hold[0], RG._hold_take_script(hold[1]))
+            hold_owned = RG._hold_owned(rc_h, out_h)
         try:
             rc, out = ssh(host, c["script"])
         finally:
-            if hold:
+            if hold and hold_owned:
                 ssh(hold[0], f"rm -f {hold[1]}")
         measured = parse_measured(out)
         metrics_detail = None

@@ -2,6 +2,11 @@
 // the start one conversation pays at load (~32768 cells whatever --max-context says), the doubling
 // steps a growing conversation pays for the positions it uses, and the trim that gives RAM back to
 // the expert tier when it is parked.  Pure arithmetic - no GPU, no allocation.
+#define SAGUARO_RANGE_LOCK 1   // the AMD form of the give-back
+#include "saguaro_qfn/platform/address_range.hpp"
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #include "saguaro_qfn/core/kv_host_growth.hpp"
 #include "saguaro_qfn/core/va_debug.hpp"   // P124e round 12 (card B1): the SAGUARO_DEBUG_VA line
 
@@ -144,6 +149,24 @@ int main() {
     //  run sets SAGUARO_DEBUG_VA=1 and that line is the manager's test of the on side)
     check(!va_debug_on(), "SAGUARO_DEBUG_VA off by default: every hook is one static-bool test");
 
+#if defined(__linux__)
+    {   // SAGUARO_RANGE_LOCK (AMD, defined above): a range given back cannot be faulted in; commit_range opens it, zeroed
+        const uint64_t step = (uint64_t) 2 << 20;
+        uint8_t* m = (uint8_t*) strata::platform::reserve_range(4 * step);
+        check(m != nullptr && strata::platform::commit_range(m, 4 * step), "a range is reserved and opened");
+        for (uint64_t at = 0; at < 4 * step; at += 4096) m[at] = 7;
+        check(strata::platform::discard_range(m + step, 3 * step) == 0, "the tail is given back");
+        int fd[2];
+        check(::pipe(fd) == 0, "a pipe");
+        check(::write(fd[1], m + step, 1) == -1 && errno == EFAULT, "the kernel cannot reach a page given back");
+        check(strata::platform::commit_range(m + step, step) && m[step] == 0, "opened again: zeroed");
+        m[step] = 9;
+        check(::write(fd[1], m + step, 1) == 1 && ::write(fd[1], m + 2 * step, 1) == -1, "only what was opened");
+        check(m[0] == 7 && m[step - 4096] == 7, "the kept head has its data");
+        ::close(fd[0]), ::close(fd[1]);
+        strata::platform::release_range(m, 4 * step);
+    }
+#endif
     std::printf("kv_host_growth_test: %d checks OK\n", checks);
     return 0;
 }

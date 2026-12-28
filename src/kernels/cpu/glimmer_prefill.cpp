@@ -18,7 +18,10 @@
 #include <cstring>
 #include <stdexcept>
 
-namespace maya::kernels {
+// CPU backend entry points live in maya::kernels::cpu (kernel-names-143);
+// glimmer_prefill.hpp forwards maya::kernels::* to them when this library is
+// the one linked.  No kernel code below changes with the namespace move.
+namespace maya::kernels::cpu {
 namespace {
 
 void need_prefill_dims(const GlmPrefillShapes& s) {
@@ -100,4 +103,4 @@ void glimmer_attn_prefill(const GlmKvView* views, const float* q, float* out, co
     }
 }
 
-}  // namespace maya::kernels
+}  // namespace maya::kernels::cpu

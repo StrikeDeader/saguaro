@@ -1,7 +1,7 @@
 # WIRE - the engine<->server message schema
 
 GENERATED - do not edit by hand:  python3 tools/wire/gen.py   (--check verifies it against wire/schema.toml) (from `wire/schema.toml`, saguaro-wire proto 3,
-`sha256:156f6d4d7564a195164e9213668b54ccd4dc36834ef4046188e5aee2a4a838c2` - the handshake compares proto and hash on both sides; a mismatch stops
+`sha256:5bf24851cf3d58d82cea7b370beebfd33b1b0becb9a9e75dadbc5a6a2d292a2b` - the handshake compares proto and hash on both sides; a mismatch stops
 the load with both values (ERR-12)).
 
 One engine process per loaded model, driven by the server over a private pipe pair, framed
@@ -85,6 +85,7 @@ resynchronisation - the protocol fd pair is rebuilt (ARCH 1, "Protocol fd").
 | 73 | `bwait` | engine->server | json | `BWAIT <slot> <reason>  (ARCH 1.2; the interim line protocol's form - no engine prints it today)` |
 | 74 | `bplace` | engine->server | json | `BPLACE <slot> <mode> <tier> [conv=<id>]  (PLAN-p5-conv-identity item 1: the engine's BGEN intake writes it once the engine places - generate.cpp; qfn_engine.py's line parser reads it)` |
 | 75 | `conv_sent` | engine->server | json | `` |
+| 76 | `blp` | engine->server | json | `` |
 
 ## Fields
 
@@ -653,6 +654,15 @@ conv_out's answer: ok and the file the conversation is in (<held> tokens), or ok
 | `ok` | bool |  |
 | `file` | str |  |
 | `held` | i64 |  |
+
+### `blp` (kind 76)
+
+One written token's logprob row: the LP line's fields after the tag - `<id> <logprob> <id>:<logprob> ...`, -inf and nan as printf spells them (serve/server.py's parse_lp) - written before the token's batch_token, for a bgen that asked (its sampling table's logprobs=<n>, 0..20 alternatives; the host clamps).  The logprob is of the token as written, over the softmax of the row's logits after the request's penalties at temperature 1, before top_k / top_p / min_p; the alternatives are the row's most likely, most likely first (ties: the lower id).
+
+| field | type | |
+|---|---|---|
+| `slot` | i32 |  |
+| `lp` | str |  |
 
 ## Codecs
 

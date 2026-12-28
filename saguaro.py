@@ -86,6 +86,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -96,6 +97,7 @@ import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, 
 from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
 from saguaro_version import RELEASE_TAG, installed_version, saguaro_version  # noqa: E402  the version text: the banner's and the
 #  dashboard's About, one function (saguaro_version); the VERSION line --bench's header and /health print (installed_version)
+import config_values as CV  # noqa: E402  where a run config keeps its context, answers at once, cards and model files
 import config_names as CN  # noqa: E402  the run configs' name family (saguaro-<model>.json; maya-<model>.json found too)
 import settings_schema  # noqa: E402  the user-settings schema and the old-form mapping (1.4 P6): the one line for old flags
 import turbo_registry  # noqa: E402  the Turbo registry (PLAN-p6-turbo): the lossy modes, the model's availability
@@ -127,6 +129,10 @@ from families import ik2 as IK2F  # noqa: E402  Inkling 2 Mini: one card or two 
 from families import ling as LINGF  # noqa: E402  Ling-3.2-air: the fit planner (the Models page reads the same one)
 from families import qfn as QF  # noqa: E402  Qwen3.8-Flash-Next on NVIDIA: the fit, the context and the layer split
 from families import qwen4 as Q4F  # noqa: E402  the Qwen4 family on saguaro-qfn: its catalog and memory fit
+import quant_tree as QT  # noqa: E402  the every-file tree (D-068 / PLAN-all-quants-setup-141): the curated picks,
+#  the per-maker branches, the aliases to the flow's own quants, the per-backend states, the fit in a word, the
+#  companion (mmproj / MTP / shared-table) fetch plan - the one structure the text menu, the TUI and the Models
+#  page's download list all read (tools/quant_tree.py)
 import ram_budget as RB  # noqa: E402  "How much RAM can Saguaro use?": the shared question's rule and words
 import host_mem as HM  # noqa: E402  "How much RAM may this process use?": MemAvailable under the cgroup limits of a
 #  container or a systemd slice (port-cgroup-free-mem; the C++ twin the engines go through is saguaro/platform/host_ram.hpp)
@@ -250,6 +256,7 @@ DS4_QUANTS = families.describe("deepseek").QUANTS["shown"]
 DS4_1214 = "DeepSeek-V4.1-Flash-1214"
 DS4_1214_SECTION = "DeepSeek-V4.1-Flash-1214"        # the key in tools/ds4/download_gguf.json holding its files
 DS4_1214_QUANT = "gguf-iq2_xxs"                      # its one quant (UD-IQ2_XXS)
+DS4_DEFAULT_QUANT = "gguf-q8"                         # 1017's default where no Maya quant is published (the tree's rec)
 DS4_1214_MODEL_NAME = "deepseek-v4.1-flash-1214"     # the config's model_name (the API's id)
 DS4_MAYA = ("maya-s", "maya-m", "maya-xs")
 # unsloth's UD-Q4_K_XL is no longer in the setup's list (the owner, v1.1.34): --ds4-quant gguf-q4 and an install of it
@@ -434,6 +441,18 @@ QFN_VBUILD = ROOT / "build-vision-qfn"             # QFN's picture reader's buil
                                                    #  which is built from tools/vision at the GLM path's pin
 QFN_VSTAMP = QFN_VBUILD / "MAYA-BUILD.json"
 QFN_VISION_SRC = ("engines/qfn/tools/vision",)     # (what its source hash covers)
+# Glimmer's picture reader (gl-pictures-141 step 1): tools/glimmer/vision over the llama.cpp tree at the pin the
+# root CMakeLists names (the tree carries PROJECTOR_TYPE_MUSE_GLIMMER) - its own build folder, beside
+# vision-glm's and vision-qfn's, its own stamp.
+GLIMMER_VBUILD = ROOT / "build-vision-glimmer"
+GLIMMER_VSTAMP = GLIMMER_VBUILD / "MAYA-BUILD.json"
+GLIMMER_VISION_SRC = ("tools/glimmer/vision",)     # (what its source hash covers)
+
+
+def glimmer_vision_exe() -> Path:
+    """Glimmer's picture reader: <build-vision-glimmer>/bin/vision-glimmer - the program the host's tower drives
+    (the host's --vision-exe, gl-pictures-141 step 1)."""
+    return GLIMMER_VBUILD / "bin" / ("vision-glimmer.exe" if WIN else "vision-glimmer")
 # the config's vision entry as the live T4 machine runs it: one picture becomes at most max_tokens image tokens;
 # elastic: the reader stays down until a picture arrives, runs on elastic_mib of VRAM the engine lends it from its
 # expert cache, stops after elastic_idle_s without one and keeps its weights hot in the file cache elastic_keep_s
@@ -516,6 +535,12 @@ NEMOCHONK_CONTEXTS = families.contexts("nemochonk")        # up to the trained 1
 NEMOCHONK_DEFAULT_CONTEXT = families.default_context("nemochonk")
 GLIMMER_CONTEXTS = families.contexts("glimmer")
 GLIMMER_DEFAULT_CONTEXT = families.default_context("glimmer")
+# The context question's own words for Glimmer (the menu's default line speaks of the expert cache; Glimmer is
+# dense and has none - PLAN-glimmer-mac-fixes-143 step 3): a longer context takes the GPU's memory, full stop.
+# The other families are mixture-of-experts and their engines do hold an expert cache (NemoChonk's too, the model
+# host's - models/nemochonk/model/nc_experts.hpp), so the default line stays right for them
+GLIMMER_CONTEXT_INTRO = ["Context length = how much text the model sees at once (the chat, files, tool output). "
+                         "A longer one takes", "more of the GPU's memory, so answers get a little slower:"]
 # (the setup's model question; "qfn" is a family of its own: maya_quants.family_of reads its configs by it.
 #  nemochonk and glimmer: the model host's two families - NemoChonk (the two geometries, one row, the user
 #  picks) and Muse Glimmer 1.5 30B - both extra models: no PC's default moves to them)
@@ -558,8 +583,8 @@ NO_ENGINE = {
     # (Qwen3.8-Flash-Next: engines/qfn/metal, Strata's Metal engine over QFN's host code - docs/METAL.md)
     # (Qwen4-35B-A3B: the same saguaro-qfn, which reads its sizes from the GGUF: set_up_qwen4_mac)
     # (Inkling 2 Mini: saguaro-ik2-metal, src/ik2/metal, once families.ik2.METAL_READY: set_up_ik2_metal)
-    "metal": {f: "Saguaro's Mac (Metal) engines run GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4 and Inkling 2 Mini only"
-              for f in FAMILIES if not metal_engine(f)},
+    "metal": {f: "Saguaro's Mac (Metal) engines run GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4, Inkling 2 Mini and "
+              "Muse Glimmer 1.5 30B only" for f in FAMILIES if not metal_engine(f)},
 }
 NOT_HERE = ("Setup stopped: this model is not supported on this PC's GPU yet - nothing was built or downloaded. "
             "Another model can be set up here (the list marks the ones that run).")
@@ -2214,7 +2239,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         return check_hip_pc(a, text_only=False, family=family, gguf=gguf)   # (every model the setup takes on AMD reads pictures there)
     if a.backend == "metal":
         if not metal_engine(family):
-            fail(f"Saguaro's Metal engines run GLM-5.3-Flash, {QFN_SHOWN}, {QWEN4} and {IK2_SHOWN} only (no Metal engine for "
+            fail(f"{family_unavailable(family, 'metal')} (no Metal engine for "
                  f"{ds4 and DS4 or mm3 and MM3 or family})",
                  "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
         return check_metal_pc(a, family)
@@ -2468,8 +2493,15 @@ def context_label(n: int) -> str:
 
 
 def choose_context(a, prev_ctx, contexts=CONTEXTS, recommended=DEFAULT_CONTEXT, extra=None,
-                   intro=None) -> int:
+                   intro=None, cap_to_contexts=False) -> int:
     if a.context:
+        if cap_to_contexts and a.context not in contexts:
+            # (a --context beyond the offered list - on a Mac, beyond the measured cap: take the largest
+            #  offered one not above it, never the typed one; the fit check still warns and asks)
+            capped = max([c for c in contexts if c <= a.context], default=contexts[0])
+            warn(f"--context {a.context} is not offered here: using {capped} tokens (the largest offered "
+                 f"not above it)")
+            return capped
         return a.context
     default = prev_ctx if prev_ctx in contexts else recommended
     intro = intro or ["Context length = how much text the model sees at once (the chat, files, tool output). "
@@ -2543,6 +2575,21 @@ def vram_and_ram(cards: list) -> float:
 
 
 GLM_RAM_SPARE_GB = 16                              # the RAM a GLM quant leaves the system (the HIP config's own headroom)
+
+
+def glm_rec_leaf(opts: list, cards: list, room: float | None) -> str:
+    """The GLM-5.3-Flash quant the setup recommends for these cards - one source, so the model question's answer and
+    the tree's mark cannot drift (REVIEW-RESULT all-quants-setup-141 F2).  choose_model's own rule, unchanged: Maya-S24
+    on cards of 24 GB or less (its 4-bit attention leaves ~1.5 GB more of the card for experts - decode about 14% faster
+    there), else - where VRAM + RAM (less GLM_RAM_SPARE_GB for the system) cannot hold that one - the largest GGUF that
+    fits, else the smallest; with no cards, the first candidate (opts[0]).  opts: the candidate quants, in the order the
+    model question offers them (a chosen-by-hand download only where it is installed; Metal: GGUFs only)."""
+    rec = "Maya-S24" if cards and all(g["vram_gb"] <= 24.5 for g in cards) and "Maya-S24" in MODELS else opts[0]
+    if room is not None and MODELS[rec]["download_gb"] > room:
+        fit = [q for q in opts if not is_exl3(q) and MODELS[q]["download_gb"] <= room]
+        rec = max(fit, key=lambda q: MODELS[q]["download_gb"]) if fit else min(
+            (q for q in opts if not is_exl3(q)), key=lambda q: MODELS[q]["download_gb"])
+    return rec
 
 
 def glm_fit_lines(cards: list) -> list:
@@ -2816,7 +2863,7 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
     installed config when there is one, else from the setup's options).  On a model whose engine answers several:
     above its engine's own cap, refused with the cap said (the engine runs no more, so the setup offers no more)."""
     n = getattr(a, "parallel", None)
-    if n is None:
+    if n is None or (cfg is not None and Q.is_model_host(cfg)):   # (the model host answers several, any family)
         return
     if family not in PARALLEL_FAMILIES:
         ik2 = ik2_cfg_shown(cfg) if cfg is not None else (IK2_SMALL_SHOWN if ik2_small(a) else IK2_SHOWN)
@@ -2959,25 +3006,28 @@ def choose_model(a, models: Path, inst: dict) -> tuple:
         if metal:   # (the recorded folder is an EXL3 quant: as --model-dir above, it runs on NVIDIA GPUs only)
             fail("an EXL3 quant runs on NVIDIA GPUs only", f"a GGUF quant runs on Metal: {ME} --setup --model {next(iter(MODELS))}")
         return "exl3", own
+    # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
+    # recommendation for this PC first and marked (tree_rec: glm_rec_leaf, this function's own rule, so the mark
+    # and the model question cannot drift), and under them every file of every quant maker.  The Metal gate stands
+    # as a refusal around it (an EXL3 quant runs on NVIDIA GPUs only - the flow's own reason); a catalog file the
+    # setup does not yet pack is downloaded with its companions and the setup ends with the open-item note
+    # (tree_route).  No tree (no catalog): the menu below stands.
+    before = inst.get("quant") if inst.get("quant") in MODELS else None
+    leaf = tree_choose(a, "glm", before,
+                       gate=lambda l: "an EXL3 quant runs on NVIDIA GPUs only" if metal and is_exl3(l) else None)
+    if leaf is not None:
+        return "download", tree_route(a, "glm", leaf)
     opts = [q for q in MODELS if ((q not in MODELS_BY_HAND and q not in UNLISTED) or q == inst.get("quant"))
             and not (metal and is_exl3(q))]   # (a chosen-by-hand or unlisted-until-part-B download: only where it
     #  is installed; Metal: GGUFs)
-    # cards of 24 GB or less: Maya-S24 (its 4-bit attention leaves ~1.5 GB more of the card for experts - decode about
-    # 14% faster there), else Maya-S
-    # and where VRAM + RAM (less GLM_RAM_SPARE_GB for the system) cannot hold that one, the largest GGUF quant that fits
+    # the recommendation is glm_rec_leaf's - the one source the tree's mark reads too (REVIEW-RESULT F2), so the two
+    # cannot drift: Maya-S24 on cards of 24 GB or less, else the largest GGUF that fits VRAM + RAM less GLM_RAM_SPARE_GB
     try:
         cards = setup_cards(getattr(a, "backend", None))
         room = vram_and_ram(cards) - GLM_RAM_SPARE_GB if cards else None
     except Exception:  # noqa: BLE001 - no GPU tools: no card-based recommendation
         cards, room = [], None
-    rec = ("Maya-S24" if cards and all(g["vram_gb"] <= 24.5 for g in cards) and "Maya-S24" in MODELS
-           else DEFAULT_QUANT if DEFAULT_QUANT in opts else opts[0])   # (the default's one constant: families/glm.py's
-    #  DEFAULT_QUANT - part B flips it to unsloth's UD-IQ2_XXS when its runs pass; the fit pool below is opts, so the
-    #  unlisted UD quants are never the recommendation until part B lists them)
-    if room is not None and MODELS[rec]["download_gb"] > room:
-        fit = [q for q in opts if not is_exl3(q) and MODELS[q]["download_gb"] <= room]
-        rec = max(fit, key=lambda q: MODELS[q]["download_gb"]) if fit else min(
-            (q for q in opts if not is_exl3(q)), key=lambda q: MODELS[q]["download_gb"])
+    rec = glm_rec_leaf(opts, cards, room)
     default = inst["quant"] if inst.get("quant") in MODELS else rec
     rows = []
     for q in opts:
@@ -3030,6 +3080,13 @@ def tools_step(a, packages=PY_PACKAGES, need_llama=True) -> Path | None:
 def cached_generator(bdir: Path) -> str | None:
     """The CMake generator the build folder was configured with before (another one cannot be used there), or None."""
     m = re.search(r"^CMAKE_GENERATOR:INTERNAL=(.*)$", (bdir / "CMakeCache.txt").read_text(errors="replace"), re.M) \
+        if (bdir / "CMakeCache.txt").exists() else None
+    return m.group(1).strip() if m else None
+
+
+def cached_cache_value(bdir: Path, name: str) -> str | None:
+    """A CMakeCache.txt entry's value in the build folder, or None (no cache, or no such entry)."""
+    m = re.search(rf"^{re.escape(name)}:[A-Z]+=(.*)$", (bdir / "CMakeCache.txt").read_text(errors="replace"), re.M) \
         if (bdir / "CMakeCache.txt").exists() else None
     return m.group(1).strip() if m else None
 
@@ -3266,6 +3323,33 @@ def engine_stamp_options(backend: str, archs, nvcc=None, rocm=None, host_compile
     return opts
 
 
+def engine_targets(target: str, backend: str, archs) -> list:
+    """The targets one build of `target` makes.  saguaro-qfn and saguaro-model go together: the model host carries the
+    QFN engine and serves Qwen's configs (serve/qfn_host.py), so a Qwen build makes both, and so does a model host
+    build where saguaro-qfn is installed.  saguaro-qfn alone: a Mac, Windows, and cards below compute capability 6.1, which the
+    model host does not run on."""
+    pair = [QFN_TARGET, MODEL_HOST_TARGET]
+    if WIN or target not in pair or backend not in ("cuda", "hip"):
+        return [target]
+    if backend == "cuda" and any(int(x) < 61 for x in archs or [] if str(x).isdigit()):
+        return [target]
+    return pair if target == QFN_TARGET or qfn_exe().exists() else [target]
+
+
+def engine_mate(target: str, meta: dict) -> str | None:
+    """The other target of `target`'s build (engine_targets), or None.  A prebuilt package holds what it holds."""
+    if meta.get("prebuilt"):
+        return None
+    return next((t for t in engine_targets(target, meta.get("backend") or "cuda", meta.get("archs")) if t != target), None)
+
+
+def engines_clean_step(targets: list, clean: bool, from_clean: bool) -> dict:
+    """cmake_steps' clean for a clean rebuild; after build/qfn was moved aside the model host's outputs go too."""
+    drop = targets if clean else [t for t in targets if t == MODEL_HOST_TARGET and from_clean
+                                  and len(targets) > 1 and exe_for_target(t).exists()]
+    return {"clean": target_clean_step(BUILD, *drop)} if drop else {}
+
+
 def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, soft=False,
                    target: str = "maya", isa_floor: str | None = None, clean: bool = False) -> dict | None:
     """cmake configure + build of the `maya` target (DeepSeek: `maya-ds4`) in build/; the exact commands are
@@ -3301,8 +3385,10 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
              "-DMAYA_ENABLE_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
-    if target == QFN_TARGET:                       # (engines/qfn by the top project: <build>/qfn)
-        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
+    targets = engine_targets(target, "cuda", archs)
+    if QFN_TARGET in targets:                      # (engines/qfn by the top project: <build>/qfn)
+        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}",
+                 f"-DSAGUARO_QFN_HOST={'ON' if MODEL_HOST_TARGET in targets else 'OFF'}"]
         floor = qfn_isa_floor(archs, isa_floor)
         if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
             conf.append(f"-DSAGUARO_QFN_ISA_FLOOR={floor}")   #  it to engines/qfn only on an all-pre-Turing arch list)
@@ -3326,7 +3412,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     # engine (-DSAGUARO_BUILD_STAMP, printed on its first load line) and written to build/<target>.stamp once the
     # build works; --update rebuilds the engine from a clean build dir when the tree's stamp is not it (item 2).
     stamp_opts = engine_stamp_options("cuda", archs, nvcc=nvcc, host_compiler=host_compiler, isa_floor=isa_floor)
-    stamp = BS.compute_stamp(ROOT, target, stamp_opts)
+    stamp = BS.compute_stamp(ROOT, targets[0], stamp_opts)
     conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
     # (CMake's compiler checks see only the chosen cards, numbered as nvidia-smi numbers them)
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(i) for i in gpu_ids))
@@ -3337,11 +3423,13 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     # building (target_clean_step - never the folder's whole clean, which takes the other engines with it), so a
     # stamp mismatch rebuilds it with nothing stale to link - the shared build/ folder's equivalent of a clean build
     # dir (saguaro-qfn's own build/qfn folder is moved aside by the caller instead: a whole folder, nothing stale).
-    build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    build = [cmake, "--build", str(BUILD), "--target", *targets, "-j", str(jobs)]
     from_clean = clean_build_start(target, clean)
+    for t in targets:
+        BS.drop_clean_marker(BUILD, t)
     say("  Compiling the engine for " + ", ".join(f"sm_{x}" for x in archs) + " (a few minutes) ...")
     stopped = cmake_steps(conf, build, env, "build-saguaro.bat", nvcc=nvcc,
-                          **({"clean": target_clean_step(BUILD, target)} if clean else {}))
+                          **engines_clean_step(targets, clean, from_clean))
     if stopped:
         return stop(stopped)
     # the targets compiled from this source for these GPUs (a GLM-5.3-Flash and a DeepSeek setup share build/)
@@ -3349,12 +3437,13 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     same = old.get("src") == src and old.get("archs") == archs and old.get("nvcc") == nvcc
     meta = {"src": src, "archs": archs, "gpu_ids": list(gpu_ids), "nvcc": nvcc, "host_compiler": host_compiler,
             "llama": str(llama), "lib_dirs": cuda_lib_dirs(nvcc), "date": time.strftime("%Y-%m-%d %H:%M"),
-            "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
+            "targets": sorted(set(targets) | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    clean_build_done(target, stamp_opts, stamp, from_clean)   # (item 1: build/<target>.stamp, + .clean)
-    ok(f"engine compiled: {exe_for_target(target)}")
-    if target == QFN_TARGET:
-        drop_stale_kq_libs(exe_for_target(target).parent)   # (an older install's kernel libraries, never loaded again)
+    for t in targets:                                  # (item 1: build/<target>.stamp, + .clean)
+        clean_build_done(t, stamp_opts, BS.compute_stamp(ROOT, t, stamp_opts), from_clean)
+    ok("engine compiled: " + ", ".join(str(exe_for_target(t)) for t in targets))
+    if QFN_TARGET in targets:
+        drop_stale_kq_libs(exe_for_target(QFN_TARGET).parent)   # (an older install's kernel libraries, never loaded again)
     return meta
 
 
@@ -3418,14 +3507,14 @@ def clean_build_done(target: str, stamp_opts: dict, stamp: str, from_clean: bool
         BS.write_clean_marker(BUILD, target, stamp)
 
 
-def target_clean_step(bdir: Path, target: str) -> list:
+def target_clean_step(bdir: Path, *targets: str) -> list:
     """The clean rebuild's clean of ONE target in a shared Ninja build folder: `ninja -t clean <target>` removes
     that target's outputs and the files built to make them, nothing else.  Not `cmake --build --clean-first`: on
     Ninja that is the folder's whole `clean`, and since the one-CMake build (engines/qfn is the top project's
     <build>/qfn sub-build) it deleted saguaro-qfn and its libsaguaro_kq*.so whenever another engine of the folder
     was rebuilt after it (v1.4.0-beta.5 on mangonel: "Cleaning... 301 files" by maya-ds4's rebuild)."""
     ninja = venv_tool("ninja") or shutil.which("ninja") or "ninja"
-    return [ninja, "-C", str(bdir), "-t", "clean", target]
+    return [ninja, "-C", str(bdir), "-t", "clean", *targets]
 
 
 def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="the engine",
@@ -3662,14 +3751,16 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
              f"-DCMAKE_HIP_ARCHITECTURES={';'.join(pc['archs'])}",
              f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}",
              f"-DMAYA_GGML_DIR={llama.as_posix()}"]
-    if target == QFN_TARGET:                       # (engines/qfn by the top project for these archs: <build>/qfn)
-        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
+    targets = engine_targets(target, "hip", pc["archs"])
+    if QFN_TARGET in targets:                      # (engines/qfn by the top project for these archs: <build>/qfn)
+        conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}",
+                 f"-DSAGUARO_QFN_HOST={'ON' if MODEL_HOST_TARGET in targets else 'OFF'}"]
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
     # The engine build stamp (PLAN-build-stamp-1310 item 1), as compile_engine's for CUDA: this tree + these options
     # hashed, compiled into the engine and written to build/<target>.stamp once the build works.
     stamp_opts = engine_stamp_options("hip", pc["archs"], rocm=root)
-    stamp = BS.compute_stamp(ROOT, target, stamp_opts)
+    stamp = BS.compute_stamp(ROOT, targets[0], stamp_opts)
     conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
     jobs = max(1, min(4, (os.cpu_count() or 4) // 2))
     fresh_qfn_build(BUILD / "qfn")        # (an engines/qfn cache of before the SAGUARO_* rename cannot re-configure)
@@ -3677,11 +3768,12 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
     vcvars = S.find_vcvars(cuda=False) if WIN else None
     # clean (PLAN-build-stamp-1310 item 2): this target's outputs are dropped before building (target_clean_step;
     # saguaro-qfn's own build/qfn folder is moved aside by the caller instead - a whole folder, nothing stale).
-    hip_build = [cmake, "--build", str(BUILD), "--target", target, "-j", str(jobs)]
+    hip_build = [cmake, "--build", str(BUILD), "--target", *targets, "-j", str(jobs)]
     from_clean = clean_build_start(target, clean)
+    for t in targets:
+        BS.drop_clean_marker(BUILD, t)
     if cmake_steps(conf, hip_build, env,
-                   "build-saguaro-hip.bat", vcvars=vcvars,
-                   **({"clean": target_clean_step(BUILD, target)} if clean else {})):
+                   "build-saguaro-hip.bat", vcvars=vcvars, **engines_clean_step(targets, clean, from_clean)):
         if soft:
             # (not the engine compiled before: it is from the older source, and this version's server and config
             #  start it with settings it may not know or silently ignore - #805's start failed that way)
@@ -3694,17 +3786,18 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
         fail("the HIP engine build failed", "see the compiler output above" +
              (" - " + VS2026_HIP_HINT if vs_2026(vcvars) else ""))
     if WIN:                                            # (lib_dirs keeps the libraries; saguaro-qfn sits in its own
-        for d in dict.fromkeys((EXE.parent, exe_for_target(target).parent)):   #  build-hip\qfn folder)
+        for d in dict.fromkeys((EXE.parent, *(exe_for_target(t).parent for t in targets))):   #  build-hip\qfn folder)
             copy_hip_dlls(bindir, d)
     old = read_json(STAMP)   # (the targets compiled from this source: a GLM-5.3-Flash and a DeepSeek setup share it)
     same = old.get("backend") == "hip" and old.get("src") == src and old.get("archs") == pc["archs"]
     meta = {"backend": "hip", "src": src, "archs": pc["archs"], "rocm": str(root),
             "gpu_ids": [g["index"] for g in pc["gpus"]], "llama": str(llama),
             "lib_dirs": [str(bindir if WIN else root / "lib")], "date": time.strftime("%Y-%m-%d %H:%M"),
-            "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
+            "targets": sorted(set(targets) | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
-    clean_build_done(target, stamp_opts, stamp, from_clean)   # (item 1: build/<target>.stamp, + .clean)
-    ok(f"engine compiled: {exe_for_target(target)}")
+    for t in targets:                                  # (item 1: build/<target>.stamp, + .clean)
+        clean_build_done(t, stamp_opts, BS.compute_stamp(ROOT, t, stamp_opts), from_clean)
+    ok("engine compiled: " + ", ".join(str(exe_for_target(t)) for t in targets))
     return meta
 
 
@@ -3785,8 +3878,8 @@ def compile_engine_metal(llama: Path, src: str, soft=False, target: str = "maya"
     if cmake is None:
         fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
     conf = [cmake] + ninja_defs(BUILD)   # (BLD-1: Ninja everywhere)
-    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMAYA_ENABLE_METAL=ON", "-DMAYA_METAL_TESTS=OFF",
-             f"-DMAYA_GGML_DIR={llama}", "-DCMAKE_BUILD_TYPE=Release"]
+    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMAYA_ENABLE_METAL=ON", "-DMAYA_KERNELS_METAL=OFF",
+             "-DMAYA_METAL_TESTS=OFF", f"-DMAYA_GGML_DIR={llama}", "-DCMAKE_BUILD_TYPE=Release"]
     if target == QFN_TARGET:
         return compile_engine_metal_qfn(llama, src, soft)
     # The engine build stamp (PLAN-build-stamp-1310 item 1): this tree + these options hashed for the maya-metal
@@ -3813,6 +3906,44 @@ def compile_engine_metal(llama: Path, src: str, soft=False, target: str = "maya"
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     clean_build_done("maya-metal", stamp_opts, stamp, from_clean)   # (item 1: build/<target>.stamp, + .clean)
     ok(f"engine compiled: {EXE}")
+    return meta
+
+
+def compile_engine_metal_modelhost(llama: Path, src: str, soft=False, clean: bool = False) -> dict | None:
+    """The model host (saguaro-model) for Muse Glimmer on a Mac: the root CMake with MAYA_KERNELS_METAL=ON
+    (cmake/metal_kernels.cmake + models/glimmer's Metal kernel sources, maya_metal_runtime) configured into
+    build-metal, target saguaro-model - not MAYA_ENABLE_METAL, which builds only GLM's program and returns."""
+    cmake = pick_cmake()
+    if cmake is None:
+        fail("CMake 3.24 or newer is needed", f"pip installs one into .venv: run {ME} --setup")
+    mcpp = metal_cpp_step()
+    conf = [cmake] + ninja_defs(BUILD)   # (BLD-1: Ninja everywhere)
+    conf += ["-S", str(ROOT), "-B", str(BUILD), "-DMAYA_KERNELS_METAL=ON", "-DMAYA_ENABLE_METAL=OFF",
+             f"-DMETAL_CPP_DIR={mcpp}", "-DCMAKE_BUILD_TYPE=Release"]
+    stamp_opts = engine_stamp_options("metal", [])
+    stamp = BS.compute_stamp(ROOT, MODEL_HOST_TARGET, stamp_opts)
+    conf += [f"-DSAGUARO_BUILD_STAMP={stamp}"]
+    from_clean = clean_build_start(MODEL_HOST_TARGET, clean)
+    say(f"  Compiling the model host ({MODEL_HOST_TARGET}) for Apple Silicon (Metal) ... "
+        "(a few minutes first time)")
+    if cmake_steps(conf, [cmake, "--build", str(BUILD), "--target", MODEL_HOST_TARGET,
+                           "-j", str(os.cpu_count() or 4)],
+                   dict(os.environ), "", **({"clean": target_clean_step(BUILD, MODEL_HOST_TARGET)}
+                                            if clean else {})):
+        if soft:
+            fail(f"Muse Glimmer's Metal engine changed with this update, and compiling it failed: the engine from "
+                 "before does not match this version, so it is not started",
+                 "the compiler's reason is above (no compiler: xcode-select --install) - fix it, then start "
+                 "Saguaro again (it compiles again)")
+        fail("the Metal engine build failed", "see the compiler output above (no compiler: xcode-select --install)")
+    old = read_json(STAMP)
+    same = old.get("backend") == "metal" and old.get("src") == src
+    meta = {"backend": "metal", "src": src, "llama": str(llama), "version": maya_version(),
+            "date": time.strftime("%Y-%m-%d %H:%M"),
+            "targets": sorted({MODEL_HOST_TARGET} | (set(old.get("targets") or []) if same else set()))}
+    STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+    clean_build_done(MODEL_HOST_TARGET, stamp_opts, stamp, from_clean)
+    ok(f"engine compiled: {MODEL_HOST_EXE}")
     return meta
 
 
@@ -3843,12 +3974,20 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
     clean = bool(getattr(a, "rebuild", False))   # (--rebuild: from a clean build dir - target_clean_step, BLD-3)
     if backend == "metal":
         mt = "maya-metal" if target == "maya" else target
+        # (the model host shares build-metal with GLM's maya-metal: a cache left MAYA_ENABLE_METAL=ON by a GLM
+        #  build defines no saguaro-model target, so a src/target match alone does not prove the cache is the
+        #  model host's - only skip when the cache is configured for MAYA_KERNELS_METAL)
+        cache_ok = target != MODEL_HOST_TARGET or (
+            cached_cache_value(BUILD, "MAYA_KERNELS_METAL") == "ON"
+            and cached_cache_value(BUILD, "MAYA_ENABLE_METAL") != "ON")
         if (exe.exists() and not a.rebuild and meta.get("backend") == "metal" and meta.get("src") == src
-                and mt in (meta.get("targets") or ["maya-metal"])):
+                and mt in (meta.get("targets") or ["maya-metal"]) and cache_ok):
             ok(f"Metal engine already compiled: {exe}")
             return meta
         return compile_with_migration(bcfg, meta, backend, src, llama, target,
                                       lambda: (compile_engine_metal(llama, src, clean=clean) if target == "maya"
+                                               else compile_engine_metal_modelhost(llama, src, clean=clean)
+                                               if target == MODEL_HOST_TARGET
                                                else compile_engine_metal(llama, src, target=target, clean=clean)))
     if backend == "intel":   # (the v1.1.90 Intel preview: oneAPI's DPC++ in build-sycl)
         if (exe.exists() and not a.rebuild and meta.get("backend") == "intel" and meta.get("src") == src
@@ -3864,13 +4003,13 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
     if backend == "hip":
         if (exe.exists() and not a.rebuild and meta.get("backend") == "hip" and meta.get("src") == src
                 and meta.get("archs") == pc["archs"] and meta.get("rocm") == pc["rocm"]
-                and target in (meta.get("targets") or ["maya"])):
+                and set(engine_targets(target, "hip", pc["archs"])) <= set(meta.get("targets") or ["maya"])):
             ok(f"HIP engine already compiled: {exe}")
             return meta
         return compile_with_migration(bcfg, setup_build_meta(a, pc, meta), backend, src, llama, target,
                                       lambda: compile_engine_hip(pc, llama, src, target=target, clean=clean))
     if (exe.exists() and not a.rebuild and meta.get("src") == src and set(pc["archs"]) <= set(meta.get("archs", []))
-            and target in (meta.get("targets") or ["maya"])
+            and set(engine_targets(target, "cuda", meta.get("archs"))) <= set(meta.get("targets") or ["maya"])
             and (not a.nvcc or a.nvcc == meta.get("nvcc"))
             and (not a.host_compiler or a.host_compiler == meta.get("host_compiler"))):
         ok(f"engine already compiled for " + ", ".join(f"sm_{x}" for x in meta["archs"]) + f": {exe}")
@@ -3896,28 +4035,39 @@ def version_engine_targets() -> dict:
 
 
 def refresh_engine(cfg: dict) -> str | None:
-    """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
-    the stamp has this source but not this target: another model's start compiled only its own engine after the pull
-    (the targets share one stamp), so this one is still the old build.  Returns why nothing could be compared (no
-    build stamp, an engine this version does not build) - --update says so instead of "up to date" - else None."""
+    """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  The
+    decision is engine_stamp_verdict's, the same per-target verdict --update uses (build/<target>.stamp against
+    the checked-out tree with the build's own options): current starts without a build - however stale the one
+    MAYA-BUILD.json all targets share looks - and a differing or missing per-target stamp rebuilds as before.
+    Only an engine the stamp verdict cannot judge (not stamped, or built elsewhere) falls back to that shared
+    record, exactly as --update's unknown answer does.  Returns why nothing could be compared (no build stamp,
+    an engine this version does not build) - --update says so instead of "up to date" - else None."""
     exe = Path(cfg["exe"]).resolve()
     # the Mac's own-stamp engine (Inkling 2 Mini): its build step, when the source moved
     mac = {ik2_metal_exe().resolve(): (ik2_metal_current, ik2_metal_build_step)}
     if cfg.get("backend") == "metal" and exe in mac:
         current, build = mac[exe]
         if not current():
-            say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
+            say_building_soon()
             build(argparse.Namespace(rebuild=False, yes=True))
         return
     if cfg.get("backend") == "metal":
         refresh_metal_inputs(cfg)                      # (the reader and the drafter's file: not in the engine's stamp)
+    verdict, target, _expected = engine_stamp_verdict(cfg)
+    if verdict == "current":
+        refresh_start_vision(cfg)                      # (the picture reader: not in the engine's stamp)
+        return
     meta = read_json(STAMP)
-    own = version_engine_targets()
     if not meta:
         return f"no build stamp in {STAMP.parent}: nothing to compare the engine with"
+    if verdict == "rebuild":
+        src = S.source_hash(S.ENGINE_SOURCES)
+        _rebuild_engine_from_meta(cfg, meta, target, src)
+        refresh_start_vision(cfg)                      # (the picture reader: not in the engine's stamp)
+        return
+    # unknown: the shared record answers as before (M1)
+    own = version_engine_targets()
     if exe not in own:
-        # (M1: an engine built elsewhere - a custom path, or a target this saguaro version does not know - cannot
-        #  be checked or rebuilt here: the run says so instead of "up to date" in silence)
         warn(f"this config's engine ({exe}) is not one of this version's builds: it is left as it is, neither "
              f"checked nor rebuilt - {ME} --setup --rebuild builds it here")
         return "not one of this version's builds"
@@ -3925,13 +4075,49 @@ def refresh_engine(cfg: dict) -> str | None:
     src = S.source_hash(S.ENGINE_SOURCES)
     if cfg.get("backend") == "metal" and target == "maya":
         target = "maya-metal"                          # (the Metal stamp names GLM's target so)
-    if meta.get("src") == src and target in (meta.get("targets") or ["maya"]):
+    mate = engine_mate(target, meta)
+    if meta.get("src") == src and {target, mate or target} <= set(meta.get("targets") or ["maya"]):
+        refresh_start_vision(cfg)
         return
+    _rebuild_engine_from_meta(cfg, meta, target, src)
+    refresh_start_vision(cfg)                          # (the picture reader: not in the engine's stamp)
+
+
+def say_building_soon(what: str = "engine") -> None:
+    """One line at the beginning of a start that really must build: what it is about to do, and what a
+    supervisor's start time limit does to it (a build takes minutes; a limit that stops a start after
+    five minutes kills it before the model loads, so the update - which builds unattended - comes first)."""
+    say(f"  Building the {what} first (a few minutes) - a supervisor with a short start time limit will stop "
+        "this start before the model loads: run --update first, then start.")
+
+
+def refresh_start_vision(cfg: dict) -> None:
+    """A start (not --update): the picture reader is rebuilt when it is missing or stale, on every backend
+    except Metal (refresh_metal_inputs, the reader's own stamp, already ran for Metal).  A reader that
+    cannot be built stops the start, as the Metal reader's does: the engine must not start on a reader
+    from another source."""
+    # (a Glimmer config names its reader as a top-level "vision_exe" + "mmproj", not a "vision" dict -
+    #  refresh_vision rebuilds it from there, so the start must reach it too, or a stale/missing
+    #  vision-glimmer is never rebuilt at a start)
+    glimmer = isinstance(cfg.get("vision_exe"), str) and \
+        str(cfg["vision_exe"]).rsplit("/", 1)[-1].rsplit("\\", 1)[-1].startswith("vision-glimmer")
+    if cfg.get("backend") == "metal" or not (
+            (isinstance(cfg.get("vision"), dict) and cfg["vision"].get("exe")) or glimmer):
+        return
+    if not refresh_vision(cfg, build_missing=True, at_start=True):
+        fail("the picture reader did not compile (the reason is above): the engine from before does not match "
+             "this version, so it is not started", f"run {ME} --setup --rebuild to compile it again")
+
+
+def _rebuild_engine_from_meta(cfg: dict, meta: dict, target: str, src: str) -> None:
+    """The build a start (or an unknown-stamp fallback) does when the engine is not current, from the shared
+    MAYA-BUILD.json's compiler / archs / llama.cpp record - as refresh_engine always did.  Missing compiler
+    or missing sources stop with the same refusal (#805: the engine from before is not started)."""
+    say_building_soon()
     if cfg.get("backend") == "hip":
         root = Path(meta.get("rocm") or "/opt/rocm")
         llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
         if hip_clang(root) is None or not (llama / "ggml/CMakeLists.txt").exists():
-            # (the engine from before would run under this version's server and config: not started - #805)
             fail(f"Saguaro's AMD engine changed with this update, but the HIP compiler ({root}) or llama.cpp's source "
                  f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it "
                  "is not started",
@@ -3955,22 +4141,22 @@ def refresh_engine(cfg: dict) -> str | None:
     if cfg.get("backend") == "metal":
         llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
         if not (llama / "ggml/CMakeLists.txt").exists():
-            # (the engine from before would run under this version's server and config: not started - #805)
             fail(f"Saguaro's Metal engine changed with this update, but llama.cpp's source ({llama}) it was compiled "
                  "with is gone: the engine from before does not match this version, so it is not started",
                  f"{ME} --setup --rebuild fetches it and compiles the engine again")
         if target == QFN_TARGET:
             compile_engine_metal(llama, src, soft=True, target=target)
+        elif target == MODEL_HOST_TARGET:
+            compile_engine_metal_modelhost(llama, src, soft=True)
         else:
             compile_engine_metal(llama, src, soft=True)
         return
     say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
     nvcc, llama = meta.get("nvcc"), Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
     if not nvcc or not Path(nvcc).exists() or not (llama / "ggml" / "CMakeLists.txt").exists():
-        # (the engine from before would run under this version's server and config: not started - #805)
         fail(f"Saguaro's NVIDIA engine changed with this update, but the CUDA compiler ({nvcc}) or llama.cpp's source "
-             f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it is "
-             "not started",
+             f"({llama}) it was compiled with is gone: the engine from before does not match this version, so it "
+             "is not started",
              f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
     gpu_ids = meta.get("gpu_ids") or (cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [0])
     compile_engine(meta["archs"], gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target=target)
@@ -3987,7 +4173,7 @@ def engine_stamp_target(cfg: dict) -> str | None:
     return BS.target_for_program(Path(str(exe)).name)
 
 
-def engine_stamp_verdict(cfg: dict) -> tuple:
+def engine_stamp_verdict(cfg: dict, aside: Path | None = None) -> tuple:
     """(--update, PLAN-build-stamp-1310 item 2) Is the engine a config runs the one the checked-out tree compiles
     now?  Returns (verdict, target, expected):
       ("current", target, expected) - the built engine's stamp IS the tree's: nothing to rebuild, and a matching
@@ -4012,9 +4198,35 @@ def engine_stamp_verdict(cfg: dict) -> tuple:
     exe = cfg.get("exe")
     if not exe or Path(str(exe)).resolve() not in version_engine_targets():
         return ("unknown", target, None)          # (an engine built elsewhere: refresh_engine's M1 answer stands)
-    rec = BS.read_stamp(BUILD / f"{target}.stamp")
+    stamp_path = BUILD / f"{target}.stamp"
+    rec = BS.read_stamp(stamp_path)
     verdict, expected = BS.verdict(ROOT, target, rec)
+    if verdict == "current":
+        # (a matching stamp over a binary that is gone, or over one far older than its stamp, is not a
+        #  current engine: a deleted binary, or an old binary restored beside a new stamp - rebuild it.
+        #  `aside`: --update moved a running engine aside before asking, and the aside IS the binary then)
+        if engine_outputs_missing(Path(str(exe)), aside) or \
+                stamp_binary_stale(aside if aside is not None else Path(str(exe)), stamp_path):
+            verdict = "rebuild"
+    mate = engine_mate(target, read_json(STAMP)) if verdict == "current" and target == QFN_TARGET else None
+    if mate and (not exe_for_target(mate).is_file()        # (the model host that serves this Qwen config)
+                 or BS.verdict(ROOT, mate, BS.read_stamp(BUILD / f"{mate}.stamp"))[0] != "current"):
+        verdict = "rebuild"
     return (verdict, target, expected)
+
+
+STAMP_BINARY_STALE_S = 3600   # a build writes its stamp seconds after its binary; a binary an hour older
+                              # than its stamp file was restored beside a newer stamp, not built with it
+
+
+def stamp_binary_stale(exe: Path, stamp_path: Path) -> bool:
+    """True when `exe` is far older than the stamp file that claims it: a build links the binary and writes
+    the stamp immediately after, so an hour's gap means the binary predates the stamp (restored from a
+    backup beside a new stamp, say) and cannot be shown to be the stamp's build."""
+    try:
+        return stamp_path.stat().st_mtime > exe.stat().st_mtime + STAMP_BINARY_STALE_S
+    except OSError:
+        return False   # (missing files are engine_outputs_missing's answer, not this one's)
 
 
 def engine_object_stamp_verdict(cfg: dict) -> tuple:
@@ -4090,7 +4302,10 @@ def rebuild_engine_target(cfg: dict, meta: dict, backend: str, src: str, llama: 
             fail(f"{target}'s Metal engine cannot be rebuilt from a clean build dir: llama.cpp's source "
                  f"({llama}) it is compiled with is gone",
                  f"{ME} --setup --rebuild fetches it and compiles the engine again")
-        compile_engine_metal(llama, src, soft=True, target=target, clean=not qfn_aside and not fresh)
+        if target == MODEL_HOST_TARGET:
+            compile_engine_metal_modelhost(llama, src, soft=True, clean=not qfn_aside and not fresh)
+        else:
+            compile_engine_metal(llama, src, soft=True, target=target, clean=not qfn_aside and not fresh)
     elif backend == "intel":
         one = S.find_oneapi()
         if one is None or not (llama / "ggml" / "CMakeLists.txt").exists():
@@ -4188,6 +4403,8 @@ def stamp_clean_rebuild(cfg: dict, target: str, expected: str | None, why: str |
         return None
     old = BS.read_stamp(BUILD / f"{target}.stamp")
     old_s = (old or {}).get("stamp") or "missing"
+    if not why and old_s == expected:
+        why = f"{MODEL_HOST_TARGET}, which serves Qwen's configs, is missing or not this tree's"
     if why:
         say(f"  {target}: {why} - rebuilding it from a clean build dir ...")
     else:
@@ -4385,27 +4602,32 @@ def vision_stamp_current(vmeta: dict, src: str, meta: dict, pc: dict, qfn: bool 
         and (not qfn or vmeta.get("backend") == pc.get("backend"))
 
 
-def refresh_vision(cfg: dict, moved_aside: bool = False) -> bool:
+def refresh_vision(cfg: dict, moved_aside: bool = False, build_missing: bool = False, at_start: bool = False) -> bool:
     """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
-    build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
-    was never built here, is left alone - the setup builds those.  False when the reader's source changed and its
-    build did not compile: do_update then fails the run, as it does for the engine's build (docs/SETUP.md promises a
-    failed build exits non-zero); True otherwise - nothing to do, already current, or compiled.  moved_aside: the
-    reader's file was moved aside by do_update because a process ran it (Windows' file-in-use rule) - it is missing
-    from its place, but it IS installed, so the check and the rebuild still run."""
+    build-vision-qfn, vision-glimmer in build-vision-glimmer, a Glimmer config's top-level "vision_exe"): compiled
+    again when it is installed and stale.  A config without pictures, or a reader that was never built here, is left
+    alone - the setup builds those (a start passes build_missing=True and builds it).  False when the reader is
+    stale or missing and its build did not compile, or its llama.cpp source is gone: do_update then fails the run
+    naming the config, as it does for the engine's build (docs/SETUP.md promises a failed build exits non-zero);
+    True otherwise - nothing to do, already current, or compiled.
+    moved_aside: the reader's file was moved aside by do_update because a process ran it (Windows' file-in-use
+    rule) - it is missing from its place, but it IS installed, so the check and the rebuild still run.
+    at_start: this is a start, not --update - a build that really happens says so with say_building_soon()."""
     vis = cfg.get("vision")
-    if not isinstance(vis, dict) or not vis.get("exe"):
+    if isinstance(vis, dict) and vis.get("exe"):
+        vexe = Path(str(vis["exe"]))
+        kind = "qfn" if vexe.name.startswith("vision-qfn") else "glm"
+    elif cfg.get("vision_exe") and str(cfg["vision_exe"]).rsplit("/", 1)[-1].rsplit("\\", 1)[-1].startswith("vision-glimmer"):
+        # (gl-pictures-141: a Glimmer config names its reader as top-level "vision_exe" + "mmproj", not a
+        #  "vision" dict - without this branch --update saw no reader there and never rebuilt it)
+        vexe = Path(str(cfg["vision_exe"]))
+        kind = "glimmer"
+    else:
         return True
-    vexe = Path(str(vis["exe"]))
-    if not vexe.exists() and not moved_aside:
+    if not vexe.exists() and not moved_aside and not build_missing:
         return True
     meta = read_json(STAMP)
     if not meta:
-        return True
-    llama = Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
-    if not (llama / "ggml" / "CMakeLists.txt").exists():
-        warn(f"the picture reader's llama.cpp source ({llama}) is gone: it is not recompiled - {ME} --setup --rebuild "
-             "fetches it and compiles again")
         return True
     pc = {"backend": cfg.get("backend") or meta.get("backend"), "nvcc": meta.get("nvcc"),
           "archs": meta.get("archs")}
@@ -4413,13 +4635,20 @@ def refresh_vision(cfg: dict, moved_aside: bool = False) -> bool:
         pc["rocm"] = meta.get("rocm") or "/opt/rocm"          #  as the engine's HIP rebuild passes it: on Windows
         if WIN and meta.get("lib_dirs"):                      #  compile_vision's HIP path asks hip_toolchain, which
             pc["rocm_bin"] = meta["lib_dirs"][0]              #  reads pc["rocm"] - without it, a KeyError (#345))
-    qfn = vexe.name.startswith("vision-qfn")
-    src = S.source_hash(QFN_VISION_SRC if qfn else ("tools/vision",))
-    vmeta = read_json(QFN_VSTAMP if qfn else VSTAMP)
-    if vision_stamp_current(vmeta, src, meta, pc, qfn=qfn):
+    src = S.source_hash({"qfn": QFN_VISION_SRC, "glimmer": GLIMMER_VISION_SRC}.get(kind, ("tools/vision",)))
+    vmeta = read_json({"qfn": QFN_VSTAMP, "glimmer": GLIMMER_VSTAMP}.get(kind, VSTAMP))
+    if vision_stamp_current(vmeta, src, meta, pc, qfn=kind != "glm") and (vexe.exists() or moved_aside):
         return True
+    llama = Path(meta.get("llama") or ROOT / "third_party/llama.cpp")
+    if not (llama / "ggml" / "CMakeLists.txt").exists():
+        warn(f"the picture reader's llama.cpp source ({llama}) is gone: it is not recompiled - {ME} --setup --rebuild "
+              "fetches it and compiles again")
+        return False   # (stale or missing and unbuildable: named, not silently left for the next start)
+    if at_start:
+        say_building_soon("picture reader")
     say("  The picture reader's source changed since it was compiled (an update): compiling what changed ...")
-    built = compile_vision_qfn(pc, meta, llama, src) if qfn else compile_vision(pc, meta, llama, src)
+    built = {"qfn": compile_vision_qfn, "glimmer": compile_vision_glimmer}.get(kind, compile_vision)(
+        pc, meta, llama, src)
     if not built:
         warn("the picture reader did not compile (the reason is above): the model reads text only - "
              f"{ME} --setup --rebuild tries again")
@@ -4885,31 +5114,112 @@ def plan_engine_env(cfg: dict) -> dict:
         return child_env(cfg)
 
 
+def _plan_crashed(rc: int | None) -> bool:
+    """True when an exit status says the process was ended by the system, not by the engine leaving by itself:
+    a negative status on POSIX (killed by a signal), a Windows NTSTATUS error code, or a shell's 128+signal
+    encoding (a wrapper script, not a direct exec).  A crash is never a verdict: a process killed by a signal
+    did not finish answering, so nothing on its stdout - even a JSON object that names "valid" - is read as
+    one."""
+    if rc is None:
+        return False
+    if rc < 0:
+        return True
+    if 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000:
+        return True
+    return rc in (132, 134, 136, 137, 138, 139)   # 128 + SIGILL / SIGABRT / SIGFPE / SIGKILL / SIGBUS / SIGSEGV
+
+
+def _plan_exit_words(rc: int) -> str:
+    """What an exit status says, in plain words - "killed by signal 11 (SIGSEGV)", "exit code 0xC0000005",
+    or "exit code N".  The exit code alone, never the engine's own text."""
+    if rc < 0:
+        try:
+            import signal
+            sig = signal.Signals(-rc)
+            return f"killed by signal {-rc} ({sig.name})"
+        except (ValueError, AttributeError):
+            return f"killed by signal {-rc}"
+    code = rc & 0xFFFFFFFF
+    if 0xC0000000 <= code < 0xD0000000:
+        return f"exit code 0x{code:08X}"
+    return f"exit code {rc}"
+
+
+def plan_engine(exe: Path, cfg: dict, cfg_path: Path, folder) -> tuple:
+    """(engine, config, its file) the plan check asks: a Qwen config the model host serves is planned by the model host,
+    from the config the server would start (written into `folder`)."""
+    from serve import qfn_host
+    if config_family(cfg) != "qfn" or Q.is_model_host(cfg) or not qfn_host.wanted(cfg):
+        return exe, cfg, cfg_path
+    from serve import qfn_engine as QE
+    with contextlib.redirect_stdout(io.StringIO()):
+        out, _ = qfn_host.served(cfg, lambda: QE.engine_args(cfg), folder)
+    if out is cfg:
+        return exe, cfg, cfg_path
+    out.pop("host_notes", None), out.pop("host_ignored", None)
+    file = Path(folder) / "plan.json"
+    file.write_text(json.dumps(out), encoding="utf-8")
+    return Path(out["exe"]), out, file
+
+
 def plan_verdict(exe: Path, cfg_path: Path, timeout: int = 120) -> tuple[dict | None, str]:
     """The CTX-8 check's engine half (ARCH 5.2b): the NEW engine's planner answers for this config - `exe --plan
     --settings-file <config> --json`, the format p3-plan-at-load's --plan adds: one JSON verdict on stdout,
     {"valid": true}, or {"valid": false} with the numbers - "need" and "have", "shortfall", "largest" (the
     largest term) and "suggestions" (the fixes it offers; {"max_context": N} is the update's choice 1).  Returns
-    (the verdict, why): None when the engine cannot answer, why saying why - an engine from before the planner
-    exits "unknown argument" (rc 2, the strata-device main's rule: an unknown argument ends the run before any
-    device work) and the update goes on as it did before the check.  The why is the setup's and the update's own
-    plain words plus the exit code - NEVER the engine's own text: an engine that cannot answer prints its usage
-    text, and the user gets one plain line for it, never that text (PLAN-model-host-plan-141 item 2).  Nothing
-    here loads weights: the planner is pure arithmetic over the config and the machine's facts (the strata-plan
-    precedent), and an engine that does not answer in time is killed, not left running."""
-    cmd = [str(exe), "--plan", "--settings-file", str(cfg_path), "--json"]
-    try:
-        env = plan_engine_env(read_json(cfg_path))
-    except (ImportError, OSError, TypeError, ValueError, SystemExit) as e:   # (no verdict: never a refusal)
-        return None, f"the config's cards could not be read ({e})"
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
-    except subprocess.TimeoutExpired:
-        return None, f"the engine did not answer in {timeout} s"
-    except OSError as e:
-        return None, f"the engine could not be run ({e.strerror or e})"
+    (the verdict, why): None when the engine cannot answer, why saying which kind of cannot - the four kinds
+    the engines in this tree answer with, each named by its own prefix so the callers treat them as what they
+    are (a crash is never read as "fits"):
+
+      * "crash: ..." - the engine was killed by a signal (or ended with an NTSTATUS / 128+signal status):
+        no verdict is taken from its stdout, however JSON-shaped it looks.
+      * "missing engine: ..." - there is no engine at `exe` to ask.
+      * "refusal: ..." - a planner engine (families.planner: QFN/Qwen4, the model host) exited 1 with no
+        verdict - the host's --plan returns 1 with no JSON when the device set has no placement for the
+        family, as against its verdict form (exit 0, valid or not).
+      * anything else - no planner to ask (an engine from before the planner exits "unknown argument",
+        rc 2, before any device work; Inkling's engine exits 1 the same way) and the update goes on as it
+        did before the check.
+
+    A verdict is read only from an exit 0 or 1 (QFN's 0 valid / 1 invalid, the host's 0 for both verdicts).
+    The why is the setup's and the update's own plain words plus the exit code - NEVER the engine's own
+    text: an engine that cannot answer prints its usage text, and the user gets one plain line for it, never
+    that text (PLAN-model-host-plan-141 item 2).  Nothing here loads weights: the planner is pure arithmetic
+    over the config and the machine's facts (the strata-plan precedent), and an engine that does not answer
+    in time is killed, not left running."""
+    with tempfile.TemporaryDirectory(prefix="saguaro-plan-") as folder:
+        try:
+            cfg = read_json(cfg_path)
+            exe, cfg, cfg_path = plan_engine(exe, cfg, cfg_path, folder)
+            is_planner = families.planner(setup_family(cfg))
+        except (ImportError, OSError, TypeError, ValueError, SystemExit, KeyError):
+            cfg, is_planner = {}, False
+        if not exe.is_file():
+            return None, f"missing engine: {exe} is not there"
+        cmd = [str(exe), "--plan", "--settings-file", str(cfg_path), "--json"]
+        try:
+            env = plan_engine_env(cfg) if cfg else plan_engine_env(read_json(cfg_path))
+            devs = CV.seen_devices(cfg) if Q.is_model_host(cfg) else None
+            if isinstance(devs, list) and devs:            # (as the start numbers them: 1.4.1's setup wrote the machine's)
+                cmd += ["--devices", ",".join(map(str, devs))]
+        except (ImportError, OSError, TypeError, ValueError, SystemExit) as e:   # (no verdict: never a refusal)
+            return None, f"the config's cards could not be read ({e})"
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        except subprocess.TimeoutExpired:
+            return None, f"the engine did not answer in {timeout} s"
+        except FileNotFoundError as e:                          # (the file vanished between the check and the run)
+            return None, f"missing engine: {exe} could not be found ({e.strerror or e})"
+        except OSError as e:
+            return None, f"the engine could not be run ({e.strerror or e})"
+        if _plan_crashed(r.returncode):
+            return None, f"crash: the engine crashed ({_plan_exit_words(r.returncode)}) - no plan verdict"
+        if r.returncode not in (0, 1):
+            return None, f"no plan verdict in its answer (exit {r.returncode})"
     verdict = _plan_json(r.stdout or "")
     if verdict is None:
+        if r.returncode == 1 and is_planner:
+            return None, "refusal: the engine refused the plan check (exit 1) with no verdict"
         return None, f"no plan verdict in its answer (exit {r.returncode})"
     return verdict, ""
 
@@ -5049,9 +5359,10 @@ def offer_invalid_plan(cfg_path: Path, verdict: dict) -> str:
             return "cancel"
         cfg = read_json(cfg_path)
         backup_config_before_fix(cfg_path)
-        set_arg(cfg.setdefault("args", []), "--max-context", context)
+        CV.set_context(cfg, context)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-        ok(f"  {cfg_path.name}: --max-context {context} written (the config from before is kept beside it)")
+        key = "max_context" if Q.is_model_host(cfg) else "--max-context"
+        ok(f"  {cfg_path.name}: {key} {context} written (the config from before is kept beside it)")
         return "write"
     if answer == "2":
         setup_plan_keep_said(cfg_path)
@@ -5132,25 +5443,10 @@ def plan_nearest_pair(verdict: dict, ctx, par):
 
 
 def config_context_parallel(cfg_path: Path) -> tuple:
-    """(the context, the answers at once) a written config asks for: --max-context from its args, "max_context"
-    from the config's own top level (a model-host config's - saguaro-model takes its flags as config keys, not
-    args), "parallel" (1 when the config carries none - the server's own default)."""
+    """(the context, the answers at once) a written config asks for (tools/config_values.py says where each engine's
+    config has them; 1 when the config names no answers at once - the server's own default)."""
     cfg = read_json(cfg_path)
-    args = cfg.get("args") or []
-    ctx = None
-    if "--max-context" in args[:-1]:
-        try:
-            ctx = int(args[args.index("--max-context") + 1])
-        except ValueError:
-            ctx = None
-    if ctx is None:
-        try:
-            ctx = int(cfg["max_context"])
-        except (KeyError, TypeError, ValueError):
-            ctx = None
-    par = cfg.get("parallel")
-    par = par if isinstance(par, int) and not isinstance(par, bool) and par > 0 else 1
-    return ctx, par
+    return CV.context_of(cfg), CV.parallel_of(cfg)
 
 
 def setup_plan_keep_said(cfg_path: Path) -> None:
@@ -5197,6 +5493,13 @@ def setup_plan_check(a, cfg_path: Path, exe: Path, shown: str, reask, rewrite) -
     while True:
         verdict, why = plan_verdict(exe, cfg_path)
         if verdict is None:
+            if why.startswith(("crash:", "refusal:", "missing engine:")):
+                # A planner engine that crashed, refused or is missing is not "no planner to ask": the
+                # config just written will not run with this engine, so the setup stops and says so,
+                # rather than going on as if it fit.
+                fail(f"{cfg_path.name}: {why}",
+                     "rebuild the engine (--setup --rebuild) and set the model up again; "
+                     "a crash or refusal here is the engine's, not the config's")
             say(f"{cfg_path.name}: the engine cannot answer the plan check ({why}) - the setup goes on as before")
             return cfg_path
         if verdict.get("valid"):
@@ -5291,7 +5594,9 @@ def do_update(a) -> int:
     (3) cancel and stay; invalid unattended (--yes, supervised, no tty)
     - stop without asking, with the checkout, the engines and the stamps from before back in place, the block noted
     for /health and the exit code non-zero (never silently shrink, never silently force, never leave the old
-    release unable to start)."""
+    release unable to start).  A plan check with no planner (exit 2 / unknown argument) goes on as before;
+    one the new engine crashes on, refuses with no verdict, or is missing for restores the engine from before
+    and leaves this config un-updated (a crash is never read as "fits")."""
     running = _git(ROOT, "rev-parse", "HEAD").stdout.strip()
     # the ref before this run's checkout moved it - CTX-8's cancel puts it back (D-033: "cancel and stay"): the
     # re-exec'd run reads it from the environment (its own HEAD is already the new ref); None when HEAD has not
@@ -5485,7 +5790,20 @@ def do_update(a) -> int:
         # (the engine's own record and clean marker, build/<target>.stamp and .clean: --update's "up to date" reads
         #  them, so they go back with the engine; and the picture reader's stamp, with the reader)
         own = engine_stamp_target(cfg)
-        engine_records = files_before(*([BUILD / f"{own}.stamp", BUILD / f"{own}.clean"] if own else []))
+        mate = engine_mate(own, read_json(STAMP)) if exe in version_engine_targets() else None
+        mate_exe = exe_for_target(mate) if mate else None   # (built with it: engine_targets)
+        if mate_exe is not None:
+            mate_old, mate_aside, why = aside_if_in_use(mate_exe)
+            if why:
+                warn(f"{p.name}: {mate_exe} is in use and could not be moved aside ({why}): stop the server that runs "
+                     f"it, then run {ME} --update again")
+                if aside is not None:
+                    os.replace(aside, exe)
+                failed.append(p)
+                continue
+        else:
+            mate_old = mate_aside = None
+        engine_records = files_before(*(BUILD / f"{t}{x}" for t in (own, mate) if t for x in (".stamp", ".clean")))
         exe_before = old.read_bytes() if old.is_file() else None             #  symlinked path must back the same
         #  file the build swaps)
         # The engine from before, kept where the build cannot take it with the folder it rebuilds (#805's rule: a
@@ -5496,13 +5814,23 @@ def do_update(a) -> int:
         stage = BUILD / UPDATE_PREV_DIR
         shutil.rmtree(stage, ignore_errors=True)
         backup, lib_stage = None, []
+        mate_backup = stage_update_prev(mate_old, stage) if mate_old is not None and mate_old.is_file() else None
         if exe_before is not None:
             backup = stage_update_prev(old, stage)
             for lib in engine_runtimes(old):
                 lib_stage.append((lib, stage_update_prev(lib, stage)))
         vis = cfg.get("vision")
-        vexe = Path(str(vis["exe"])).resolve() if isinstance(vis, dict) and vis.get("exe") else None
-        reader_records = files_before(*([QFN_VSTAMP if vexe.name.startswith("vision-qfn") else VSTAMP] if vexe else []))
+        if isinstance(vis, dict) and vis.get("exe"):
+            vexe = Path(str(vis["exe"])).resolve()
+        elif cfg.get("vision_exe") and Path(str(cfg["vision_exe"])).name.startswith("vision-glimmer"):
+            # (gl-pictures-141: a Glimmer config names its reader as top-level "vision_exe" - its backup and
+            #  stamp go with the engine's, as a "vision" reader's do, so a failed rebuild leaves it in place)
+            vexe = Path(str(cfg["vision_exe"])).resolve()
+        else:
+            vexe = None
+        reader_records = files_before(*(
+            [GLIMMER_VSTAMP if vexe.name.startswith("vision-glimmer")
+             else QFN_VSTAMP if vexe.name.startswith("vision-qfn") else VSTAMP] if vexe else []))
         vold, vaside = vexe, None
         vbackup = None
         if vexe is not None and vexe.is_file():                # (the reader from before, kept as the engine's: a
@@ -5513,6 +5841,8 @@ def do_update(a) -> int:
                 shutil.rmtree(stage, ignore_errors=True)       #  well: this config is not updated, and the engine's
                 if aside is not None:                          #  copies - if any were taken - go with the undone
                     os.replace(aside, exe)                     #  move, so the config is left exactly as the
+                if mate_aside is not None:
+                    os.replace(mate_aside, mate_exe)
                 failed.append(p)                               #  update found it
                 continue
             vbackup = stage_update_prev(vold, stage)           # (the reader from before, kept out of the build's way)
@@ -5523,7 +5853,7 @@ def do_update(a) -> int:
             #  seconds and nothing is compiled; a differing or missing one rebuilds that engine from a clean build
             #  dir; an engine this version does not stamp, or an engine file built elsewhere, falls back to the
             #  source-hash refresh exactly as before)
-            verdict, target, expected = engine_stamp_verdict(cfg)
+            verdict, target, expected = engine_stamp_verdict(cfg, aside)
             gone = engine_outputs_missing(exe, aside) if verdict == "current" else []
             if gone:
                 # (the stamp matches but the build's outputs are gone - a binary or the libraries beside it: the
@@ -5567,6 +5897,8 @@ def do_update(a) -> int:
             broken = True                                     #  no trace of the real cause)
         if broken:
             if phase == "engine":
+                if mate_exe is not None:
+                    mate_aside = restore_engine_prev(p.name, mate_exe, mate_aside, mate_backup, [], stamp_before)
                 aside = restore_engine_prev(p.name, exe, aside, backup, lib_stage, stamp_before)
                 put_files_back(engine_records)
                 vaside = restore_reader_aside(p.name, vexe, vaside)
@@ -5576,6 +5908,7 @@ def do_update(a) -> int:
                 vaside = restore_reader_prev(p.name, vexe, vaside, vbackup)
                 put_files_back(reader_records)
             shutil.rmtree(stage, ignore_errors=True)          # (the copies from before have done their work)
+            clear_aside(mate_aside, p.name)
             clear_aside(aside, p.name)                        # (the files from before, moved aside because a
             clear_aside(vaside, p.name)                       #  process ran them: gone when nothing holds them)
             failed.append(p)
@@ -5586,6 +5919,9 @@ def do_update(a) -> int:
         if aside is not None and not exe.exists():
             os.replace(aside, exe)
             aside = None
+        if mate_aside is not None and not mate_exe.exists():
+            os.replace(mate_aside, mate_exe)
+            mate_aside = None
         if vaside is not None and not vexe.exists():
             os.replace(vaside, vexe)
             vaside = None
@@ -5596,6 +5932,22 @@ def do_update(a) -> int:
         #  release keeps running and /health names the choice needed.  An engine that cannot answer is not a
         #  refusal: the update goes on as it did before the check.)
         verdict, why = plan_verdict(exe, p)
+        if verdict is None and why.startswith(("crash:", "refusal:", "missing engine:")):
+            # The new engine crashed on --plan, refused it with no verdict, or is not there: that is not
+            # "no planner to ask" (an exit 2 / unknown argument) - the build that just landed does not
+            # answer for this config, so the engine and reader from before go back (as on a failed build)
+            # and this config is not updated.  A crash is never read as "fits".
+            warn(f"  {p.name}: the plan check failed ({why}) - the engine from before goes back and "
+                 f"this config is not updated")
+            aside = restore_engine_prev(p.name, exe, aside, backup, lib_stage, stamp_before)
+            put_files_back(engine_records)
+            vaside = restore_reader_prev(p.name, vexe, vaside, vbackup)
+            put_files_back(reader_records)
+            shutil.rmtree(stage, ignore_errors=True)
+            clear_aside(aside, p.name)
+            clear_aside(vaside, p.name)
+            failed.append(p)
+            continue
         if verdict is None:
             say(f"  {p.name}: the engine cannot answer the plan check ({why}) - the update goes on as before")
         elif not verdict.get("valid") and plan_only_overallocated(verdict):
@@ -5616,6 +5968,8 @@ def do_update(a) -> int:
                      f" - the update stopped before switching.  The choices: {choices_text}.  The note is at "
                      f"{UPDATE_BLOCKED}, the server shows it under /health until an update completes")
                 write_update_blocked_note(p, verdict, why_stopped)
+                if mate_exe is not None:
+                    mate_aside = restore_engine_prev(p.name, mate_exe, mate_aside, mate_backup, [], stamp_before)
                 aside = restore_engine_prev(p.name, exe, aside, backup, lib_stage, stamp_before)
                 put_files_back(engine_records)
                 vaside = restore_reader_prev(p.name, vexe, vaside, vbackup)
@@ -5629,10 +5983,12 @@ def do_update(a) -> int:
                         ok(f"the checkout is back where it was ({prev_ref[:12]}) - the update stopped before "
                            f"switching")
                 shutil.rmtree(stage, ignore_errors=True)
+                clear_aside(mate_aside, p.name)
                 clear_aside(aside, p.name)
                 clear_aside(vaside, p.name)
                 return 1
         shutil.rmtree(stage, ignore_errors=True)          # (the copies from before: done with them)
+        clear_aside(mate_aside, p.name)
         clear_aside(aside, p.name)
         clear_aside(vaside, p.name)
         rebuilt = (STAMP.read_bytes() if STAMP.exists() else None) != stamp_before or \
@@ -6394,6 +6750,439 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
                  f"run {ME} --download-model again")
         ok(f"{s.name} downloaded")
     return True
+
+
+# ------------------------------------------------------------------------------------------------ the tree (D-068)
+#  The whole set offered as a tree (PLAN-all-quants-setup-141): the curated picks - the recommendation for this PC
+#  first and marked - and under them one branch per quant maker, each opening to all of its files.  tools/quant_tree.py
+#  builds it once (the tables, the aliases to the flow's own quants, the per-backend states, the fit in a word, the
+#  companion fetch plan); this is where the setup reads it.  A leaf that is the family flow's own quant (the setup's
+#  Maya / orcarouter / LibertAIDAI files, or a catalog file the flow already downloads by its own key - the alias)
+#  routes to the flow's existing, tested download / pack / config path unchanged; a catalog leaf the setup does not
+#  yet pack downloads through tree_download (resumable, sha256- and disk-checked, with its companions) and the setup
+#  says plainly where the files are and that the family's pack / config wiring for it is an open item (REPORT).
+def tree_model_id(a, family: str) -> str | None:
+    """The quant_tree model id for the family being set up - one of the nine the catalogs cover - else None (Hy4 /
+    Ling / ERNIE: no catalog, the tree has nothing to offer, their existing menus stand)."""
+    if family == "glm":
+        return "glm"
+    if family == "deepseek":
+        model = str(getattr(a, "model", None) or "").strip().lower()
+        if model:
+            return "ds4-1214" if (model in Q.DS4_1214_IDS or model == DS4_1214.lower()) else "ds4-1017"
+        # (a bare re-run of a 1214 install (no --model): the config before says the checkpoint - ds4_model_for's
+        #  own rule, so the tree's catalog and the flow's prompt cannot drift)
+        prev = getattr(a, "_prev", None)
+        if isinstance(prev, dict) and (prev.get("installer") or {}).get("quant") == DS4_1214:
+            return "ds4-1214"
+        return "ds4-1017"
+    return {"minimax": "mm3", "qfn": "qfn", "qwen4": "qwen4", "ik2": "ik2",
+            "nemochonk": "nemochonk", "glimmer": "glimmer"}.get(family)
+
+
+def tree_pc(a) -> tuple:
+    """(the PC's bytes for the tree's fit and recommendation, the backend).  VRAM summed over the cards the engine
+    can use (an APU's memory counted as RAM, once), RAM from the host.  No GPU tools: zeros - the tree then shows no
+    fit word and no card-based recommendation, never a guess (the same rule the family menus follow)."""
+    backend = getattr(a, "backend", None) or "cuda"
+    try:
+        cards = setup_cards(backend)
+        vram = sum(g.get("vram_gb", 0) for g in cards
+                   if not hip_unified_memory(g) and not g.get("unified_memory"))
+        ram = mem_gb()[0]
+    except Exception:  # noqa: BLE001 - no GPU tools: no card-based recommendation
+        vram, ram = 0.0, 0.0
+    return {"vram_gb": vram, "ram_gb": ram}, backend
+
+
+def qwen4_covered_model(model_id: str = "qwen4") -> str | None:
+    """The released Qwen4 model the tree's catalog covers (by the catalog's "model" name), or None where it covers
+    no released model.  qwen4_choice's key is a "<model>-<quant>" pair (Q.qwen4_split reads it), and the tree's
+    flow keys are the quant part - so both the recommendation and --quant's routing price for this model."""
+    try:
+        return next((k for k in Q4F.released()
+                     if Q4F.model(k)["name"] == (QT.load(model_id) or {}).get("model")), None)
+    except (Exception, SystemExit):  # noqa: BLE001 - a damaged catalog: the caller's own fallback stands
+        return None
+
+
+def tree_rec(a, model_id: str, pc: dict, cards: list | None = None) -> str | None:
+    """The leaf the tree marks as the recommendation for this PC - the family flow's own pick, read through the very
+    rule the flow uses (REVIEW-RESULT F2's one-source principle, extended to every family: the tree's mark and the
+    model question's answer are one computation, they cannot drift, and the recommendation per hardware does not
+    change in this job - PLAN item 3).  GLM's is the flow's own card-based rule, read through the same glm_rec_leaf
+    choose_model uses: Maya-S24 on cards of 24 GB or less, else the largest GGUF that fits VRAM + RAM less
+    GLM_RAM_SPARE_GB, else the smallest; with no cards, the first candidate.  DeepSeek's is choose_ds4_quant's own
+    default (ds4_default_quant: the UD size this PC's VRAM + RAM hold - the menu's first row, marked
+    "recommended"; the Q8 where no Maya quant is published).  MiniMax's is
+    choose_mm3_quant's own rule, read through the same mm3_rec_leaf it uses: the EXL3 quant when ~250 GB of VRAM + RAM
+    hold it whole, else the largest published Maya GGUF that fits, else the smallest.  Inkling 2's is
+    choose_ik2_quant's own rule, read through the same ik2_recommend it uses over the cards it was handed and the
+    backend's AMD-ness: the file closest to the original weights whose experts all stay in VRAM at 32K, else, on the
+    offload path, UD-Q4_K_XL, else on a card under 13 GB the smallest file.  Qwen3.8-Flash-Next's is
+    choose_qfn_quant's own rule, read through the same qfn_recommended_quant it uses: the largest of
+    QFN_RECOMMEND whose fit check (qfn_quant_fit) lets it run on these cards and this RAM, or None where none runs
+    (nothing is marked then).  Qwen4's is qwen4_choice's own rule, read through the same Q4F.best_quant it uses:
+    the ladder's default where the RAM holds what the card does not, else the largest row this PC holds, else the
+    smallest that runs, or None where none runs - for the model the tree's catalog covers (Qwen4-35B-A3B, by the
+    catalog's "model" name; a model the catalog does not cover keeps the table's pick).  The others the table's
+    per-hardware pick, for now.  cards: the cards the flow was
+    handed (a chooser's own picked cards, for the rules that price a layout); None: the PC's, read here."""
+    if model_id == "glm":
+        metal = getattr(a, "backend", None) == "metal"
+        opts = [q for q in MODELS if q not in MODELS_BY_HAND and q not in UNLISTED and not (metal and is_exl3(q))]
+        # (the unlisted UD quants are never recommended - A4, PLAN-glm-unsloth-prep: choose_model's own filter,
+        #  read here too, so the tree's mark cannot name one)
+        try:
+            cs = cards if cards is not None else setup_cards(getattr(a, "backend", None))
+            room = vram_and_ram(cs) - GLM_RAM_SPARE_GB if cs else None
+        except Exception:  # noqa: BLE001 - no GPU tools: no card-based recommendation
+            cs, room = [], None
+        return glm_rec_leaf(opts, cs, room)
+    if model_id == "ds4-1017":
+        try:
+            published = [k for k in DS4_MAYA if ds4_maya_published(k)]
+            # (the tree's default is the same rule the flow's own menu reads - ds4_default_quant, the UD size this
+            #  PC's VRAM + RAM hold; the Maya quant is the rec only where no UD size fits)
+            if not published:
+                return DS4_DEFAULT_QUANT
+            if getattr(a, "ds4_quant", None) in DS4_MAYA:
+                return getattr(a, "ds4_quant")
+            return ds4_default_quant(getattr(a, "backend", None) == "hip")
+        except (Exception, SystemExit):  # noqa: BLE001 - a damaged manifest: the table's rec stands
+            return QT.recommend(model_id, pc)
+    if model_id == "ds4-1214":
+        return DS4_1214_QUANT   # (its one quant: model_option sets a.ds4_quant to it; the menu is never reached)
+    if model_id == "mm3":
+        try:
+            ggufs = [k for k in ("gguf-xs", "gguf-s") if mm3_gguf_published(k)]
+            return mm3_rec_leaf(ggufs, pc.get("vram_gb", 0) + pc.get("ram_gb", 0))
+        except (Exception, SystemExit):  # noqa: BLE001 - a damaged manifest: the table's rec stands
+            return QT.recommend(model_id, pc)
+    if model_id == "ik2":
+        try:
+            backend = pc.get("backend") or getattr(a, "backend", None) or "cuda"
+            cs = cards if cards is not None else setup_cards(backend)
+            return ik2_recommend(cs, backend == "hip")   # (choose_ik2_quant's own rule - F2's one source)
+        except (Exception, SystemExit):  # noqa: BLE001 - a damaged manifest: the table's rec stands
+            return QT.recommend(model_id, pc)
+    if model_id == "qfn":
+        try:
+            backend = pc.get("backend") or getattr(a, "backend", None) or "cuda"
+            cs = cards if cards is not None else setup_cards(backend)
+            return qfn_recommended_quant(cs, pc.get("ram_gb", 0.0), backend)   # (choose_qfn_quant's own rule -
+        except (Exception, SystemExit):  # noqa: BLE001 - F2's one source; None (nothing fits) marks nothing
+            return QT.recommend(model_id, pc)
+    if model_id == "qwen4":
+        try:
+            backend = pc.get("backend") or getattr(a, "backend", None) or "cuda"
+            cs = cards if cards is not None else setup_cards(backend)
+            m = qwen4_covered_model(model_id)
+            if m:
+                vram = [float(g.get("vram_gb") or 0) for g in Q4F.best_cards(cs, len(cs))]
+                return Q4F.best_quant(m, vram, pc.get("ram_gb", 0.0), backend)   # (qwen4_choice's own rule -
+        except (Exception, SystemExit):  # noqa: BLE001 - F2's one source; None (nothing fits) marks nothing
+            return QT.recommend(model_id, pc)
+        return QT.recommend(model_id, pc)
+    return QT.recommend(model_id, pc)
+
+
+def tree_offerable(a, f, pc: dict, offered=()) -> bool:
+    """Whether a file the tree offered can be taken (PLAN item 2 / D-020 / D-041): one the engine cannot run here is
+    listed but not offered (its state and why are said); one bigger than this PC's memory gets the usual warning and
+    an answer, never a refusal - it reads from the SSD on every token, slower but it runs.  True when the pick stands.
+    offered: the family flow's own leaves whose tested path the catalog's verdict does not describe (REVIEW-RESULT
+    F1's C: the catalog holds unsloth's MXFP8-table quants back, "table MXFP8", while the flow packs them with
+    Saguaro's own Q6_K tables instead) - offered through, the row still saying what the catalog says (item 2:
+    never hidden).  The size answer below stands for them too (D-020)."""
+    if f is None:
+        return True
+    if not f.selectable and f.leaf not in offered:
+        warn(f"{f.shown} is listed but not offered: {f.state}" + (f" ({f.why})" if f.why else ""))
+        return False
+    budget = menu_budget_bytes({"gpus": [{"vram_gb": pc["vram_gb"]}]})   # (the RAM: menu_budget_bytes reads mem_gb() itself)
+    if f.gb is not None and budget is not None and f.gb * 1e9 > budget:
+        warn(f"{f.shown} ({f.gb:.0f} GB) is bigger than this PC's memory "
+             f"({budget / (1 << 30):.0f} GB of VRAM + RAM): it reads from the SSD on every token - slower, "
+             "but it runs")
+        if not (a.yes or ask("Install it anyway? (y/n)", ["y", "n"], "n", a.yes) == "y"):
+            return False
+    return True
+
+
+def choose_quant_tree(a, model_id: str, pc: dict, backend: str, rec: str | None,
+                      before: str | None = None, offered=()) -> str | None:
+    """The tree as the setup's files question (PLAN item 1): the curated picks - the recommendation for this PC first
+    and marked, each with its one plain reason - and under them one branch per quant maker with its number of files;
+    opening a branch shows all of its files, smallest to largest (the size, the publisher's score where there is one,
+    the fit in a word), "back" returns to the front.  Returns the chosen leaf, or None when the user backs out of the
+    front.  A file the engine cannot run here is listed, not hidden, and not offered (PLAN item 2); a file too large
+    gets the usual warning and an answer, never a refusal (D-020 / D-041).  --yes takes the recommendation."""
+    tree = QT.build(model_id, pc, backend, rec=rec)
+    if tree is None:
+        return None
+    while True:
+        options, keys, default = QT.front_rows(tree, pc)
+        if before is not None and before in keys:            # (a setup again: the file before is the default)
+            default = keys.index(before)
+        elif before is not None:
+            for i, k in enumerate(keys):                     # (the file before is in a maker's branch: the branch
+                b = tree.branch(k)                           #  is the default, and inside it the file - the
+                if b is not None and any(x.leaf == before for x in b.files):
+                    default = i                              #  flow's menu kept the setup before's file as its
+                    break                                    #  default even when it was not a curated pick)
+        pick = keys[choose(f"Which {tree.name} file?",
+                           ["The setup's picks and every file of every quant maker.  * is the recommendation for "
+                            "this PC; a file the engine cannot run here says so and is not offered."],
+                           options, default, a.yes)]
+        branch = tree.branch(pick)
+        if branch is None:                                   # (a curated pick, not a maker's branch: offered too)
+            if tree_offerable(a, next((x for x in tree.front if x.leaf == pick), None), pc, offered):
+                return pick
+            if a.yes:
+                # (--yes is answered the same refused pick every time: it would ask forever.  Take the first pick
+                #  the engine can run here instead - the recommendation when it runs, else the next one that does.
+                #  None selectable at all: a refusal that ends, not a loop - REVIEW-RESULT's O1 guard.)
+                for k in keys:
+                    if any(x.leaf == k and (x.selectable or x.leaf in offered) for x in tree.front):
+                        return k
+                fail(f"every file of {tree.name}'s front list is listed but not offered on this PC",
+                     "open a maker's branch, or set up on a PC that runs one of them")
+            continue
+        while True:
+            bopts, bkeys, bdefault = QT.branch_rows(tree, pick, pc)
+            if before is not None and before in bkeys:       # (the file before is in this branch: it is the
+                bdefault = bkeys.index(before)               #  default - a setup again takes it, --yes included)
+            bpick = bkeys[choose(f"{pick}'s files",
+                                 ["Smallest to largest.  A file the engine cannot run here is listed, not hidden, "
+                                  "and not offered."],
+                                 bopts, bdefault, a.yes)]
+            if bpick is None:
+                break                                        # "back": the front list again
+            if tree_offerable(a, next((x for x in branch.files if x.leaf == bpick), None), pc, offered):
+                return bpick
+            if a.yes:
+                # (the same refused pick every time under --yes: fall on to the branch's next file the engine can
+                #  run here, or back out to the front - whose own --yes fallback takes it from there.  O1's guard,
+                #  the branch path's copy.)
+                for x in branch.files:
+                    if (x.selectable or x.leaf in offered) and tree_offerable(a, x, pc, offered):
+                        return x.leaf
+                break
+
+
+def tree_download(a, model_id: str, leaf: str, d: Path) -> bool:
+    """A published file the setup does not yet pack (a catalog leaf): its shards and the companions the pick carries
+    (mmproj / MTP / the shared table, by the family's need) downloaded into the model folder - resumable, sha256- and
+    disk-space-checked as the setup's own downloads are (PLAN item 4).  Returns True when the files are in place."""
+    plan = QT.fetch_plan(model_id, leaf)
+    if plan is None:
+        return False
+    d.mkdir(parents=True, exist_ok=True)
+    entries = plan["files"] + plan["companions"]
+    total = sum(e["size"] for e in entries)
+    free = shutil.disk_usage(existing(d)).free / 1e9
+    if free < total / 1e9 + 3:
+        fail(f"not enough free space in {d}: about {total / 1e9 + 3:.0f} GB are needed "
+             f"({total / 1e9:.0f} GB of files + the pack)",
+             f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
+             (r"D:\models" if WIN else "/path/on/nvme"))
+    say(f"  {len(entries)} file{'s' if len(entries) != 1 else ''}, about {total / 1e9:.0f} GB, into {d} "
+        f"({free:.0f} GB free there)")
+    say(f"  Source: https://huggingface.co/{plan['repo']} at {plan['revision'][:12]}; the files' own license "
+        "applies.  Resumable: running the setup again continues an interrupted download.")
+    token = hf_token()
+    headers = {"Authorization": f"Bearer {token}"} if token else None
+    for e in entries:
+        dst = d / e["path"]
+        if dst.is_file() and dst.stat().st_size == e["size"] and sha256_checked(dst, e["sha256"]):
+            ok(f"{e['path']} already there")
+            continue
+        if dst.is_file() and dst.stat().st_size == e["size"]:
+            dst.unlink(missing_ok=True)                      # complete by size but damaged: kept, it passes as done
+        url = hf_url(plan["repo"], plan["revision"], "", e["path"])
+        fetch(url, dst, e["sha256"], what=e["path"])
+        ok(f"{e['path']} downloaded")
+    return True
+
+
+def tree_leaf_is_flow(model_id: str, leaf: str) -> bool:
+    """True when the leaf is the family flow's own quant (its "own" branch's key, or a catalog file the alias maps to
+    a flow key): the setup's existing download / pack / config path takes it unchanged.  False: a catalog leaf the
+    setup does not yet pack - tree_download fetches it and the pack / config wiring is an open item."""
+    tree = QT.build(model_id, None, None)
+    if tree is None:
+        return False
+    f = next((x for x in tree.front if x.leaf == leaf), None)
+    if f is None:
+        for b in tree.branches:
+            f = next((x for x in b.files if x.leaf == leaf), None)
+            if f is not None:
+                break
+    return f is not None and f.kind in ("own", "alias")
+
+
+# The families whose model has a file tree (the nine catalogs; hy4 / ling / ERNIE have none - their menus stand).
+TREE_FAMILIES = ("glm", "deepseek", "minimax", "qfn", "qwen4", "ik2", "glimmer", "nemochonk")
+
+
+def family_of_model(a) -> str | None:
+    """The family --model normalized to (model_option has run): the one whose tree --quant reads, else None (no
+    --model, or a family without a catalog - Hy4 / Ling / ERNIE).  Derived from the family constants model_option
+    sets, not choose_family (which may ask); a.model is a MODELS key for GLM, a family constant otherwise."""
+    m = str(getattr(a, "model", None) or "").strip()
+    if not m or m == ERNIE:
+        return None
+    if m in MODELS:
+        return "glm"
+    return {DS4: "deepseek", DS4_1214: "deepseek", MM3: "minimax", QFN: "qfn", QWEN4: "qwen4",
+            IK2: "ik2", GLIMMER: "glimmer", NEMOCHONK: "nemochonk"}.get(m)
+
+
+def quant_option(a) -> str | None:
+    """--quant as typed -> the model's tree leaf, routed in place (PLAN item 1: --quant names any leaf directly).
+    The leaf is resolved against the family --model names; a leaf that is the family flow's own quant (its own
+    branch's key, or a catalog file the alias maps to a flow key) is set as that flow's quant flag, so the existing
+    tested download / pack / config path runs unchanged.  A catalog leaf the setup does not yet pack is recorded on
+    a._tree_leaf for the download step (tree_download) and the setup says plainly the pack / config wiring is an
+    open item.  --yes is not needed here: --quant already names the leaf.  Returns an error string, or None."""
+    leaf = getattr(a, "quant", None)
+    if not leaf:
+        return None
+    family = family_of_model(a)
+    if family is None:
+        return (f"--quant {leaf}: --model must name a model with a file tree - {', '.join(TREE_FAMILIES)} "
+                "(Hy4, Ling and ERNIE have no tree; --model-dir / --gguf-dir name a file of your own)")
+    model_id = tree_model_id(a, family)
+    resolved = QT.resolve(model_id, leaf)
+    if resolved is None:
+        tree = QT.build(model_id, None, None)
+        leaves = [f.leaf for f in tree.front] if tree else []
+        leaves += [f.leaf for b in (tree.branches if tree else []) for f in b.files]
+        return (f"--quant {leaf}: not a file of {model_id}'s tree - one of " + ", ".join(leaves[:14]) +
+                (" ..." if len(leaves) > 14 else "") + f", or a name of your own with --model-dir / --gguf-dir")
+    if tree_leaf_is_flow(model_id, resolved):
+        if family == "glm":
+            a.model = resolved                         # (GLM's leaf is a MODELS key: the model IS the quant)
+        elif family == "deepseek":
+            a.ds4_quant = resolved
+        elif family == "minimax":
+            a.mm3_quant = resolved
+        elif family == "qfn":
+            a.qfn_quant = resolved
+        elif family == "qwen4":
+            # (qwen4_choice's key is a "<model>-<quant>" pair - Q.qwen4_split reads it; the tree's flow key is
+            #  the quant part, and the model is the one the tree's catalog covers - qwen4_covered_model)
+            m = qwen4_covered_model("qwen4")
+            a.qwen4_key = f"{m}-{resolved}" if m else resolved
+        elif family == "ik2":
+            a.ik2_quant = resolved
+        else:                                          # glimmer / nemochonk: the pack the flow's menu offers
+            a._tree_pack = resolved
+        return None
+    a._tree_leaf = (model_id, resolved)                # (a published file the setup does not yet pack)
+    return None
+
+
+def tree_leaf_take(a, model_id: str, leaf: str, label: str) -> None:
+    """The download a catalog-only leaf means - tree_leaf_setup's body, shared with the in-flow pick (tree_route):
+    under --preview (and --check) the download is said, never done - the preview's contract is "no download, no
+    change" (REVIEW-RESULT F3; it runs before run_preview's fetch / models_folder patches, so it must not reach
+    tree_download or models_folder at all) and --check checks only; otherwise the file and the companions the pick
+    carries go into the model folder - resumable, sha256- and disk-checked as the setup's own downloads are (PLAN
+    item 4) - and the open item (the family's pack / config wiring for the file) is said plainly.  label: how the
+    leaf is named in the lines ("--quant <leaf>" from --quant, the leaf alone from a menu's pick)."""
+    plan = QT.fetch_plan(model_id, leaf)
+    said = "preview" if getattr(a, "preview", False) else "check"
+    if getattr(a, "preview", False) or getattr(a, "check", False):
+        say(f"{label}: {plan['repo']}" if plan else f"{label}")
+        if plan:
+            n = len(plan["files"]) + len(plan["companions"])
+            say(f"  {said}: would download {leaf}'s {n} file(s), about {plan['total_gb']:.0f} GB with the "
+                "companions the pick carries, into the models folder - nothing is fetched, written or checked here")
+        else:
+            say(f"  {said}: would download this file into the models folder - nothing is fetched, written or "
+                "checked here")
+        say("  the family's pack / config wiring for a published file like this is an open item "
+            "(REPORT-all-quants-setup-141.md)")
+        return
+    models = models_folder(a, {})
+    d = models / model_id / re.sub(r"[^A-Za-z0-9._-]+", "-", leaf)
+    say(f"{label}: {plan['repo']}" if plan else f"{label}")
+    if not tree_download(a, model_id, leaf, d):
+        fail(f"{leaf} could not be downloaded",
+             f"check the network and the file's name - {ME} --setup --model {model_id} --quant <leaf> lists the "
+             "tree's files")
+    ok(f"{leaf} is in {d}")
+    say("The files are downloaded and checked, but the family's pack / config wiring for this published file is an "
+        "open item (REPORT-all-quants-setup-141.md): the engine's config for it is not written yet.  A file the "
+        "setup packs end to end is one of the tree's recommended picks (the * leaf).")
+
+
+def tree_leaf_setup(a) -> int:
+    """--quant named a published file the setup does not yet pack (a catalog leaf): download it and the companions
+    the pick carries into the model folder - resumable, sha256- and disk-checked as the setup's own downloads are
+    (PLAN item 4) - then say plainly where they are and that the family's pack / config wiring for them is an open
+    item (REPORT-all-quants-setup-141).  A file the setup packs end to end is one of the tree's recommended picks
+    (the * leaf, routed to the family flow).  Under --preview the download is said, never done (REVIEW-RESULT F3).
+    Returns the exit code."""
+    model_id, leaf = a._tree_leaf
+    tree_leaf_take(a, model_id, leaf, f"--quant {leaf}")
+    return 0
+
+
+def tree_route(a, model_id: str, leaf: str) -> str:
+    """A tree pick into the family's path (PLAN item 1's routing - the one --quant reads too, quant_option): a leaf
+    that is the family flow's own quant (its "own" branch's key, or a catalog file the alias maps to a flow key)
+    returns as the flow key, unchanged - the family's tested download / pack / config path runs.  A catalog file
+    the setup does not yet pack is downloaded with the companions the pick carries (tree_download) and the
+    open-item note is said - under --preview / --check said, never done - and the setup ends there (SystemExit 0,
+    as --quant's tree_leaf_setup does): there is no config to write for a file the setup does not pack yet."""
+    if tree_leaf_is_flow(model_id, leaf):
+        return leaf
+    tree_leaf_take(a, model_id, leaf, leaf)
+    raise SystemExit(0)
+
+
+def tree_choose(a, model_id: str, before: str | None, gate=None, pc: dict | None = None,
+                backend: str | None = None, cards: list | None = None, offered=()) -> str | None:
+    """The tree as a family's files question (PLAN item 1: the same tree in the text menu and the TUI - the TUI
+    renders the same choose() calls): choose_quant_tree over the family's model - the recommendation for this PC
+    (tree_rec: the flow's own pick, so the mark and the flow cannot drift) first and marked, the setup before's
+    file the default.  The family's own hardware gate (gate: leaf -> a reason, or None when the flow takes the
+    leaf) is a refusal around the tree (REVIEW-RESULT's decision point A, the flow's existing behaviour kept): a
+    pick it would refuse is said with its reason and re-asked - one re-ask, then the setup ends, because the
+    tree's front list has no exit and a re-ask loop with nothing the gate takes would be a trap.  The setup
+    before's file, when the gate refuses it, falls back to the recommendation as the flow's own menu did (a file
+    it would not list is out).  pc / backend / cards: the flow's own reads where it has them (the pack choosers'
+    setup-form PC, the picked cards), else this PC's.  None when the family has no tree (no catalog: the caller's
+    own menu stands) or under --check (a diagnostic checks only, as before)."""
+    if getattr(a, "check", False):
+        return None
+    if pc is None:
+        pc, backend = tree_pc(a)
+    elif "gpus" in pc:                       # (a setup-form PC - the pack choosers' {"backend", "gpus"}: the
+        backend = backend or pc.get("backend") or getattr(a, "backend", None) or "cuda"   #  shape tree_pc reads)
+        pc = {"vram_gb": sum(float(g.get("vram_gb") or 0) for g in pc["gpus"]),
+              "ram_gb": float(pc.get("ram_gb") or mem_gb()[0])}
+    rec = tree_rec(a, model_id, pc, cards=cards)
+    leaf = choose_quant_tree(a, model_id, pc, backend, rec=rec, before=before, offered=offered)
+    if leaf is None:
+        return None
+    why = gate(leaf) if gate else None
+    if not why:
+        return leaf
+    # (decision point A, round 2: a pick the gate would refuse is said with its reason and re-asked - one re-ask,
+    #  then the setup ends: the tree's front list has no exit, so a re-ask loop with nothing the gate takes would
+    #  be a trap.  The setup before's file falls back to the recommendation here too, as the flow's own menu did.)
+    warn(f"{leaf} is not taken on this PC: {why}")
+    leaf = choose_quant_tree(a, model_id, pc, backend, rec=rec, before=None, offered=offered)
+    if leaf is None:
+        return None
+    why = gate(leaf) if gate else None
+    if not why:
+        return leaf
+    fail(why, f"run {ME} --setup again and pick a file this PC runs, or set up another model: {ME} --setup")
 
 
 def model_step(a, models: Path, choice: tuple):
@@ -7602,6 +8391,9 @@ def calibrate_config(cfg_path: Path) -> bool:
     """Tune the CPU lane on this PC (tools/calibrate_glm.py): the result goes into the config's env and into
     CAL_STORE for this PC, model and context (a setup again applies it)."""
     cfg = read_json(cfg_path)
+    if Q.is_model_host(cfg):
+        ok(f"{Q.SHOWN.get(config_family(cfg), cfg_path.name)}: nothing to tune here - its engine measures while it runs")
+        return False
     if config_family(cfg) == "deepseek":
         return calibrate_ds4_config(cfg_path)
     if config_family(cfg) == "minimax":   # (maya-mm3 sizes its CPU lane by this PC's cores and its pools by its memory:
@@ -7733,10 +8525,7 @@ def drafter_file(cfg: dict) -> Path | None:
     return f if f is not None and f.is_file() else None
 
 
-def parallel_of(cfg: dict) -> int:
-    args = cfg.get("args") or []
-    v = args[args.index("--parallel") + 1] if "--parallel" in args[:-1] else "1"
-    return int(v) if str(v).isdigit() else 1
+parallel_of = CV.parallel_of
 
 
 def unattended_start(a) -> str | None:
@@ -7791,6 +8580,10 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
     that chooses DFlash2, or --speed-calibration, measures again.  False: not measured (the reason is shown; nothing
     changed, and a failure is recorded so that a start does not try again by itself)."""
     cfg = read_json(cfg_path)
+    if Q.is_model_host(cfg):
+        ok(f"{Q.SHOWN.get(config_family(cfg), cfg_path.name)}: no speed calibration - its engine sets how far it drafts "
+           "while it runs (the Models page's Drafting switches it off)")
+        return False
     if cfg.get("backend") == "metal":
         warn("no speed calibration on Metal: MTP and DFlash2 are both exact, which is faster here is your choice "
              f"({ME} --setup --draft mtp|dflash2)")
@@ -8212,10 +9005,7 @@ def server_command(cfg_path: Path, a) -> tuple:
         fail(f"--parallel {a.parallel} on Qwen4 on a Mac: the Mac engine runs at most {QWEN4_METAL_PARALLEL_MAX} "
              "conversations at once", f"pass --parallel {QWEN4_METAL_PARALLEL_MAX} or fewer")
     if getattr(a, "parallel", None) and (cfg.get("backend") != "metal" or qwen4_mac):   # --parallel given at a start:
-        if is_qfn_config(cfg):                                            #  kept in the config (other Mac models: one)
-            cfg["parallel"] = a.parallel   # (saguaro-qfn takes no --parallel: its server's "parallel" is the engine's --batch)
-        else:
-            set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
+        CV.set_parallel(cfg, a.parallel)                                  #  kept in the config (other Mac models: one)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     elif getattr(a, "parallel", None):                 # (the Mac's other models: one conversation at a time)
         warn("--parallel on a Mac: only Qwen4 answers several at once there; this model answers one at a time "
@@ -8229,9 +9019,16 @@ def server_command(cfg_path: Path, a) -> tuple:
     flag = ("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else \
         "--model" if ik2 else "--gguf" if ling else "--pack"
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
-    for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 or ling else "the pack"),
-                    (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
+    on_host = Q.is_model_host(cfg)                     # (the model host's config: its files are top-level keys, no args)
+    if on_host:
+        pack = CV.host_pack(cfg)
+    needed = [(Path(cfg.get("exe", "")), "the engine"),
+              (pack, "the model's GGUF file" if metal or ik2 or ling or on_host else "the pack")]
+    if on_host and cfg.get("mtp_pack"):
+        needed.append((Path(cfg["mtp_pack"]), "the drafter's file"))
+    if not (on_host and cfg.get("tokenizer") in (None, "gguf")):       # ("gguf": read from the model file itself)
+        needed.append((Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer"))
+    for p, what in needed:
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
     # a model file changed after its pack was built (pack_stale, #155): the pack's places in it are wrong
@@ -8244,7 +9041,7 @@ def server_command(cfg_path: Path, a) -> tuple:
         if why is not None:
             fail(f"{cfg_path.name}: {why}, so its index of where the tensors sit is wrong",
                  f"run {ME} --setup --repack to build it again (a minute)")
-    if metal:                                          # (no pack: the engine reads every shard of the model itself)
+    if metal or on_host:                               # (no pack: the engine reads every shard of the model itself)
         for s in shard_set(pack):
             if not s.exists():
                 fail(f"{cfg_path.name}: the model's file {s.name} is missing ({s.parent})", f"run {ME} --setup to repair it")
@@ -8303,7 +9100,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     if not no_browser and (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         cmd.append("--open")
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
+    ctx = CV.context_of(cfg)
+    ctx = ctx if on_host or ctx is None else str(ctx)
     gpus = str(a.gpus or a.gpu if a.gpus or a.gpu is not None else cfg.get("gpu", 0)).strip("[]").split(",")
     info = {"model": cfg.get("model_name", MODEL_NAME), "quant": (cfg.get("installer") or {}).get("quant"),
             "label": Q.config_label(cfg),                # ("MiniMax M3.1 · Maya-XS": what the screen's card shows)
@@ -8344,6 +9142,9 @@ def server_command(cfg_path: Path, a) -> tuple:
         say("  Loading takes a few minutes: the engine places the most-used experts of its layers in VRAM and the next")
         say("  ones in a pinned RAM tier (--resident-budget-gib, all but about 20 GB of the RAM); it reads the rest")
         say("  from the SSD when they are routed.")
+    elif on_host:
+        say("  Loading takes from half a minute to a few minutes: the engine reads the model file into VRAM (what does")
+        say("  not fit stays in RAM).")
     elif ds4:
         say("  Loading takes a few minutes: the engine places the experts in VRAM by how often they are used, copies the")
         say("  rest into RAM for its CPU lane and pins them - the first answers are the slowest.")
@@ -8754,7 +9555,7 @@ def gguf_model_names(cfg: dict) -> tuple:
     the args name answer instead: --native's first, then any *.gguf in the pack folder or beside it; general.name
     with the quant suffix split off the way display_names splits a model id.  (None, None) when none reads."""
     args = cfg.get("args") or []
-    cands = []
+    cands = [CV.host_pack(cfg)] if CV.host_pack(cfg) else []
     for k in ("--native", "--gguf", "--model"):
         v = flag_value(args, k)
         if v:
@@ -8881,8 +9682,9 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
     for c in have:
         cfg = read_json(c)
         args = cfg.get("args") or []
-        pack = next((Path(args[args.index(k) + 1]) for k in ("--glm-pack", "--pack") if k in args[:-1]), None)
-        ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else "?"
+        pack = CV.host_pack(cfg) or \
+            next((Path(args[args.index(k) + 1]) for k in ("--glm-pack", "--pack") if k in args[:-1]), None)
+        ctx = CV.context_of(cfg, "?")
         d = pack.parent if pack else None
         if config_family(cfg) == "deepseek":   # (maya-ds4 runs its vision tower itself: on unless --vision off, #416)
             images = "off" if "--vision" in args[:-1] and args[args.index("--vision") + 1] == "off" else "on"
@@ -9182,6 +9984,9 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     else:
         out_dir = ROOT
     cfg = read_json(cfg_path)
+    if Q.is_model_host(cfg):                       # (the bench drives the older engines' protocols alone)
+        fail(f"--bench does not measure {Q.SHOWN.get(config_family(cfg), 'this model')} yet",
+             "start it and ask it something: the Monitor page and the engine's log say its speeds")
     select_build_backend(cfg.get("backend", "cuda"))
     if cfg.get("backend") == "hip":
         cfg["exe"] = str(bench_exe(cfg))
@@ -9743,8 +10548,9 @@ def _set_up(a, prev: dict) -> Path | None:
         fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
     check_parallel(a, family)
     prev = setup_prev_for(a, family, prev)
-    os_prep_check(a, prev)                        # (D-020, D-041: the OS checked for dedicated mode before anything is
-                                                  #  built - the memlock / lock-pages / wired-limit room, said)
+    os_prep_check(a, prev, family)               # (D-020, D-041: the OS checked for dedicated mode before anything is
+                                                  #  built - the memlock / lock-pages / wired-limit room, said; the
+                                                  #  Mac's wired-limit line judges the model's real need)
     card_hold_folder_step()
     if family == "deepseek":
         return set_up_ds4(a, prev)
@@ -10304,6 +11110,25 @@ def choose_ds4_quant(a, prev: dict) -> str:
         ccs = []
     exl3_ok = hip or not ccs or max(ccs) >= DS4_MIN_CC
     before = (prev.get("installer") or {}).get("ds4_quant")
+    # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
+    # recommendation for this PC first and marked (tree_rec: the flow's own default, so the mark and the flow
+    # cannot drift), and under them every file of every quant maker.  The EXL3 gate stands as a refusal around it
+    # (the flow's own reason); a catalog file the setup does not yet pack is downloaded with its companions and
+    # the setup ends with the open-item note (tree_route).  No tree (no catalog): the menu below stands.
+    a._prev = prev                                            # (the config before: tree_model_id's 1214 re-run read)
+    model_id = tree_model_id(a, "deepseek")
+    # the flow's own-table leaves (REVIEW-RESULT F1's C): the catalog holds unsloth's MXFP8-table quants back
+    # ("table MXFP8"), while the flow packs them with Saguaro's Q6_K tables instead - its tested path, and the
+    # old menu's default (gguf-q8) stays the recommendation the flow takes.  The row still says what the catalog
+    # says (item 2: never hidden); the size answer stands for them (D-020).
+    man = DS4 if model_id == "ds4-1017" else DS4_1214
+    own_leaves = tuple(k for k in ("gguf-q8", "gguf-q4") + DS4_UD if ds4_own_table(k, man))
+    leaf = tree_choose(a, model_id, before, offered=own_leaves,
+                       gate=lambda l: (f"the EXL3 quants need NVIDIA from compute capability 6.1 on (or AMD); this "
+                                       f"PC's NVIDIA cards are older - a GGUF quant runs on them")
+                       if l in DS4_EXL3 and not exl3_ok else None)
+    if leaf is not None:
+        return tree_route(a, model_id, leaf)
     # the first screen: unsloth's UD sizes (DS4_FIRST_SCREEN); the rest under "more published files" - the Maya sizes,
     # the EXL3 quants (where they run), the abliterated ones, UD-IQ3_S, and a chosen-by-hand one (UD-Q4_K_XL,
     # UD-Q3_K_XL) only where it is installed.  The quant set up before stays on the first screen when it is one of the
@@ -11755,6 +12580,17 @@ def mm3_memory_gb(quant: str, own: Path | None = None) -> float:
     return MM3_MEMORY_GB if quant == "exl3" else float(mm3_gguf_entry(quant)["memory_gb"])
 
 
+def mm3_rec_leaf(ggufs: list, have: float) -> str:
+    """The MiniMax-M3.1-Flash quant the setup recommends for these cards - one source, so the files question's answer
+    and the tree's mark cannot drift (REVIEW-RESULT all-quants-setup-141 F2, as glm_rec_leaf for GLM).
+    choose_mm3_quant's own rule, unchanged: the EXL3 quant when ~250 GB (MM3_MEMORY_GB) of VRAM + RAM hold it whole,
+    else - where that cannot - the largest published Maya GGUF that fits, else the smallest.  ggufs: the published Maya
+    GGUF quants (mm3_gguf_published); have: VRAM + RAM in GB."""
+    keys = ["exl3"] + list(ggufs)
+    fit = [k for k in keys if have >= mm3_memory_gb(k)]
+    return "exl3" if "exl3" in fit else max(fit, key=mm3_memory_gb) if fit else min(keys, key=mm3_memory_gb)
+
+
 def choose_mm3_quant(a, prev: dict) -> str:
     """--mm3-quant, else the one set up before, else asked among those this PC runs: the Maya GGUF quants once published
     and the EXL3 quant - by this PC's memory the one recommended."""
@@ -11772,10 +12608,24 @@ def choose_mm3_quant(a, prev: dict) -> str:
     except Exception:  # noqa: BLE001 - no NVIDIA tools
         vram = 0.0
     have = vram + total
-    fit = [k for k in keys if have >= mm3_memory_gb(k)]
-    rec = "exl3" if "exl3" in fit else max(fit, key=mm3_memory_gb) if fit else min(keys, key=mm3_memory_gb)
     if len(keys) == 1:
         return keys[0]
+    # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
+    # recommendation for this PC first and marked (tree_rec: mm3_rec_leaf, this function's own rule, so the mark
+    # and the files question cannot drift), and under them every file of every quant maker.  The not-yet-published
+    # Maya GGUF quants are a refusal around it (the flow's own reason); a catalog file the setup does not yet pack
+    # is downloaded with its companions and the setup ends with the open-item note (tree_route).  No tree (no
+    # catalog): the menu below stands.
+    model_id = tree_model_id(a, "minimax")
+    published = set(ggufs)
+    leaf = tree_choose(a, model_id, before,
+                       pc={"vram_gb": vram, "ram_gb": total},
+                       backend=getattr(a, "backend", None) or "cuda",
+                       gate=lambda l: f"{Q.shown('minimax', l)} is not published yet"
+                       if l in ("gguf-xs", "gguf-s") and l not in published else None)
+    if leaf is not None:
+        return tree_route(a, model_id, leaf)
+    rec = mm3_rec_leaf(ggufs, have)   # (the menu's recommendation - the tree's mark reads the same rule, tree_rec)
     gb = {k: mm3_models()[0]["download_gb"] if k == "exl3" else mm3_gguf_entry(k)["download_gb"] for k in keys}
     about = {"exl3": f"Mia-AiLab's quant: pictures and DSpark drafting; ~{MM3_MEMORY_GB} GB of VRAM + RAM",
              "gguf-xs": "GGUF quant: experts in ~1.6 bits, the whole model in a 128 GB PC's memory",
@@ -12304,9 +13154,11 @@ def qfn_recommended_quant(cards: list, ram: float, backend: str = "cuda") -> str
 
 
 def choose_qfn_quant(a, prev: dict, gpus: list, ram: float) -> str:
-    """--model's quant, else asked among the ones that fit (the largest of QFN_RECOMMEND that runs here the default
-    and the one marked recommended, P124o - UD-Q4_K_XL where the PC holds it, a smaller GSQ-RCO quant on a thin one;
-    a quant that does not fit is listed with the reason and refused).  `gpus`: the chosen cards - the fit is every
+    """--model's quant, else asked among the ones that fit - the tree (PLAN item 1: the curated picks, this PC's
+    recommendation first and marked, every file of every quant maker under its branch; the recommendation is
+    qfn_recommended_quant, this function's own rule, so the mark and the answer are one computation, P124o -
+    UD-Q4_K_XL where the PC holds it, a smaller GSQ-RCO quant on a thin one; a quant that does not fit is listed
+    with the reason and refused).  No catalog: the flat menu stands.  `gpus`: the chosen cards - the fit is every
     quant's per-card minimum over the split this layout would use (qfn_quant_fit), not the smallest card priced
     alone."""
     keys = list(Q.QFN_QUANTS)
@@ -12316,7 +13168,30 @@ def choose_qfn_quant(a, prev: dict, gpus: list, ram: float) -> str:
         #  arch is a gfx name - a NVIDIA PC's menu says nothing about AMD)
         amd = any(str(g.get("arch") or "").startswith("gfx") for g in gpus)
         before = (prev.get("installer") or {}).get("qwen_quant")
-        rec = next((k for k in QFN_RECOMMEND if qfn_quant_fit(k, gpus, ram) is None), QFN_DEFAULT_QUANT)
+        # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
+        # recommendation for this PC first and marked (tree_rec: qfn_recommended_quant over the cards handed here,
+        # this function's own rule, so the mark and the files question cannot drift), and under them every file of
+        # every quant maker.  A quant that does not fit is a refusal around it (the flow's own reason, said with
+        # the numbers); a catalog file the setup does not yet pack is downloaded with its companions and the setup
+        # ends with the open-item note (tree_route).  No tree (no catalog): the menu below stands.
+        model_id = tree_model_id(a, "qfn")
+        backend = getattr(a, "backend", None) or "cuda"
+        # (the tree's own --yes take is the table's rec; the flow's pick over these exact cards - the same rule
+        #  tree_rec reads - is offered through and is what this function's default says)
+        flow_rec = qfn_recommended_quant(gpus, ram, backend)
+        try:
+            front_keys = {k for _, k, _ in QT.front_rows(QT.build("qfn", {"gpus": gpus, "ram_gb": ram}, backend,
+                                                                  rec=flow_rec), {"gpus": gpus, "ram_gb": ram})}
+        except Exception:  # noqa: BLE001 - no catalog: the table's rec stands
+            front_keys = set()
+        offered = (flow_rec,) if (flow_rec is None or flow_rec in front_keys) else ()
+        leaf = tree_choose(a, model_id, before,
+                           pc={"gpus": gpus, "ram_gb": ram, "backend": backend},
+                           backend=backend, cards=gpus, offered=offered,
+                           gate=lambda l: qfn_quant_fit(l, gpus, ram) if tree_leaf_is_flow(model_id, l) else None)
+        if leaf is not None:
+            return tree_route(a, model_id, leaf)
+        rec = flow_rec or QFN_DEFAULT_QUANT
         rows = []
         for k in keys:
             m, why = qfn_entry(k), qfn_quant_fit(k, gpus, ram)
@@ -12652,6 +13527,84 @@ def qfn_vision_reader(a, pc: dict, meta: dict, llama: Path) -> Path | None:
     return vexe
 
 
+def compile_vision_glimmer(pc, meta, llama: Path, src: str) -> bool:
+    """vision-glimmer: llama.cpp's mtmd at the pin the root CMakeLists names, with Muse Glimmer's tower
+    (tools/glimmer/vision, gl-pictures-141 step 1) - its own build folder, its own stamp: the tree is at another
+    llama.cpp commit than vision-glm's (compile_vision) and QFN's (compile_vision_qfn).  No Metal path: a Mac's
+    Glimmer reads text only (set_up_glimmer skips this step there)."""
+    if pc.get("backend") == "metal":
+        return False
+    cmake = pick_cmake()
+    if cmake is None:
+        return False
+    aside = migrate_reader_folder(GLIMMER_VBUILD)   # (another generator's folder: moved aside, built fresh - BLD-1)
+    try:
+        hip = pc.get("backend") == "hip"
+        conf = [cmake] + ninja_defs(GLIMMER_VBUILD)   # (BLD-1: Ninja everywhere)
+        archs = meta.get("archs") or pc.get("archs") or []
+        conf += ["-S", str(ROOT / "tools" / "glimmer" / "vision"), "-B", str(GLIMMER_VBUILD),
+                 "-DCMAKE_BUILD_TYPE=Release", f"-DLLAMA_DIR={llama}", "-DSAGUARO_PORTABLE=OFF"]
+        env = vcvars = bindir = None
+        if hip:
+            conf += ["-DSAGUARO_VISION_HIP=ON", "-DSAGUARO_VISION_HIP_ARCHS=" + ";".join(str(x) for x in archs)]
+            if WIN:                                        # (ROCm's clang for the host code too, in VS's environment,
+                                                           #  as the engine and the other readers)
+                root, clang, bindir, env = hip_toolchain(pc)
+                conf += [f"-DCMAKE_C_COMPILER={(clang.parent / 'clang.exe').as_posix()}",
+                         f"-DCMAKE_CXX_COMPILER={clang.as_posix()}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}"]
+                vcvars = S.find_vcvars(cuda=False)
+            else:
+                conf.append("-DCMAKE_EXE_LINKER_FLAGS=-no-pie")   # (ggml-hip's objects: the engine's build says the same)
+            if S.ARM and S.arm_cpu_arch():
+                conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+        else:
+            conf += ["-DSAGUARO_VISION_CUDA=ON", "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(str(x) for x in archs),
+                     f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
+                     *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
+                     *host_compiler_defs(meta.get("host_compiler"))]
+            if WIN and (clang_cl := find_clang_cl()) is not None:
+                # (the engine's compiler on Windows: the reader's C++ goes to clang-cl too - as the other readers'
+                #  do; without clang-cl the line is as before and cl takes it)
+                conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
+            if S.ARM and S.arm_cpu_arch():
+                conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
+        jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
+        say("  Compiling Glimmer's picture reader (llama.cpp's image library with " +
+            ("HIP" if hip else "CUDA") + " kernels: a few minutes, once) ...")
+        if cmake_steps(conf, [cmake, "--build", str(GLIMMER_VBUILD), "--target", "glimmer-vision", "-j", str(jobs)],
+                       env, "build-vision-glimmer.bat", vcvars=vcvars,
+                       nvcc=None if hip else meta.get("nvcc") or pc["nvcc"]):
+            finish_reader_migration(GLIMMER_VBUILD, aside, False)
+            return False
+    except BaseException:
+        finish_reader_migration(GLIMMER_VBUILD, aside, False)   # (a fail() between the move and the ending: the folder from before goes back)
+        raise
+    finish_reader_migration(GLIMMER_VBUILD, aside, True)
+    vexe = glimmer_vision_exe()
+    if bindir is not None and vexe.exists():
+        copy_hip_dlls(bindir, vexe.parent)
+    GLIMMER_VSTAMP.write_text(json.dumps({"src": src, "archs": archs, "llama": str(llama),
+                                          "backend": pc.get("backend"),
+                                          "date": time.strftime("%Y-%m-%d %H:%M")}, indent=1), encoding="utf-8")
+    return vexe.exists()
+
+
+def glimmer_vision_reader(a, pc: dict, meta: dict, llama: Path) -> Path | None:
+    """vision-glimmer, compiled when missing or out of date; None (said why) when it does not compile.
+    Glimmer's tower runs in it (gl-pictures-141 step 1), and the host starts it at the first encode (Q9:
+    nothing resident at load) - a PC without it reads text only until {ME} --setup --rebuild compiles it."""
+    vexe = glimmer_vision_exe()
+    src = S.source_hash(GLIMMER_VISION_SRC)
+    vmeta = read_json(GLIMMER_VSTAMP)
+    if vexe.exists() and not a.rebuild and vision_stamp_current(vmeta, src, meta, pc, qfn=True):
+        return vexe
+    if not compile_vision_glimmer(pc, meta, llama, src):
+        warn("Glimmer's picture reader did not compile (the reason is above): the model reads text only - "
+             f"{ME} --setup --rebuild tries again")
+        return None
+    return vexe
+
+
 def qfn_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, files: list) -> dict | None:
     """Step 7: the config's "vision" entry - the picture reader with the model's mmproj and its first GGUF shard
     (opened for the vocabulary only) - or None (text only, said why).  The entry is the live machine's elastic one:
@@ -12932,6 +13885,20 @@ OS_PREP_NEED_GIB = OP.MIN_PIN_GIB   # (D-020: the OS preparation checks judge th
                                     #  tier stays memlock_tier_warn's, which knows its size)
 
 
+def os_prep_mac_need_gib(family: str | None) -> float:
+    """The model's real need for the Mac's wired-memory verdict (PLAN-glimmer-mac-fixes-143 step 3: the setup's
+    line said "needs 8 GB wired ... iogpu.wired_limit_mb=8192" for Glimmer, which needs about 18): the family's
+    own figure where it has one - Glimmer: the plan's Metal need at the largest context this Mac's working set
+    offers (families/glimmer.py's metal fit, the plan's own figures, one source), rounded up to a tenth of a
+    GiB so the sysctl figure it names covers the need - else the smallest pinned tier every plan must clear
+    (OS_PREP_NEED_GIB)."""
+    if family == "glimmer":
+        from families import glimmer as G
+        ws = 0.85 * mem_gb()[0]            # (the setup's Mac working-set shortcut, metal_gpus)
+        return math.ceil(G.metal_need_gib(G.metal_context(ws), G.METAL_DEFAULT_PARALLEL) * 10) / 10
+    return OS_PREP_NEED_GIB
+
+
 def os_prep_mode(a, prev: dict) -> str:
     """Dedicated or shared for the OS preparation checks (D-020), by the RAM budget's rule (tools/ram_budget.py):
     a config or the command line that picked a RAM budget is the shared mode; nothing picked - a big-RAM box,
@@ -12943,14 +13910,17 @@ def os_prep_mode(a, prev: dict) -> str:
     return "dedicated"
 
 
-def os_prep_check(a, prev: dict) -> None:
+def os_prep_check(a, prev: dict, family: str | None = None) -> None:
     """The OS preparation checks (tools/os_prep.py, D-020 + D-021) for this install: the OS's state read, judged
     against the smallest pinned tier every plan must clear (OS_PREP_NEED_GIB) in the install's mode
     (os_prep_mode), and said with the exact fix - the limits.conf line or the unit drop-in, the lock-pages right,
-    the VS clang component, the wired-memory limit.  Too little room to pin is a warning in either mode (D-041,
+    the VS clang component, the wired-memory limit.  `family`: the family being set up - on a Mac the wired-limit
+    verdict judges the model's real need (os_prep_mac_need_gib), not the floor (PLAN-glimmer-mac-fixes-143 step
+    3).  Too little room to pin is a warning in either mode (D-041,
     which replaced D-020's stop); --check says the same."""
     mode = os_prep_mode(a, prev)
-    status, lines = OP.os_prep_status(mode, need_gib=OS_PREP_NEED_GIB)
+    need = os_prep_mac_need_gib(family) if family and sys.platform == "darwin" else OS_PREP_NEED_GIB
+    status, lines = OP.os_prep_status(mode, need_gib=need)
     if not lines:
         return
     if status == "refuse":   # (D-041: a pin that comes up short is said, never a stop - the engine runs, slower)
@@ -13655,9 +14625,23 @@ def qwen4_about() -> str:
             "AMD on Linux; thinking levels, tool calls and pictures, up to a 1M context. Released: " + (", ".join(rel) if rel else "none yet") + ".")
 
 
+def qwen4_fit_why(m: str, q: str, vram: list, ram: float, backend: str) -> str | None:
+    """Why a quant the setup packs cannot run at all on these cards and this RAM - the flow's own line
+    (Q4F.fit's "why", the same one set_up_qwen4's refusal says) - or None when it runs.  The tree's gate around
+    the quant question: the flow's existing refusal, said where the file is picked (REVIEW-RESULT's decision
+    point A kept - a refusal around the tree, not a re-ask loop)."""
+    f = Q4F.fit(m, q, vram, ram, backend)
+    return None if f["runs"] else f["why"]
+
+
 def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
     """(model key, quant key): --model's, else the config before's, else asked among the released models and their
-    quants (the largest that runs without the SSD the default)."""
+    quants (the largest that runs without the SSD the default).  The quant question is the tree where the tree's
+    catalog covers the model (PLAN item 1: the curated picks, this PC's recommendation first and marked -
+    tree_rec's qwen4 branch reads Q4F.best_quant, this function's own rule, so the mark and the answer are one
+    computation; a quant that does not fit is refused with the flow's own reason, around it); the model question
+    stays flat - the tree is one model's files, and the released models are asked first.  A model the catalog does
+    not cover, or a GGUF of the user's own: the flat menu stands."""
     key = getattr(a, "qwen4_key", None) or Q.qwen4_key(prev or {})
     own = bool(getattr(a, "gguf_dir", None))           # (a GGUF of the user's own: released or not)
     given = getattr(a, "qwen4_quant", None)            # (--qwen4-quant: a key, a type or an alias, q4 / q8)
@@ -13692,6 +14676,22 @@ def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
     e = Q4F.model(m)
     qs = Q4F.offered(m)
     default = Q4F.best_quant(m, vram, ram, backend) or e["default_quant"]
+    # the tree (D-068 / PLAN item 1), where the tree's catalog covers this model: the curated picks, this PC's
+    # recommendation first and marked (tree_rec: Q4F.best_quant over the cards handed here - this function's own
+    # rule, so the mark and the answer are one computation), and under them every file of every quant maker.
+    # A quant that does not fit is a refusal around it (qwen4_fit_why - set_up_qwen4's own words, said where the
+    # file is picked); a catalog file the setup does not yet pack is downloaded with its companions and the setup
+    # ends with the open-item note (tree_route).  A model the catalog does not cover, or a GGUF of the user's
+    # own: the flat menu below stands.
+    model_id = tree_model_id(a, "qwen4")
+    if model_id is not None and not own and (QT.load(model_id) or {}).get("model") == e["name"]:
+        leaf = tree_choose(a, model_id, None,
+                           pc={"gpus": cards, "ram_gb": ram, "backend": backend},
+                           backend=backend, cards=cards,
+                           gate=lambda l: qwen4_fit_why(m, l, vram, ram, backend)
+                           if tree_leaf_is_flow(model_id, l) else None)
+        if leaf is not None:
+            return m, tree_route(a, model_id, leaf)
     rows = [qwen4_quant_row(m, q, vram, ram, backend, q == default) for q in qs]
     return m, qs[choose("Which quant?", [f"{e['name']}'s files (one per card size; the n-gram table stays in RAM):"],
                         rows, qs.index(default), a.yes)]
@@ -15448,7 +16448,23 @@ def choose_ik2_quant(a, prev: dict, cards: list, amd: bool) -> str:
             return Q.IK2_QUANT                         # (a GGUF there: UD-Q4_K_XL, or one of your own)
     keys = [k for k in Q.IK2_QUANTS if ik2_published(k)]
     before = (prev.get("installer") or {}).get("ik2_quant")
-    rec = ik2_recommend(cards, amd)
+    # the tree (D-068 / PLAN item 1): the same tree in the text menu and the TUI - the curated picks, the
+    # recommendation for this PC first and marked (tree_rec: ik2_recommend over the cards handed here, this
+    # function's own rule, so the mark and the files question cannot drift), and under them every file of every
+    # quant maker.  An unpublished Strata pack or UD quant is a refusal around it (the flow's own reason); a
+    # catalog file the setup does not yet pack is downloaded with its companions and the setup ends with the
+    # open-item note (tree_route).  No tree (no catalog): the menu below stands.
+    model_id = tree_model_id(a, "ik2")
+    backend = "hip" if amd else "cuda"
+    leaf = tree_choose(a, model_id, before,
+                       pc={"vram_gb": sum(float(g.get("vram_gb") or 0) for g in cards),
+                           "ram_gb": mem_gb()[0], "backend": backend},
+                       backend=backend, cards=cards,
+                       gate=lambda l: f"{Q.shown('ik2', l)} is not published yet"
+                       if tree_leaf_is_flow(model_id, l) and not ik2_published(l) else None)
+    if leaf is not None:
+        return tree_route(a, model_id, leaf)
+    rec = ik2_recommend(cards, amd)   # (the menu's recommendation - the tree's mark reads the same rule, tree_rec)
     order = sorted(keys, key=lambda k: k != rec)
     default = before if before in order and before != rec and not getattr(a, "yes", False) else order[0]
     vram = max([float(g.get("vram_gb") or 0) for g in cards] or [0.0])
@@ -16055,7 +17071,13 @@ def ik2_metal_exe() -> Path:
 def ik2_metal_current() -> bool:
     """saguaro-ik2-metal built from today's sources (its stamp): a start after an update checks it."""
     exe = ik2_metal_exe()
-    return exe.exists() and read_json(exe.parent / "saguaro-ik2-metal.json") == {"src": S.source_hash(IK2_METAL_SOURCES)}
+    if not exe.exists() or read_json(exe.parent / "saguaro-ik2-metal.json") != {"src": S.source_hash(IK2_METAL_SOURCES)}:
+        return False
+    # (a binary far older than its stamp file was restored beside a newer stamp, not built with it)
+    try:
+        return (exe.parent / "saguaro-ik2-metal.json").stat().st_mtime <= exe.stat().st_mtime + STAMP_BINARY_STALE_S
+    except OSError:
+        return False
 
 
 def ik2_metal_build_step(a) -> Path:
@@ -16734,15 +17756,23 @@ def nemochonk_entry(geometry: str, pack_name: str) -> dict:
         fail(str(e), f"fill {NC.CATALOG.name}'s pins, or set up another model: {ME} --setup")
 
 
-def glimmer_entry(pack_name: str) -> dict:
+def glimmer_entry(pack_name: str, metal: bool = False) -> dict:
     """A pack as offer_download reads it (tools/glimmer/setup.py entry()): the model file + the DFlash-2 drafter,
     every file pinned by revision and sha256 - no mmproj (the model host serves no pictures in this release, text
-    only).  The gate holds a pack whose pins are not filled - the refusal names what to fill, from where (Q5)."""
+    only).  The gate holds a pack whose pins are not filled - the refusal names what to fill, from where (Q5).
+    `metal`: a Mac - the pack's mmproj is left out of the offer (PLAN-glimmer-mac-fixes-143 step 2: pictures are
+    refused on the Mac, so the setup downloads no picture file there), and download_gb is what the Mac fetches."""
     from tools.glimmer import setup as GL
     try:
-        return GL.entry(pack_name)
+        m = GL.entry(pack_name)
     except ValueError as e:
         fail(str(e), f"fill {GL.CATALOG.name}'s pins, or set up another model: {ME} --setup")
+    if metal:
+        for n in [e["name"] for e in GL.pack_files(pack_name) if e["role"] == "mmproj"]:
+            for d in (m["files"], m["sha256"], m["sources"], m["source_folders"]):
+                d.pop(n, None)
+        m["download_gb"] = sum(m["files"].values()) / 1e9
+    return m
 
 
 def choose_nemochonk_geometry(a, prev: dict) -> str:
@@ -16787,6 +17817,11 @@ def menu_budget_bytes(pc: dict | None) -> float | None:
     SSD, slowly, but it runs."""
     if not pc:
         return None
+    if pc.get("backend") == "metal":
+        # (unified memory: the GPU's vram_gb is a share of the RAM, not in addition to it - counting both
+        #  would double-count the GPU's share and call a pack that does not fit "fits this PC")
+        return (float(pc["gpus"][0]["vram_gb"]) if pc.get("gpus") and pc["gpus"][0].get("vram_gb")
+                else mem_gb()[0]) * (1 << 30)
     vram_gib = sum(float(g.get("vram_gb") or 0.0) for g in pc.get("gpus") or [])
     return (vram_gib + mem_gb()[0]) * (1 << 30)
 
@@ -16824,12 +17859,25 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
     hidden by a host class; the first screen's picks first and the rest under \"more published files\".  Each entry
     shows its main file's size with the MTP head's beside it and whether it fits this PC (menu_budget_bytes: too
     big = a warning and a confirm, never refused - it reads from the SSD, slowly).  The setup before's pack is kept
-    when it is still offered."""
+    when it is still offered.  \"all files\" opens the tree (REVIEW-RESULT F1 / manager decision 3: the tree goes
+    under the packs as \"all files\") where the tree's catalog covers this geometry - the geometry is the question
+    before this one (choose_nemochonk_geometry), and the tree's catalog is Nano's, so Flash keeps the flat menu
+    (its files are pinned and return as published); a pack the tree offers goes through this menu's own size
+    warning and confirm, a catalog file the setup does not pack is taken with its companions and the setup ends
+    with the open-item note (tree_route)."""
     from tools.nemochonk import setup as NC
     offered = [p for p in NC.packs(geometry) if not NC.unpinned(NC.pack_files(geometry, p))]
     if not offered:
         fail(f"NemoChonk {geometry}'s packs are not pinned yet - {NC.CATALOG.name}'s gate holds them",
              f"fill {NC.CATALOG.name}'s pins from the repos' trees, or set up another model: {ME} --setup")
+    pre = getattr(a, "_tree_pack", None)               # (--quant named one of the tree's packs: take it, no menu)
+    if pre and pre in offered:
+        return pre
+    model_id = tree_model_id(a, "nemochonk")
+    # (the tree's catalog is Nano's - its files' names carry the geometry; a geometry the catalog does not cover
+    #  keeps the flat menu, so a future Flash release never shows Nano's files under it)
+    covers = (model_id is not None
+              and (QT.load(model_id) or {}).get("model", "").startswith(NC.model(geometry)["name"]))
     first = [p for p in NC.first_screen(geometry) if p in offered] or offered[:3]
     budget = menu_budget_bytes(pc)
     before = (prev.get("installer") or {}).get("quant")
@@ -16840,6 +17888,10 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
         options, keys, default = _menu_screen(screen, more, budget, before, shown, blurb,
                                               lambda p: NC.main_gb(geometry, p),
                                               lambda p: NC.drafter_gb(geometry, p), "MTP head")
+        if covers:
+            options.append(("all files", None,
+                            "every file of every quant maker - the setup's recommendation for this PC first"))
+            keys.append("all files")
         pick = keys[choose(f"Which NemoChonk {NC.model(geometry)['name']} pack?",
                            ["The published GGUFs the setup offers (each pinned by revision and sha256); sizes are "
                             "the main file, the MTP head's beside it:"],
@@ -16847,6 +17899,18 @@ def choose_nemochonk_pack(a, prev: dict, geometry: str, pc: dict | None = None) 
         if pick == "more":
             screen, more = more, []                            # the rest become the screen (the menu's last entry)
             continue
+        if pick == "all files":
+            leaf = tree_choose(a, model_id, before, pc=pc,
+                               backend=(pc or {}).get("backend"), cards=(pc or {}).get("gpus"),
+                               gate=lambda l: None
+                               if not tree_leaf_is_flow(model_id, l) or l in offered
+                               else f"{l} is not a pinned pack of NemoChonk {NC.model(geometry)['name']}")
+            if leaf is None:
+                continue                                        # (backed out of the tree: the pack menu again)
+            if not tree_leaf_is_flow(model_id, leaf):
+                tree_route(a, model_id, leaf)                   # (a catalog file: taken with its companions, the
+                continue                                        #  open-item note said, the setup ends - inside)
+            pick = leaf                                         # (a pack: this menu's own size warning + confirm)
         if budget is not None and NC.main_gb(geometry, pick) * 1e9 > budget:
             warn(f"{shown[pick]} ({NC.main_gb(geometry, pick):.0f} GB) is bigger than this PC's memory "
                  f"({budget / (1 << 30):.0f} GB of VRAM + RAM): the model reads from the SSD on every token - "
@@ -16862,12 +17926,20 @@ def choose_glimmer_pack(a, prev: dict, pc: dict | None = None) -> str:
     nothing hidden by a host class; the first screen's Meta INT4 Q4_K (the default), unsloth's UD-Q5_K_M and
     ggml-org's Q8_0 first, the rest under \"more published files\".  Each entry shows its main file's size with
     the DFlash-2 drafter's beside it and whether it fits this PC (too big = a warning and a confirm, never
-    refused).  The setup before's pack is kept when it is still offered."""
+    refused).  The setup before's pack is kept when it is still offered.  \"all files\" opens the tree (REVIEW-
+    RESULT F1 / manager decision 3: the tree goes under the packs as \"all files\") - every file of every quant
+    maker, this PC's recommendation first and marked (the setup's default, Meta's trained INT4 Q4_K); a pack the
+    tree offers goes through this menu's own size warning and confirm, a catalog file the setup does not pack is
+    taken with its companions and the setup ends with the open-item note (tree_route)."""
     from tools.glimmer import setup as GL
     offered = [p for p in GL.packs() if not GL.unpinned(GL.pack_files(p))]
     if not offered:
         fail(f"Muse Glimmer's packs are not pinned yet - {GL.CATALOG.name}'s gate holds them",
              f"fill {GL.CATALOG.name}'s pins from the repos' trees, or set up another model: {ME} --setup")
+    pre = getattr(a, "_tree_pack", None)               # (--quant named one of the tree's packs: take it, no menu)
+    if pre and pre in offered:
+        return pre
+    model_id = tree_model_id(a, "glimmer")
     first = [p for p in GL.first_screen() if p in offered] or offered[:3]
     budget = menu_budget_bytes(pc)
     before = (prev.get("installer") or {}).get("quant")
@@ -16877,6 +17949,10 @@ def choose_glimmer_pack(a, prev: dict, pc: dict | None = None) -> str:
     while True:
         options, keys, default = _menu_screen(screen, more, budget, before, shown, blurb,
                                               GL.main_gb, GL.drafter_gb, "DFlash-2 drafter")
+        if model_id is not None and QT.load(model_id) is not None:
+            options.append(("all files", None,
+                            "every file of every quant maker - the setup's recommendation for this PC first"))
+            keys.append("all files")
         pick = keys[choose(f"Which {GLIMMER} pack?",
                            ["The published GGUFs the setup offers (each pinned by revision and sha256); sizes are "
                             "the main file, the DFlash-2 drafter's beside it:"],
@@ -16884,10 +17960,23 @@ def choose_glimmer_pack(a, prev: dict, pc: dict | None = None) -> str:
         if pick == "more":
             screen, more = more, []                            # the rest become the screen (the menu's last entry)
             continue
+        if pick == "all files":
+            leaf = tree_choose(a, model_id, before, pc=pc,
+                               backend=(pc or {}).get("backend"), cards=(pc or {}).get("gpus"),
+                               gate=lambda l: None
+                               if not tree_leaf_is_flow(model_id, l) or l in offered
+                               else f"{l} is not pinned yet - {GL.CATALOG.name}'s gate holds it")
+            if leaf is None:
+                continue                                        # (backed out of the tree: the pack menu again)
+            if not tree_leaf_is_flow(model_id, leaf):
+                tree_route(a, model_id, leaf)                   # (a catalog file: taken with its companions, the
+                continue                                        #  open-item note said, the setup ends - inside)
+            pick = leaf                                         # (a pack: this menu's own size warning + confirm)
         if budget is not None and GL.main_gb(pick) * 1e9 > budget:
-            warn(f"{shown[pick]} ({GL.main_gb(pick):.0f} GB) is bigger than this PC's memory "
-                 f"({budget / (1 << 30):.0f} GB of VRAM + RAM): the model reads from the SSD on every token - "
-                 "slower, but it runs")
+            where = (f"({budget / (1 << 30):.0f} GB of Metal's working set)" if pc and pc.get("backend") == "metal"
+                     else f"({budget / (1 << 30):.0f} GB of VRAM + RAM)")
+            warn(f"{shown[pick]} ({GL.main_gb(pick):.0f} GB) is bigger than this PC's memory {where}: "
+                 "the model reads from the SSD on every token - slower, but it runs")
             if not (a.yes or ask("Install it anyway? (y/n)", ["y", "n"], "n", a.yes) == "y"):
                 continue                                        # back to the menu (never refused, PLAN-nc-gl-quant-menu)
         return pick
@@ -16957,15 +18046,18 @@ def nemochonk_model_step(a, d: Path, geometry: str, pack_name: str) -> dict | No
             "mmproj": by.get(mmproj), "mtp": by.get(mtp)}
 
 
-def glimmer_model_step(a, d: Path, pack_name: str) -> dict | None:
-    """The pack's files in d - {"model", "drafter"} as paths - or None when nothing was downloaded.  No mmproj: the
-    model host serves no pictures in this release, text only (PLAN-nc-gl-quant-menu.md).  The files are offered
-    through the catalog's gate (pinned, resumable), each checked against its published sha256 (once, then
-    remembered); the notice's two lines show at the download (Q16: the Usage Policy applies, not for users under
-    18) and the repo's LICENSE (Apache-2.0) and USAGE_POLICY.md install next to the model (glimmer_license_step)."""
+def glimmer_model_step(a, d: Path, pack_name: str, metal: bool = False) -> dict | None:
+    """The pack's files in d - {"model", "drafter", "mmproj"} as paths (the mmproj: the default pack's -
+    gl-pictures-141 step 4; the other packs carry none) - or None when nothing was downloaded.  `metal`: a Mac -
+    the mmproj is not offered and not downloaded (PLAN-glimmer-mac-fixes-143 step 2: pictures are refused there),
+    so the entry's mmproj comes back None.  The files are
+    offered through the catalog's gate (pinned, resumable), each checked against its published sha256 (once,
+    then remembered); the notice's two lines show at the download (Q16: the Usage Policy applies, not for users
+    under 18) and the repo's LICENSE (Apache-2.0) and USAGE_POLICY.md install next to the model
+    (glimmer_license_step)."""
     from tools.glimmer import setup as GL
     step(5, f"the model ({GLIMMER})")
-    m = glimmer_entry(pack_name)
+    m = glimmer_entry(pack_name, metal)
     files = [d / n for n in m["files"]]
     for line in GL.notice().splitlines():
         say("  " + line)
@@ -16984,7 +18076,8 @@ def glimmer_model_step(a, d: Path, pack_name: str) -> dict | None:
     entries = GL.pack_files(pack_name)
     model = next(e["name"] for e in entries if e["role"] == "model")
     drafter = next((e["name"] for e in entries if e["role"] == "drafter"), None)
-    return {"model": by[model], "drafter": by.get(drafter)}
+    mmproj = next((e["name"] for e in entries if e["role"] == "mmproj"), None)
+    return {"model": by[model], "drafter": by.get(drafter), "mmproj": by.get(mmproj)}
 
 
 def glimmer_license_step(a, d: Path) -> list:
@@ -17038,7 +18131,7 @@ def write_config_nemochonk(a, pc: dict, meta: dict, d: Path, geometry: str, pack
                          {"model": files["model"].name,
                           **({"mmproj": files["mmproj"].name} if files.get("mmproj") else {}),
                           **({"mtp": files["mtp"].name} if files.get("mtp") else {})},
-                         devices=devices, parallel=par, max_context=ctx)
+                         devices=list(range(len(devices))), parallel=par, max_context=ctx)
     cfg.update({"cwd": str(ROOT), "gpu": devices, "port": port,
                 "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or []})
     if pc.get("backend") == "hip":
@@ -17069,11 +18162,12 @@ def write_config_nemochonk(a, pc: dict, meta: dict, d: Path, geometry: str, pack
 
 
 def write_config_glimmer(a, pc: dict, meta: dict, d: Path, pack_name: str, files: dict, ctx: int, par: int,
-                         models: Path, prev: dict | None = None) -> Path:
+                         models: Path, prev: dict | None = None, vision_exe: str | None = None) -> Path:
     """saguaro-muse-glimmer-1.5-30b.json and its start script: the config the model host serves Muse Glimmer from
     (tools/glimmer/setup.py host_config() - the pack's model file as the trunk, its DFlash-2 drafter as the second
     file, the tokenizer and chat template read from the GGUF, the cards, the context, the conversations at once;
-    no mmproj - the model host serves no pictures in this release, text only) with the setup's envelope around it
+    the mmproj and the picture reader when the pack carries them - gl-pictures-141 step 4: the host's --mmproj +
+    --vision-exe, the model reads pictures and video; absent: text only) with the setup's envelope around it
     (the installer record, the port, the log, the kept keys).  A setup again keeps the config before's env, where
     the server listens and its key."""
     from tools.glimmer import setup as GL
@@ -17083,13 +18177,15 @@ def write_config_glimmer(a, pc: dict, meta: dict, d: Path, pack_name: str, files
     old = read_json(cfg_path) if cfg_path.exists() else {}
     old = old or (prev if setup_family(prev or {}) == "glimmer" else {}) or {}
     devices = [int(g["index"]) for g in pc["gpus"]]
-    cfg = GL.host_config(d, MODEL_HOST_EXE, devices=devices, parallel=par, max_context=ctx,
+    cfg = GL.host_config(d, MODEL_HOST_EXE, devices=list(range(len(devices))), parallel=par, max_context=ctx,
                          files={"model": files["model"].name,
-                                **({"drafter": files["drafter"].name} if files.get("drafter") else {})})
+                                **({"drafter": files["drafter"].name} if files.get("drafter") else {}),
+                                **({"mmproj": files["mmproj"].name} if files.get("mmproj") else {})},
+                         vision_exe=vision_exe)
     cfg.update({"cwd": str(ROOT), "gpu": devices, "port": port,
                 "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or []})
-    if pc.get("backend") == "hip":
-        cfg["backend"] = "hip"
+    if pc.get("backend") in ("hip", "metal"):
+        cfg["backend"] = pc["backend"]
     sampling, effort = Q.model_defaults(cfg)
     cfg.update({"sampling": sampling, "reasoning_effort": effort})
     kept = []
@@ -17172,13 +18268,16 @@ def set_up_nemochonk(a, prev: dict) -> Path | None:
 
 def set_up_glimmer(a, prev: dict) -> Path | None:
     """Muse Glimmer 1.5 30B's steps 1-8: the PC (NVIDIA from Pascal 6.1 on - the Tesla P40 on its FP32 / DP4A
-    kernels - or AMD; the Mac's Metal kernels are planned inside metal-unify, so the model question marks the Mac
-    off for now), the pack from the 12-22 menu (the catalog's, gated; the same menu on every PC - the first screen's
-    Meta INT4 Q4_K (the default), unsloth's UD-Q5_K_M and ggml-org's Q8_0, the rest under \"more published files\"),
-    the context (up to the trained 1,048,576), the engine (build/saguaro-model, the model host), the pack's files
-    (pinned, resumable, sha256-checked; the notice's two lines at the download, LICENSE + USAGE_POLICY.md next to
-    the model - Q16), the config the host serves (tools/glimmer/setup.py host_config()) and the host's --plan over
-    it.  An extra model (Q17): nothing here is a PC's, agent's or Hermes default."""
+    kernels - AMD, or a Mac on Metal: the model host's MAYA_KERNELS_METAL build in build-metal), the pack from the
+    12-22 menu (the catalog's, gated; the same menu on every PC - the first screen's Meta INT4 Q4_K (the default),
+    unsloth's UD-Q5_K_M and ggml-org's Q8_0, the rest under \"more published files\"), the context (up to the
+    trained 1,048,576; on a Mac the contexts whose filled K/V fits the GPU's working set), the engine
+    (build/saguaro-model, the model host; on a Mac the Metal build) and the picture reader (build-vision-glimmer,
+    the program the tower runs in - gl-pictures-141 step 4; no Metal reader, so a Mac reads text only), the pack's
+    files (pinned, resumable, sha256-checked; the notice's two lines at the download, LICENSE + USAGE_POLICY.md
+    next to the model - Q16), the config the host serves (tools/glimmer/setup.py host_config()) and the host's
+    --plan over it.  An extra model (Q17): nothing here is a PC's, agent's or Hermes default; Qwen4 stays the
+    Mac's default."""
     from tools.glimmer import setup as GL
     if setup_family(prev or {}) != "glimmer":
         prev = {}
@@ -17186,17 +18285,46 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     prev_ctx = int(prev["max_context"]) if prev.get("max_context") else None
 
     pc = check_pc(a, "glimmer")                          # 1
+    metal = pc.get("backend") == "metal"
     pack_name = choose_glimmer_pack(a, prev, pc)
     models_root = models_folder(a, inst)
     d = glimmer_dir(a, models_root, prev, pack_name)
     step(2, "your choices")                              # 2
-    m = glimmer_entry(pack_name)
+    m = glimmer_entry(pack_name, metal)
+    has_mm = any(e["role"] == "mmproj" for e in GL.pack_files(pack_name))
     ok(f"model: {GLIMMER} ({m['download_gb']:.0f} GB) - {GL.pack(pack_name).get('shown') or pack_name}, the "
-       f"published GGUF as offered with its DFlash-2 drafter ({m['license']}: LICENSE + USAGE_POLICY.md next to "
-       "the model)")
-    ctx = choose_context(a, prev_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
-    ok(f"context: {ctx} tokens" + (" (recommended)" if ctx == GLIMMER_DEFAULT_CONTEXT else ""))
-    par = int(getattr(a, "parallel", None) or prev.get("parallel") or 2)
+       f"published GGUF as offered with its DFlash-2 drafter"
+       + (" and its mmproj - pictures and video" if has_mm and not metal
+          else " - the mmproj is not downloaded here: the Mac reads text only for now" if has_mm and metal else "")
+       + f" ({m['license']}: LICENSE + USAGE_POLICY.md next to the model)")
+    if metal:
+        from families import glimmer as GLIMMERF
+        ws = float(pc["gpus"][0]["vram_gb"])
+        # (one conversation at a time on a Mac - the measured setup; a --parallel or a previous non-Mac
+        #  config's parallel does not carry over)
+        requested_par = getattr(a, "parallel", None) or prev.get("parallel")
+        par = GLIMMERF.METAL_DEFAULT_PARALLEL
+        if requested_par and int(requested_par) != par:
+            warn(f"--parallel {requested_par} does not apply on a Mac: one conversation at a time "
+                 f"({GLIMMERF.METAL_DEFAULT_PARALLEL})")
+        contexts = GLIMMERF.metal_contexts(ws, par, pack_name)
+        rec = GLIMMERF.metal_context(ws, par, pack_name)
+        ctx = choose_context(a, prev_ctx, contexts, rec, cap_to_contexts=True,
+                             intro=GLIMMER_CONTEXT_INTRO)
+        fit = GLIMMERF.metal_fit(ws, ctx, par, pack_name)
+        ok(f"On a Mac with 32 GB (M2 Max measured): INT4 Q4_K with its drafter used "
+           f"about {GLIMMERF.METAL_MEASURED_USED_GIB} GiB of the Mac's memory, also with the 256K chat full, "
+           "writing code at 44 and prose at 19 tokens/s on 500-660-token prompts (54 on one short code "
+           "answer) and reading prompts at 109-112 tokens/s.")
+        if not fit["runs"]:                            # (less GPU memory than the measured need: warn and ask,
+            warn(fit["why"] + " - it may be slower, or fail to load, but it is not refused")   # never a refusal)
+            if ask("Install it anyway? (y/n)", ["y", "n"], "n", a.yes) != "y":
+                return None
+    else:
+        ctx = choose_context(a, prev_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT,
+                             intro=GLIMMER_CONTEXT_INTRO)
+        par = int(getattr(a, "parallel", None) or prev.get("parallel") or 2)
+    ok(f"context: {ctx} tokens" + (" (recommended)" if ctx == (rec if metal else GLIMMER_DEFAULT_CONTEXT) else ""))
     ok(f"answers at once: {par}")
     ok(f"model folder: {d}")
 
@@ -17205,21 +18333,39 @@ def set_up_glimmer(a, prev: dict) -> Path | None:
     if not MODEL_HOST_EXE.exists():
         fail(f"the engine was not built ({MODEL_HOST_EXE})",
              f"the reason is in the build's messages above ({MODEL_HOST_TARGET} needs a Pascal 6.1 "
-             "(Tesla P40 / GTX 10) or newer card, or an AMD RDNA 3 / 4 GPU on Linux)")
+             "(Tesla P40 / GTX 10) or newer card, or an AMD RDNA 3 / 4 GPU on Linux, or a Mac)")
+    # (gl-pictures-141 step 4: the picture reader - the tower runs in it (Q9: it starts at the first encode,
+    #  nothing is resident at load); None: the model reads text only, said why.  No Metal reader: a Mac reads
+    #  text only, and the config names neither the mmproj nor a reader.)
+    reader = None if metal else glimmer_vision_reader(a, pc, meta, llama)
+    if metal:
+        ok("pictures: not on the Mac yet")
 
-    got = glimmer_model_step(a, d, pack_name)            # 5
+    got = glimmer_model_step(a, d, pack_name, metal)     # 5
     if got is None:
         return None
-    cfg_path = write_config_glimmer(a, pc, meta, d, pack_name, got, ctx, par, models_root, prev)
+    vision_exe = str(reader) if reader else None
+    cfg_path = write_config_glimmer(a, pc, meta, d, pack_name, got, ctx, par, models_root, prev,
+                                    vision_exe=vision_exe)
     # CTX-3's setup half (P3 item 1): the host's --plan over the config just written.  The host answers the
     # check's verdict format (PLAN-model-host-plan-141: --plan --settings-file <config> --json, the p3-plan-at-load
     # format); an engine that cannot answer - a build from before it - is one plain line and the setup goes on.
     def gl_reask(was_ctx, was_par):
-        new_ctx = choose_context(a, was_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT)
+        if metal:
+            from families import glimmer as GLIMMERF
+            ws = float(pc["gpus"][0]["vram_gb"])
+            new_ctx = choose_context(a, was_ctx,
+                                     GLIMMERF.metal_contexts(ws, GLIMMERF.METAL_DEFAULT_PARALLEL, pack_name),
+                                     GLIMMERF.metal_context(ws, GLIMMERF.METAL_DEFAULT_PARALLEL, pack_name),
+                                     cap_to_contexts=True, intro=GLIMMER_CONTEXT_INTRO)
+            return new_ctx, GLIMMERF.METAL_DEFAULT_PARALLEL
+        new_ctx = choose_context(a, was_ctx, GLIMMER_CONTEXTS, GLIMMER_DEFAULT_CONTEXT,
+                                 intro=GLIMMER_CONTEXT_INTRO)
         return new_ctx, was_par
 
     def gl_rewrite(par, ctx):
-        return write_config_glimmer(a, pc, meta, d, pack_name, got, ctx, par, models_root, prev)
+        return write_config_glimmer(a, pc, meta, d, pack_name, got, ctx, par, models_root, prev,
+                                    vision_exe=vision_exe)
 
     return setup_plan_check(a, cfg_path, MODEL_HOST_EXE, GLIMMER_SHOWN, gl_reask, gl_rewrite)
 
@@ -17602,6 +18748,13 @@ def main() -> int:
                          "--model-dir with a GGUF of your own; on AMD under Linux, one RDNA 3 / 3.5 / 4 GPU),"
                          " or a GLM-5.3-Flash "
                          "download by its name (" + ", ".join(MODELS) + "; every name used before still works)")
+    ap.add_argument("--quant", metavar="QUANT",
+                    help="any file of the model's tree by name (D-068): a quant's name (UD-Q4_K_XL, IQ3_S, Q8_0 ...), "
+                         "a maker's file (unsloth:UD-Q4_K_XL, ISTA-DASLab:IQ2_XXS), the setup's own quant "
+                         "(maya-s, gguf-q8, ud-iq3_xxs ...), or a leaf the tree shows.  With --model (or a family's "
+                         "--model), the setup takes that file without asking; --yes takes the recommendation.  The "
+                         "tree - the curated picks, the recommendation for this PC, and every file of every quant "
+                         "maker - is what --setup offers; this names one of its leaves directly.")
     ap.add_argument("--model-dir", help=f"use the files you already have of {DS4}, MiniMax, {ERNIE} or "
                                         f"{IK2_SHOWN}: their folder (a GGUF's shards, or the EXL3 quant's files and "
                                         "the Engram shards 47 / 48 of DeepSeek's repo; Inkling: its GGUF - unsloth's "
@@ -17839,6 +18992,11 @@ def main() -> int:
     why = model_option(a)
     if why:
         ap.error(why)
+    why = quant_option(a)
+    if why:
+        ap.error(why)
+    if getattr(a, "_tree_leaf", None):                 # (--quant named a published file the setup does not yet pack)
+        return tree_leaf_setup(a)
     if a.vram_reserve_mib is not None and a.vram_reserve_mib < 0:
         ap.error("--vram-reserve-mib takes a number of MiB, 0 or more, e.g. --vram-reserve-mib 2048")
     a.config_paths = [CN.resolve(p) for p in (a.config or [])]   # (--config repeated; the old name after the
@@ -17934,7 +19092,7 @@ def main() -> int:
         why = settings_refusal(pick, a)              # (also before --calibrate / --speed-calibration load the model)
         if why:
             return settings_refused(pick, why)
-        check_parallel(a, config_family(read_json(pick)))
+        check_parallel(a, config_family(read_json(pick)), read_json(pick))
         if a.mmap_experts:   # (#422: given on a start too - written into a DeepSeek config, which keeps it)
             cfg = read_json(pick)
             if config_family(cfg) != "deepseek":
@@ -17945,8 +19103,8 @@ def main() -> int:
                 ok(f"{pick.name}: --mmap-experts {a.mmap_experts}")
         if a.vram_reserve_mib is not None:   # (#1026: given on a start too - written into the config, which keeps it)
             cfg = read_json(pick)
-            put = set_vram_reserve(cfg.setdefault("args", []), config_family(cfg), a.vram_reserve_mib,
-                                   cfg.get("backend"))
+            put = None if Q.is_model_host(cfg) else \
+                set_vram_reserve(cfg.setdefault("args", []), config_family(cfg), a.vram_reserve_mib, cfg.get("backend"))
             if put is None:
                 warn("--vram-reserve-mib: this model's engine has no VRAM reserve setting - the start keeps the config "
                      "as it is")
@@ -18049,7 +19207,7 @@ def main() -> int:
             say(f"{ERNIE} {ERNIE_QUANTS[quant]} - about {ERNIE_MEMORY_GB[quant]:.0f} GB of VRAM + RAM hold it "
                 f"(this PC: {have:.0f} GB); a {rec} token context (its largest is 128K for now), the experts that do "
                 "not fit in VRAM read from RAM and the SSD (more RAM is faster)")
-        os_prep_check(a, setup_prev_for(a, fam, prev))   # (D-020: the OS preparation verdicts --check
+        os_prep_check(a, setup_prev_for(a, fam, prev), fam)   # (D-020: the OS preparation verdicts --check
                                                   #  reports too - the fix is said, the run goes on, nothing is
                                                   #  changed; the mode reads the checked family's own config)
         if fam == "glm" and a.backend != "metal":

@@ -58,11 +58,33 @@ def section(info) -> dict | None:
     return parse_report(info.get("mem"))
 
 
-def prom_rows(table: dict | None) -> list[tuple[str, int]]:
+def prom_rows(table: dict | None, copy=None) -> list[tuple[str, int]]:
     """One (sample line, bytes) per owner per device for /metrics/prometheus: saguaro_mem_bytes{device,owner} -
-    the plan's name for ARCH 13's saguaro_mem_bytes{dev,node,owner} (the node label comes with the host reports)."""
-    return [(f'saguaro_mem_bytes{{device="{dev}",owner="{owner}"}}', n)
+    the plan's name for ARCH 13's saguaro_mem_bytes{dev,node,owner} (the node label comes with the host reports).
+    With `copy` (a "copies" server's copy number) the sample carries a copy label beside it; the unlabelled
+    series stays the total over all copies."""
+    labels = (f'copy="{copy}",' if copy is not None else "")
+    return [(f'saguaro_mem_bytes{{{labels}device="{dev}",owner="{owner}"}}', n)
             for dev, owners in (table or {}).items() for owner, n in owners.items()]
+
+
+def sum_tables(tables) -> dict:
+    """The sum of several copies' ledger tables, per device per owner, in first-seen order - the total a
+    "copies" server reports where one engine's table used to stand.  Empty tables contribute nothing."""
+    out: dict[str, dict[str, int]] = {}
+    for table in tables:
+        for dev, owners in (table or {}).items():
+            per = out.setdefault(dev, {})
+            for owner, n in owners.items():
+                per[owner] = per.get(owner, 0) + n
+    return out
+
+
+def format_report(table: dict | None) -> str:
+    """A ledger table as one INFO mem= value (owner@device:bytes, comma-joined, in table order) - the form
+    HostCopies.info carries a summed table in, so every reader of engine.info sees the total as it saw one
+    engine's report.  "" for no table."""
+    return ",".join(f"{owner}@{dev}:{n}" for dev, owners in (table or {}).items() for owner, n in owners.items())
 
 
 def load_table_lines(table: dict | None) -> list[str]:

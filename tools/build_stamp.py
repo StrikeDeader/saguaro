@@ -46,16 +46,19 @@ STAMP_LEN = 32                                    # hex characters kept (128 bit
 # its own, plus the top CMakeLists.txt and cmake/ that build it as their add_subdirectory sub-build since P1.3
 # (a change there changes how it is built).  A part a tree does not have is skipped (ENGINE_SOURCES' rule, per target).
 TOP_ENGINE_TREE = ("CMakeLists.txt", "cmake", "src", "include", "runtime", "third_party/ggml")
+# the engines moved onto the model host (the root CMakeLists' SAGUARO_HOST_FAMILIES, app/model_host/families.hpp)
+HOST_FAMILIES = ("ik2", "ling", "ds4", "mm3", "glm", "hy4")
 ENGINE_STAMP_INPUTS = {
-    "maya": TOP_ENGINE_TREE + ("models/glm",),        # (their families' Model + registration compile into the engine)
-    "maya-ds4": TOP_ENGINE_TREE + ("models/ds4",),
+    "maya": TOP_ENGINE_TREE,
+    "maya-ds4": TOP_ENGINE_TREE + ("models/ds4",),    # (its family's Model + registration compile into the engine)
     "maya-mm3": TOP_ENGINE_TREE,
     "maya-hy4": TOP_ENGINE_TREE,
     "maya-metal": TOP_ENGINE_TREE,
     "saguaro-ik2": TOP_ENGINE_TREE,
     "saguaro-ling": TOP_ENGINE_TREE,
-    "saguaro-model": TOP_ENGINE_TREE + ("app", "models/nemochonk", "models/glimmer", "models/qfn"),   # (the model host: NemoChonk, Glimmer, the QFN seat)
-    "saguaro-qfn": ("CMakeLists.txt", "cmake", "src", "include", "runtime",
+    "saguaro-model": TOP_ENGINE_TREE + ("app", "models/nemochonk", "models/glimmer", "models/qfn", "engines/qfn")   # (the model host: NemoChonk, Glimmer, the QFN engine)
+                     + tuple("models/" + f for f in HOST_FAMILIES),
+    "saguaro-qfn": ("CMakeLists.txt", "cmake", "src", "include", "runtime", "models/qfn",
                     "engines/qfn/CMakeLists.txt", "engines/qfn/cmake",
                     "engines/qfn/src", "engines/qfn/include",
                     "engines/qfn/third_party", "engines/qfn/metal"),
@@ -187,6 +190,8 @@ def verdict(root, target: str | None, built_rec: dict | None) -> tuple:
     if not built_rec or not built_rec.get("stamp"):
         return ("rebuild", None)                    # (no record: the engine cannot be shown to be this tree's)
     expected = compute_stamp(root, target, built_rec.get("options") or {})
+    if built_rec.get("target") and built_rec["target"] != target:
+        return ("rebuild", expected)                # (a record of another target copied here: not this engine's)
     return ("current", expected) if expected == built_rec.get("stamp") else ("rebuild", expected)
 
 

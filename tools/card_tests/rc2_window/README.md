@@ -77,9 +77,9 @@ the step goes on - what is finished is kept in `<out>/shared/` and a restart reu
   and the test pins that the plan's loads are exactly the loads a run starts.
 - **The default arm is measured once per model.** The run's default (the config's own settings) is the arm
   of every switch whose real default IS that setting - **read off the code the table cites**
-  (`default_arm` / `default_value` / `default_evidence` in `switches.json`, checked line by line against
-  the tree by `loads.verify_evidence`; a claim that does not resolve makes the switch unshared and both
-  sides load) - and of every Glimmer arm whose overrides change nothing.  The layout arms never share: they
+  (`default_arm` / `default_value` / `default_evidence` in `switches.json`, checked against
+   the tree by `loads.verify_evidence`; a claim that does not resolve makes the switch unshared and both
+   sides load) - and of every Glimmer arm whose overrides change nothing.  The layout arms never share: they
   alternate over loads of their own.
 - **A second default load at the END of each model's block** measures the box's drift.  A row that claims
   a speedup the movement between its own two default loads could explain ships **"not decided"**, never
@@ -103,9 +103,11 @@ the step goes on - what is finished is kept in `<out>/shared/` and a restart reu
 - `switches.json` - one entry per switch: `model` (nc/gl), `item`, the `off`/`on` arms (`env` and/or `args`
   overrides), `reload` (true: one server per answer - every switch the engines read with `getenv` at load),
   and the default claim: `default_arm` (which arm today's default IS), `default_value` (the value that arm
-  sets) and `default_evidence` (`path:line` in the tree, where the switch's own `getenv` is read).  The
-  claim is what lets a side ride the model's default load; an evidence line that does not name the switch
-  makes the switch load both sides.
+  sets) and `default_evidence` (`path:marker` in the tree - the function that reads the switch's `getenv`,
+  e.g. `models/glimmer/glm_model.cpp:fused_tp_switch`; the env name must appear within 12 lines of any
+  mention of the marker, and a `path:line` cite still resolves for the tables' sake).  The
+  claim is what lets a side ride the model's default load; an evidence cite that does not resolve to the
+  switch makes the switch load both sides.
 - `layouts.json` - one entry per layout arm: `name`, `machine` (quad / pair / single - an arm with no
   `machine` runs on every machine), `model` (nc / gl - which config the arm loads), top-level config `keys`
   (e.g. `"layout": "tp-stages"`, `"devices": [0, 1]`), `env`, `args`, and the `chats` list (the chat counts

@@ -216,7 +216,9 @@ from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
 from serve.update import RESTART_EXIT, Updater, engine_stale_note  # noqa: E402
 import config_names  # noqa: E402  (tools/) the config name family: saguaro-<model>.json, the old maya- one found too
+import config_values as CV  # noqa: E402  (tools/) where a config keeps its context, answers at once, cards and files
 from serve import host_copies  # noqa: E402  (several engines of one model behind this server)
+from serve import qfn_host  # noqa: E402  (a saguaro-qfn config over the model host)
 from serve import model_host  # noqa: E402  (the generic model host's driver, wire 3)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 import settings_schema  # noqa: E402  (tools/) the user-settings schema and the old-form mapping (1.4 P6)
@@ -1345,67 +1347,12 @@ def think_boundary(text: str) -> bool:
     after it."""
     return bool(_THINK_BOUNDARY.search(text))
 
-# ---- log-probabilities (OpenAI's `logprobs` / `top_logprobs`; the DeepSeek and GLM engines' GEN logprobs=<n> and LP lines).
-# The engine reports, for each token it writes, the token's logprob and its row's n most likely, from the model's
-# softmax after the request's penalties, at temperature 1 and before top_k / top_p / min_p (OpenAI's convention: the
-# same numbers whatever the request's temperature).  Only a request that asks gets them; an engine that does not say
-# INFO logprobs=<n> is refused with a 400.
-TOP_LOGPROBS_MAX = 20
-LOGPROB_FLOOR = -9999.0           # OpenAI's logprob for a token the model gives no chance (-inf is no JSON number)
-
-
-def logprobs_of(req: dict | None) -> int | None:
-    """The engine's logprobs=<n> for a request (n alternatives a token, 0..20), None when it does not ask.
-    OpenAI's chat completions: "logprobs": true asks, "top_logprobs" (0..20, 0 when absent) says how many alternatives;
-    top_logprobs without logprobs true, or a value of the wrong type, is a 400 (ValueError) naming the field.  (The
-    Responses API's include / top_logprobs arrive here in this form: serve/responses.py's normalize_request.)"""
-    lp, top = (req or {}).get("logprobs"), (req or {}).get("top_logprobs")
-    if lp is not None and not isinstance(lp, bool):
-        raise ValueError("logprobs: true or false")
-    if isinstance(top, str) and re.fullmatch(r"\s*\d+\s*", top):
-        top = int(top)
-    if top is not None:
-        if isinstance(top, bool) or not isinstance(top, int) or not 0 <= top <= TOP_LOGPROBS_MAX:
-            raise ValueError(f"top_logprobs: an integer from 0 to {TOP_LOGPROBS_MAX}")
-        if lp is not True:
-            raise ValueError("top_logprobs: it needs \"logprobs\": true")
-    return (top or 0) if lp is True else None
-
-
-def logprobs_asked(req: dict | None) -> int | None:
-    """logprobs_of() for a request already checked (Service.check_request): None for one it would refuse."""
-    try:
-        return logprobs_of(req)
-    except ValueError:
-        return None
-
-
-class LpToken(int):
-    """A token id from an engine asked for logprobs: the id itself, as every token goes through the server (the stop
-    ids, the loop guard, fair slices), with its LP line's figures in `lp` - (its logprob, [(id, logprob), ...] its
-    row's most likely, most likely first) - or None when the engine wrote none for it."""
-    lp = None
-
-
-def parse_lp(fields: list[str]):
-    """An LP line's fields after its tag (`LP [<rid>]`): `<id> <logprob> <id>:<logprob> ...` -> (id, logprob,
-    [(id, logprob), ...]); None for a line that does not read (cut short)."""
-    try:
-        top = []
-        for f in fields[2:]:
-            i, _, v = f.partition(":")
-            top.append((int(i), float(v)))
-        return int(fields[0]), float(fields[1]), top
-    except (IndexError, ValueError):
-        return None
-
-
-def lp_attach(tok: LpToken, fields: list[str]) -> LpToken:
-    """The token's LP line (its fields after the tag) into tok.lp, when the line is that token's."""
-    got = parse_lp(fields)
-    if got is not None and got[0] == int(tok):
-        tok.lp = (got[1], got[2])
-    return tok
+# ---- log-probabilities (OpenAI's `logprobs` / `top_logprobs`; the engines' GEN logprobs=<n> and LP lines, and
+# the model host's blp frames).  The definitions live in serve/logprobs.py (host-logprobs-142: the engines'
+# drivers import them from there); re-exported here, as serve/test_logprobs.py and the QFN path's have always
+# imported them from serve.server.
+from serve.logprobs import (LOGPROB_FLOOR, LpToken, TOP_LOGPROBS_MAX,  # noqa: E402
+                            logprobs_asked, logprobs_of, lp_attach, parse_lp)
 
 
 def ik2_decode_stats(line: str) -> dict | None:
@@ -3952,14 +3899,7 @@ trained_context = models.trained_context            # (the context a model was t
 trained_context_ds4 = models.trained_context_ds4
 
 
-def gpu_list(cfg: dict) -> list[int]:
-    """The config's "gpu": one card (2), or several for a layer split ([0, 2] or "0,2"), numbered as nvidia-smi
-    numbers them; [] when it names none."""
-    g = cfg.get("gpu")
-    if g is None or g == "":
-        return []
-    items = g if isinstance(g, (list, tuple)) else str(g).split(",")
-    return [int(str(x).strip()) for x in items if str(x).strip() != ""]
+gpu_list = CV.gpu_list                               # (the config's "gpu" as a list: tools/config_values.py)
 
 
 def engine_args(cfg: dict) -> list[str]:
@@ -4145,6 +4085,9 @@ def child_env(cfg: dict) -> dict:
     if dirs:
         var = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
         env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    if cfg.get("backend") == "hip" and model_host.is_model_host(cfg):   # (#654: folders that are gone crash the HIP runtime)
+        from serve import qfn_engine as QE
+        QE.hip_env_guard(env, cfg)
     return env
 
 
@@ -4630,6 +4573,7 @@ class Service:
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.stop_why = None             # why the server itself ended the engine (EngineStopped): set before it does
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
+        self.picture_keys = {}                         # that file's name -> its pictures' keys, until its request runs
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.response_limits = limits_from_env()
         self.responses = ResponseStore.from_limits(self.response_limits)
@@ -5050,7 +4994,7 @@ class Service:
         top = info.get("logprobs")
         return {"engine": getattr(self, "engine_kind", None) or "maya",
                 "logprobs": top if isinstance(top, int) else 0,
-                "images": self.vision is not None,
+                "images": self.reads_images,
                 "parallel": max(1, int(getattr(self.engine, "multi", 0) or 1)),
                 "max_context": getattr(self.engine, "max_context", None),
                 "repeatable": bool(getattr(self.engine, "repeatable", False))}
@@ -5126,6 +5070,11 @@ class Service:
         cfg = models.read(Path(self.config_path))
         level = turbo_registry.resolve(cfg, ask)
         return None if level is None else turbo_live.normalize_turbo(level)
+
+    @property
+    def reads_images(self) -> bool:
+        """Pictures are read: by the server's own reader, or by the model host's tower."""
+        return self.vision is not None or bool(getattr(self.engine, "images", False))
 
     def turbo_skip_supported(self) -> bool:
         """PLAN-p5: whether this engine applies the skip half of the live Turbo.  The engines do (GLM, DeepSeek,
@@ -5286,14 +5235,15 @@ class Service:
         engine's own environment and folder, as its start gets them - the cards in it are the config's cards."""
         exe, cwd, _log = spawn[0], spawn[2], None
         env = spawn[4] if len(spawn) > 4 else None
-        cfg = self._settings_file_of(spawn)
-        if not cfg:
+        ask = getattr(self.engine, "plan_question", None)   # (the model host plans from its own command line)
+        cfg = None if ask else self._settings_file_of(spawn)
+        if not ask and not cfg:
             return None                      # (the engine's --plan needs the config: exit 2 without it)
         kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
         try:
             # stdin is not the server's: the plan is a one-shot question, and a program that reads its stdin (the
             # test fakes that answer every flag by serving) would sit on it until the timeout
-            r = subprocess.run([str(exe), "--plan", "--settings-file", str(cfg), "--json"], cwd=cwd or None,
+            r = subprocess.run(ask or [str(exe), "--plan", "--settings-file", str(cfg), "--json"], cwd=cwd or None,
                                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
                                timeout=PLAN_NEED_QUERY_S, **kw)
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -5313,7 +5263,8 @@ class Service:
             must = _plan_mib(d.get("must_bytes"))
             if must is None:
                 return None                  # (an engine whose planner has no must_bytes: no wait)
-            out.append({"id": d.get("id"), "must_mib": must, "cap_mib": _plan_mib(d.get("have_bytes"))})
+            out.append({"id": d.get("id"), "must_mib": must, "cap_mib": _plan_mib(d.get("have_bytes")) or None})
+            # (a card so full that the planner could not open it reads 0: its size is the telemetry's to say)
         return out or None
 
     def _plan_card_index(self, dev_id, env):
@@ -5473,19 +5424,30 @@ class Service:
         came more recently) or "nothing"."""
         return self.vision_lifecycle._vision_idle_down(force)
 
-    def _vision_encode_image(self, src):
+    def _vision_encode_image(self, src, up=lambda: None):
         """One picture's encode (P3 item 10, MEM-13): every picture reaches its encoder inside the tower's maximum
         input.  serve/server.py's Vision scales inside its own encode (scale_to_tower, before the cache key); the QFN
         elastic reader scales nothing itself - serve/qfn_engine.py is its source and the server does not hand-edit it -
         so its pictures are scaled here through the same one helper and handed over as bytes (its encode takes bytes),
         with last_picture_wh set so the overrun line names the picture's real size.  Every other family resizes inside
-        its own encode (ds4 / hy4 / mm3's geometry) and carries no budget of its own: it gets the source untouched."""
+        its own encode (ds4 / hy4 / mm3's geometry) and carries no budget of its own: it gets the source untouched.
+        `up` starts an elastic encoder: called only for a picture its cache does not hold (a client sends every
+        picture of the conversation again with each turn)."""
         v = self.vision
-        if isinstance(v, Vision) or getattr(v, "max_pixels", None) is None:
-            return v.encode(src)
-        data, w, h = vision_scale.scale_to_tower(v.normalize(v.load(src)), v.max_pixels)
-        v.last_picture_wh = (w, h) if w else None
-        return v.encode(data)
+        raw = v.load(src) if hasattr(v, "cached") else None
+        if raw is not None:
+            hit = v.cached(raw)
+            if hit is not None:
+                return hit
+            src = raw
+        if not isinstance(v, Vision) and getattr(v, "max_pixels", None) is not None:
+            src, w, h = vision_scale.scale_to_tower(v.normalize(v.load(src) if raw is None else raw), v.max_pixels)
+            v.last_picture_wh = (w, h) if w else None
+        up()
+        item = v.encode(src)
+        if raw is not None:
+            v.known(raw, item)
+        return item
 
     def _vision_vover(self, line: str):
         """One interim `VOVER <mib>` line to the engine (P3 item 10, Q12): the encoder overran its loan by mib, and
@@ -5784,14 +5746,15 @@ class Service:
         return admin.finish_delete(self)             # (serve/admin.py: the delete note the next server reads)
 
     def pull_slot(self):
-        """The model download slot (serve/model_pull.py); SAGUARO_PULL_COMMAND (a JSON list with {model}) replaces the
-        setup's command - a test hook."""
+        """The model download slot (serve/model_pull.py); SAGUARO_PULL_COMMAND (a JSON list with {model} and
+        {quant}) replaces the setup's command - a test hook."""
         if self.puller is None:
-            def command(ident, cfg):
+            def command(ident, cfg, quant=None):
                 hook = os.environ.get("SAGUARO_PULL_COMMAND")
                 if not hook:
-                    return model_pull.setup_command(ident, cfg)
-                return [a.replace("{model}", ident) for a in json.loads(hook)]
+                    return model_pull.setup_command(ident, cfg, quant)
+                return [a.replace("{model}", ident).replace("{quant}", quant or "")
+                        for a in json.loads(hook)]
             self.puller = model_pull.Puller(self.models_root(), command)
         return self.puller
 
@@ -5812,7 +5775,7 @@ class Service:
         return self.delete_model(p.name, True)
 
     def model_listing(self) -> list:
-        return models.listing(self.models_root(), self.config_path)["models"]
+        return models.described(self.models_root(), self.config_path)   # (every request with a model name asks this)
 
     def expires_at(self):
         limit = self.idle_limit()
@@ -6862,6 +6825,7 @@ class Service:
             for name, kind, help_, key in (
                     ("saguaro_copy_up", "gauge", "1 while this copy of the model runs", None),
                     ("saguaro_copy_chats", "gauge", "Requests on this copy", "chats"),
+                    ("saguaro_copy_waiting", "gauge", "Requests waiting for a row on this copy", "waiting"),
                     ("saguaro_copy_unread_tokens", "gauge", "Prompt tokens waiting to be read on this copy", "unread_tokens"),
                     ("saguaro_copy_requests_total", "counter", "Requests this copy was given", "requests"),
                     ("saguaro_copy_chats_moved_in_total", "counter", "Conversations taken over from another copy", "moved_in"),
@@ -6878,6 +6842,11 @@ class Service:
             out += ("# HELP saguaro_mem_bytes Bytes the engine's memory ledger holds for an owner on a device "
                     "(the load line's table, in bytes)\n# TYPE saguaro_mem_bytes gauge\n")
             out += "".join(f"{sample} {value}\n" for sample, value in mem_rows)
+            if hasattr(self.engine, "copies_view"):      # (the unlabelled series above is the sum; each copy by itself)
+                view = self.engine.copies_view()
+                if len(view) > 1:
+                    out += "".join(f"{sample} {value}\n" for r in view
+                                   for sample, value in mem_ledger.prom_rows(r.get("mem"), copy=r["copy"]))
         # p3-force UPDATE 1 (Ken 12-17, D-041; OBS-3): the engine's over-allocation facts - an over-allocated
         # plan or a failed dedicated pin LOADS (the load line says OVER-ALLOCATED: / PIN FAILED: ... running
         # shared) and reports.  saguaro_overallocated 1, one sample per short line under
@@ -6890,15 +6859,28 @@ class Service:
             out += ("# HELP saguaro_overallocated 1 when the load ran an over-allocated plan (the configured "
                     "context does not fit the machine; the load warned with the numbers and went on)\n"
                     "# TYPE saguaro_overallocated gauge\nsaguaro_overallocated 1\n")
+            copy_infos = getattr(self.engine, "copy_infos", None)
+            infos = copy_infos() if callable(copy_infos) else []
+            if len(infos) > 1:                       # (each copy by itself; the unlabelled sample above is any copy)
+                out += "".join(f'saguaro_overallocated{{copy="{k}"}} {int(bool(i.get("over_allocated")))}\n'
+                               for k, i in enumerate(infos))
             out += ("# HELP saguaro_overallocation_shortfall_bytes The over-allocated plan's shortfall per "
                     "line (device, node, host, unified pool), in bytes\n"
                     "# TYPE saguaro_overallocation_shortfall_bytes gauge\n")
-            for k in sorted(einfo):
+            for k in sorted(einfo):                  # (the totals: the shortfalls summed over the copies)
                 if k.startswith("overallocation_short_") and k.endswith("_bytes"):
                     v = einfo[k]
                     if isinstance(v, (int, float)) and not isinstance(v, bool):
                         where = k[len("overallocation_short_"):-len("_bytes")]
                         out += f'saguaro_overallocation_shortfall_bytes{{where="{where}"}} {v}\n'
+            if len(infos) > 1:                       # (each copy's own shortfalls, copy-labelled)
+                for k, i in enumerate(infos):
+                    for key in sorted(i):
+                        if key.startswith("overallocation_short_") and key.endswith("_bytes"):
+                            v = i[key]
+                            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                                where = key[len("overallocation_short_"):-len("_bytes")]
+                                out += f'saguaro_overallocation_shortfall_bytes{{copy="{k}",where="{where}"}} {v}\n'
         if einfo.get("pin_failed"):
             out += ("# HELP saguaro_pin_failed 1 when a dedicated pin failed at load (the load continues "
                     "shared, never dedicated - D-020/D-041)\n"
@@ -7062,48 +7044,67 @@ class Service:
         # between the history and the new turn go back in as the engine's own; anything else - no turn remembered,
         # the history moved before the reply, no assistant there, a prompt that does not split where the messages
         # do - keeps the prompt as rendered.  The messages ride on to the engine (sampling's "_turn"), which
-        # remembers this turn's tokens when its BDONE says the reply is finished.
-        turn_reuse = getattr(self.engine, "turn_reuse", None)
+        # remembers this turn's tokens when the reply is finished (its BDONE, or the EOS token's close).
+        turn_reuse, turn = getattr(self.engine, "turn_reuse", None), None
         if turn_reuse is not None:
-            given["_turn"] = messages        # (on this engine's requests only: an engine without a turn log's
+            from serve.qfn_engine import Turn
+            turn = given["_turn"] = Turn(messages)   # (on this engine's requests only: an engine without a turn log's
                                              #  request carries no such key, so the feature-OFF path is unchanged)
+            turn.asked = turn.sent = ids
             if turn_reuse.ready():
                 at = self._reply_index(messages)
                 head = self._turn_head(messages, at, tools, kwargs) if at is not None else None
                 if head is not None:
-                    spliced = turn_reuse.splice(messages, ids, head, at, self.stop_ids)
-                    if spliced is not None and len(spliced[0]) != len(ids):
+                    spliced = turn_reuse.splice(messages, ids, head, at, self.stop_ids, self.tok.decode)
+                    if spliced is not None and spliced[0] != ids:
                         print(f"[saguaro] the reply the client sent back is the engine's own: {len(head)} tokens of its "
                               f"spelling set aside for the {spliced[1]} the engine wrote", flush=True)
-                        ids = spliced[0]
+                        ids = turn.sent = spliced[0]
         self.embeddings.path = None
         media = media_of(messages)
         images = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
                   else [src for kind, src in media if kind == "image"])
+        videos = [src for kind, src in media if kind == "video"]
         if isinstance(self.vision, mm3_vision.Vision) and any(kind == "video" for kind, _ in media):
             raise ValueError(("Hy4-flash" if isinstance(self.vision, hy4_vision.Vision) else "MiniMax-M3.1")
                              + " reads pictures, not videos")
-        if images and getattr(self.engine, "images", False):
+        if (images or videos) and getattr(self.engine, "images", False):
             # host-pictures-141 step 2: the model host's family tower reads the pictures itself (the seat's
-            # encode).  The server decodes them (serve/families/nemochonk.py over serve/preprocess.py's base),
+            # encode).  The server decodes them (the family's preprocessor - serve/families/nemochonk.py or
+            # serve/families/glimmer.py over serve/preprocess.py's base; gl-pictures-141 step 2),
             # swaps each template marker for the picture's image tokens, and writes the IMG1 blob
             # (serve/img1.py) with each picture's start; the driver sends the blob's path as the request's
             # embeddings (the host's bgeni).  The blob goes with the request: run()'s finally unlinks it.
-            if any(kind == "video" for kind, _ in media):
+            # gl-pictures-141 step 3: Glimmer also reads videos - a video's frames are pictures (the
+            # family's rule: 2 fps, at most 600 frames, 256 tokens a frame; ffmpeg extracts them), and the
+            # blob carries them after the pictures, each frame with its own start.
+            if videos and not getattr(self.template, "glimmer", False):
                 raise ValueError(f"{self.model} on the model host reads pictures, not videos")
-            pics = nemochonk.prepare_pictures(self, images)
+            # gl-pictures-141 step 2: the family's own prepare and marker swap (NemoChonk's [IMG] and
+            # Glimmer's <|patch|> - each family's serve/families/ module); the rest of the step is the
+            # family's.
+            prep = (qwen4 if getattr(self.engine, "family", None) == "qfn"
+                    else glimmer if getattr(self.template, "glimmer", False) else nemochonk)
+            # (glimmer-video-bounds-144 item 1: the request's cancel reaches the media step - a client that
+            #  leaves during a decode stops it instead of paying it; prepare_videos checks it between its
+            #  videos and inside the decode, and the branch's own check below covers the pictures)
+            if cancel is not None and cancel.is_set():
+                raise ValueError("image preparation was cancelled")
+            pics = prep.prepare_pictures(self, images)
+            vframes = glimmer.prepare_videos(self, videos, cancel) if videos else []
             # (host-pictures-141 step 4) each picture's key: the first 64 bits of the hash of its sides and
             # prepared pixels - the bytes the tower reads, so two sources that decode to the same picture carry the
             # same key, and a key fits the host's uint64 (its wire takes at most 16 hex chars per key).
             # The drivers send them as the request's strata_img_keys, and the host's store matches a record
             # only while its own keys are a prefix of these: a changed picture is another chat (QFN #2228 / #36)
+            all_pics = pics + [f for v in vframes for f in v]
             given["_img_keys"] = [hashlib.sha256(b"%dx%d " % (p.width, p.height) + p.rgb).hexdigest()[:16]
-                                  for p in pics]
-            ids, starts = nemochonk.expand_ids(self, ids, pics)
+                                  for p in all_pics]
+            ids, starts = prep.expand_ids(self, ids, pics, vframes)
             d = getattr(self, "host_pics_dir", None)
             if d is None:
                 d = self.host_pics_dir = picture_dir("saguaro-host-pictures-")
-            self.embeddings.path = str(img1.write(d / f"req-{uuid.uuid4().hex[:12]}.img1", pics, starts))
+            self.embeddings.path = str(img1.write(d / f"req-{uuid.uuid4().hex[:12]}.img1", all_pics, starts))
         elif images and isinstance(self.vision, ENGINE_VISION):
             # DeepSeek: the engine encodes the pictures itself; each placeholder the template wrote (user text's are
             # plain text, see render_ids) becomes its picture's span, the resized pixels go in the GENI file
@@ -7182,7 +7183,12 @@ class Service:
                 # waits for an encode through the very same lock
                 enc_lock = self._vision_enc if beside else contextlib.nullcontext()
                 with enc_lock:
-                    self._vision_up()                    # (an elastic encoder: the cache frees room, then it starts)
+                    used = False
+                    def up():                            # (an elastic encoder: the cache frees room, then it starts)
+                        nonlocal used
+                        if not used:
+                            self._vision_up()
+                        used = True
                     with self._vision_active():
                         enc = []
                         # the overrun line names the pictures THIS turn encoded: a turn without one (video-only)
@@ -7195,8 +7201,11 @@ class Service:
                                 for kind, src in media:
                                     if cancel is not None and cancel.is_set():
                                         raise ValueError("image preparation was cancelled")
-                                    item = (self._vision_encode_image(src) if kind == "image"
-                                            else self.vision.encode_video(src))
+                                    if kind == "image":
+                                        item = self._vision_encode_image(src, up)
+                                    else:
+                                        up()
+                                        item = self.vision.encode_video(src)
                                     enc.append((kind, item))
                                     # Own the bytes before the next encode can evict this cache entry. active()
                                     # holds the encoder lock, so another preparation cannot evict it mid-copy.
@@ -7209,7 +7218,8 @@ class Service:
                             combined.unlink(missing_ok=True)
                             raise
                         finally:
-                            self.last_image_at = time.time()  # (a turn that failed still restarts the idle clock)
+                            if used:
+                                self.last_image_at = time.time()  # (a turn that failed still restarts the idle clock)
                         # P3 item 10 (MEM-13): the encoder's measured use against the planned loan.  An overrun is
                         # logged, counted, absorbed (VOVER) and raises the stored peak - unless it wanted more than
                         # ~2x the peak, which is flagged and not raised.  The pictures are already encoded and the
@@ -7259,7 +7269,20 @@ class Service:
                     combined.unlink(missing_ok=True)
                     raise ValueError("the prompt and its videos do not match")
                 ids = out
+            if not videos and all(isinstance(e[0], Path) for e in encoded):
+                # (the encoder's cache names a file by its picture's hash; a request that never runs leaves its entry)
+                keys = [e[0].stem[:16] for e in encoded]
+                if all(re.fullmatch(r"[0-9a-f]{16}", k) for k in keys):
+                    self.picture_keys[str(combined)] = keys
+                else:
+                    self.picture_keys[str(combined)] = []      # (no server keys for this file: run() drops a client's)
+            else:                                             # (videos: the keys would not line up with the file's records)
+                self.picture_keys[str(combined)] = []
+            while len(self.picture_keys) > 256:
+                self.picture_keys.pop(next(iter(self.picture_keys)), None)
             self.embeddings.path = combined
+        if turn is not None:
+            turn.length = len(ids)
         ctx = self.engine.max_context
         if ctx <= 0:
             if getattr(self.engine, "starting", False):   # (a reload / /models/load / a restart under way: the start
@@ -8092,6 +8115,17 @@ class Service:
                     lp_wait.clear()
             return evs
         emb = getattr(self.embeddings, "path", None)
+        _no_picture_keys = object()                    # (no entry for this file: the host's own keys ride in sampling)
+        if emb:                                        # (the server's keys for this file, or []: no keys for it)
+            keys = self.picture_keys.pop(str(emb), _no_picture_keys)
+            if keys is not _no_picture_keys:
+                if keys:                               # (#2228: with them the engine reads no row it already holds)
+                    sampling = {} if sampling is None else sampling
+                    sampling["strata_img_keys"] = keys
+                elif isinstance(sampling, dict):       # (a client's own keys never reach the engine)
+                    sampling.pop("strata_img_keys", None)
+        elif isinstance(sampling, dict):               # (no pictures at all: a client's keys mean nothing)
+            sampling.pop("strata_img_keys", None)
         # Identity token: only a DONE line replaces engine.last, so a request that died, errored or was
         # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
         engine_last0 = getattr(self.engine, "last", None)
@@ -8211,7 +8245,8 @@ class Service:
                     think_budget, soft = self.lowered_think_budget(
                         think_budget, max_new, 1, reserve_answer=bool(getattr(self.template, "qwen4", False)))
                 if host and self.host_close and self.think_budget > 0:
-                    b, s_ = self.lowered_think_budget(self.think_budget, max_new, len(self.host_close))
+                    b, s_ = self.lowered_think_budget(self.think_budget, max_new, len(self.host_close),
+                                                      reserve_answer=bool(getattr(self.template, "qwen4", False)))
                     sampling = {**(sampling or {}), "_think_budget": b, "_think_soft": s_ or b, "_think_hard": b,
                                 "_think_end": self.host_close[0], "_think_close": self.host_close,
                                 "_think_head": self.host_think}
@@ -8975,7 +9010,10 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         # a required tool call applies to the first answer only: after the tools ran, the model answers freely
         kw = {k: v for k, v in kw.items() if k not in ("_force_tool", "_prefill", "_blocked")}
         sampling = {k: v for k, v in (sampling or {}).items() if k != "_prefill"}
-        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, guard=svc._loop_guard_on(sampling))
+        # (glimmer-video-bounds-144 item 1: the round's preparation takes the request's cancel - a client
+        #  that left during the tools' run stops a picture or video decode of the next round too)
+        ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel,
+                                             guard=svc._loop_guard_on(sampling))
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
         if kw.get("_gen_tail"):                            # (PLAN-port-conv-reuse: every round re-renders - the
@@ -9840,7 +9878,10 @@ def make_handler(svc: Service):
             elif path == "/api/ps":
                 self._json(200, self._mapi_ps())
             elif path == "/api/catalog":
-                self._json(200, {"models": model_pull.catalog(svc.models_root()), "pull": svc.pull_slot().snapshot(),
+                cfg = models.read(Path(svc.config_path)) if svc.config_path else None
+                self._json(200, {"models": model_pull.catalog(svc.models_root()),
+                                 "trees": model_pull.trees(backend=(cfg or {}).get("backend")),
+                                 "pull": svc.pull_slot().snapshot(),
                                  "restarts": bool(os.environ.get("SAGUARO_RESTART_ON_UPDATE"))})
             elif path == "/api/pull/status":
                 self._json(200, {"pull": svc.pull_slot().snapshot()})
@@ -9898,10 +9939,11 @@ def make_handler(svc: Service):
 
         def _pull(self, req: dict):
             name = req.get("model") or req.get("name")
+            quant = req.get("quant")                              # (a tree leaf: --quant <leaf>, PLAN item 1)
             slot = svc.pull_slot()
             try:
                 pull = slot.current if slot.busy() and str(name or "").removesuffix(":latest").lower() == slot.current.id \
-                    else slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None)
+                    else slot.start(name, models.read(Path(svc.config_path)) if svc.config_path else None, quant)
             except ValueError as e:
                 self._err(errors.CONFLICT if slot.busy() else errors.INVALID_REQUEST, str(e))
                 return
@@ -10100,7 +10142,12 @@ def make_handler(svc: Service):
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False), mistral5=getattr(svc.template, "mistral5", False))
             max_new = int(oreq.get("max_tokens") or 0)
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(oreq))
+            # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
+            #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
+            cancel = threading.Event()
+            watch_client(self, cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
+                                                 guard=svc._loop_guard_on(oreq))
             if kw.get("_prefill"):
                 oreq = {**oreq, "_prefill": kw["_prefill"]}
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume")}
@@ -10110,9 +10157,7 @@ def make_handler(svc: Service):
                 oreq = {**oreq, "strata_img_keys": kw["_img_keys"]}
             if kw.get("_turn") is not None:                 # (PLAN-port-conv-reuse: the turn's messages, for the engine)
                 oreq = {**oreq, "_turn": kw["_turn"]}
-            oreq = {**oreq, "_conv_label": kw.get("_conv_label")}   # (the Monitor's conversation row: its first words)
-            cancel = threading.Event()
-            watch_client(self, cancel)
+            oreq = {**oreq, "_conv_label": kw.get("_conv_label")}   # the Monitor's conversation row: its first words
             chunks = openai_chunks(svc, oreq, ids, thinking, tools, max_new, cancel)
             tr = model_api.Translator(name, kind)
 
@@ -10451,7 +10496,8 @@ def make_handler(svc: Service):
                 levels = svc.template.thinking_levels() if getattr(svc.template, "hy4", False) else None
                 # (PLAN-build-stamp-1310 item 1: the engine's build stamp - which tree it was compiled from -
                 #  read from build/<target>.stamp beside it; None when there is none to show)
-                eng_stamp = engine_build_stamp(exe=getattr(getattr(svc, "engine", None), "spawn", (None,))[0],
+                eng = getattr(svc, "engine", None)
+                eng_stamp = engine_build_stamp(exe=(getattr(eng, "spawn", None) or getattr(eng, "args", None) or (None,))[0],
                                                config_path=svc.config_path)
                 # p3-plan-at-load (Ken 12-16) + p3-force UPDATE 1 (Ken 12-17, D-041): the engine's
                 #  over-allocation facts - overallocated: true when the load ran an over-allocated plan (INFO
@@ -10471,7 +10517,7 @@ def make_handler(svc: Service):
                                    "model_label": svc.model_label,   # (the model first: "GLM-5.3 · Maya-S24")
                                    "model_name_pretty": svc.model_name_pretty,   # (the two parts a page names with:
                                    "model_quant": svc.model_quant,   #  "Qwen3.8 Flash Next" + "Q8_0"; None: not said)
-                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
+                                  "images": svc.reads_images, "api_key": bool(svc.api_key), "defaults": rec,
                                   "version": SAGUARO_VERSION, "mcp_tools": bool(svc.mcp), "unloaded": svc.unloaded,
                                   "engine_stamp": eng_stamp,
                                   **({"overallocated": True} if over_alloc else {}),
@@ -10583,7 +10629,7 @@ def make_handler(svc: Service):
                              # no max_output_tokens: a client asking for the whole context as output gets a 400)
                              "context_length": svc.engine.max_context,
                              # (videos: the llama.cpp encoder's - GLM's; DeepSeek's encoder reads pictures only)
-                             "architecture": {"input_modalities": ["text"] if svc.vision is None else
+                             "architecture": {"input_modalities": ["text"] if not svc.reads_images else
                                               ["text", "image", "video"] if isinstance(svc.vision, Vision) else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
@@ -10998,7 +11044,7 @@ def make_handler(svc: Service):
             params["n_predict"] = svc.shared.get("max_tokens", -1)
             props = {"default_generation_settings": {"n_ctx": svc.engine.max_context, "params": params},
                      "total_slots": max(1, int(getattr(svc.engine, "multi", 0) or 0)), "model_alias": svc.model, "chat_template": svc.template.source,
-                     "modalities": {"vision": svc.vision is not None}, "models_autoload": False,
+                     "modalities": {"vision": svc.reads_images}, "models_autoload": False,
                      "is_sleeping": False}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
@@ -11365,7 +11411,13 @@ def make_handler(svc: Service):
                 extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
+            #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
+            cancel = threading.Event()
+            if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
+                watch_client(self, cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
+                                                 guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
@@ -11378,9 +11430,6 @@ def make_handler(svc: Service):
                 req = {**req, "_turn": kw["_turn"]}
             req = {**req, "_conv_label": kw.get("_conv_label")}   # the Monitor's conversation row: its first words
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
-            cancel = threading.Event()
-            if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
-                watch_client(self, cancel)
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
@@ -11481,7 +11530,12 @@ def make_handler(svc: Service):
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False), glimmer=getattr(svc.template, "glimmer", False), mistral5=getattr(svc.template, "mistral5", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
-            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            # (glimmer-video-bounds-144 item 1: the watch starts before the preparation, so a client that
+            #  leaves during a picture or video decode is noticed there - prepare takes the cancel)
+            cancel = threading.Event()
+            watch_client(self, cancel)
+            ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
+                                                 guard=svc._loop_guard_on(req))
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
@@ -11495,8 +11549,6 @@ def make_handler(svc: Service):
             req = {**req, "_conv_label": kw.get("_conv_label")}   # the Monitor's conversation row: its first words
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             req = {**req, "_cid": "anth-" + uuid.uuid4().hex[:24]}   # (R122: the live state can name this request)
-            cancel = threading.Event()
-            watch_client(self, cancel)
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
             if not req.get("stream"):
                 return self._collect_wait(lambda: anthropic_collect(events), "anthropic", cancel,
@@ -11722,6 +11774,7 @@ class LoadState:
         self.model, self.log_path = model, log_path
         self.api_key, self.supervisor, self.port = api_key, supervisor, port
         self.config_path = str(config_path) if config_path else None
+        self.engine_exe = None                    # the program this start runs, where it is not the config's "exe"
         self.start_flags = {}                     # this start's --host / --api-key / --allow (driver.settings_gate)
         self.switching = bool(switching)          # this start is the other half of a model switch (P125m): the page
                                                   #  that shows the app keeps it and waits, and /v1/models keeps listing
@@ -11743,13 +11796,15 @@ class LoadState:
             with contextlib.suppress(OSError):
                 self._pos = self.log_start = Path(log_path).stat().st_size
 
-    def fail(self, error) -> None:
-        """The load failed (issue #20): the standing page shows this, /health says {"status": "failed"} with it.
+    def fail(self, error, way_back: str = "") -> None:
+        """The load failed (`way_back`: what starts this config another way, said with the reason) (issue #20): the standing page shows this, /health says {"status": "failed"} with it.
         A load that died with the engine (P125m phase 2) carries its exit code and last lines on the exception
         (EngineStartFailed from the line engine, the batch driver's EngineDied) - those make it a crash the page
         draws with the code, the engine's ~20 lines and the two ways out; a config error (no engine died) stays the
         plain error page."""
         self.status, self.error = "failed", str(error) or type(error).__name__
+        if way_back:
+            self.error += f".  {way_back}"
         code = getattr(error, "exit_code", None)
         self.exit_code = code if isinstance(code, int) else None
         lines = [str(x) for x in (getattr(error, "lines", None) or []) if str(x).strip()]
@@ -11818,7 +11873,7 @@ class LoadState:
                 "pct": self.pct, "step": self.step,
                 # (PLAN-build-stamp-1310 item 1: the engine's build stamp, from build/<target>.stamp - which tree
                 #  the loading engine was compiled from; None when there is none to show)
-                "engine_stamp": engine_build_stamp(config_path=self.config_path)}
+                "engine_stamp": engine_build_stamp(exe=self.engine_exe, config_path=self.config_path)}
         # (CTX-8 / D-033: an update that stopped on a config the new release's planner calls invalid - saguaro.py's
         #  --update writes the note, a completed update removes it; /health names the choice needed)
         blocked = read_update_blocked()
@@ -13219,6 +13274,25 @@ def main() -> int:
     stop_signals(stop)                                  # before any engine starts (#1181); ends it if one comes then
     cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}   # (a BOM: Notepad)
     kind = "mock" if a.engine == "mock" else engine_kind(cfg)
+    block_kind, way_back = kind, ""                     # (who reads the config's "settings" block: the QFN engine does
+    if kind == "batch" and qfn_host.wanted(cfg):        #  on the model host too) - a Qwen config over the shared model host
+        from serve import qfn_engine as QE
+        if a.gpu is not None:                           # (the cards of the host's layout, before it is made)
+            cfg["gpu"] = a.gpu
+        try:
+            cfg, why = qfn_host.served(cfg, lambda: QE.engine_args(cfg), VAR_DIR / "qfn-host")
+        except ValueError as e:
+            ap.error(f"{e}.  {qfn_host.WAY_BACK}")
+        kind = engine_kind(cfg)
+        if why:
+            print(f"[saguaro] saguaro-qfn serves this config: {why}", flush=True)
+        else:
+            way_back = qfn_host.WAY_BACK
+            print("[saguaro] the model host (saguaro-model) serves this Qwen config; its own way: "
+                  + "; ".join(cfg.pop("host_notes")), flush=True)
+            if unused := cfg.pop("host_ignored"):
+                print(f"[saguaro] set, but without effect on the model host: {', '.join(unused)}", flush=True)
+            atexit.register(Path(cfg["env"][qfn_host.FILE]).unlink, True)
     if kind is None:
         ap.error("needs --config (its exe picks the driver: the batch driver for a Qwen3.8-Flash-Next config, the "
                  "line driver for the others), or --engine mock for the scripted engine")
@@ -13245,14 +13319,17 @@ def main() -> int:
     #  settings key that replaces it, where this engine reads that key.  flags=False when saguaro.py spawned this server with
     #  --parent-pipe: the parent passes --port/--host/--api-key/--gpu, the user typed none of them;
     #  the config's own keys get their line here whatever the start)
-    if note := settings_schema.deprecation_note(sys.argv, cfg, flags="--parent-pipe" not in sys.argv, driver=kind):
+    if note := settings_schema.deprecation_note(sys.argv, cfg, flags="--parent-pipe" not in sys.argv, driver=block_kind):
         print(note, flush=True)
-    if note := settings_schema.unread_note(cfg, kind, given):        # (the block's keys without effect: one line)
+    if note := settings_schema.unread_note(cfg, block_kind, given):        # (the block's keys without effect: one line)
         print(note, flush=True)
-    if note := settings_schema.dead_switch_note(os.environ, cfg, kind):   # (switches 1.4 stopped reading: one line)
+    if note := settings_schema.dead_switch_note(os.environ, cfg, block_kind):   # (switches 1.4 stopped reading: one line)
         print(note, flush=True)
     if a.gpu is not None:
-        cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
+        gone = CV.set_gpus(cfg, int(a.gpu) if a.gpu.strip().isdigit() else a.gpu)
+        if "copies" in gone:
+            print(f'[saguaro] "copies" is for {len(gpu_list(models.read(a.config)))} GPUs: this start runs one engine on '
+                  f'--gpu {a.gpu}', flush=True)
     a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
     api_key = a.api_key or cfg.get("api_key", "")
     try:
@@ -13268,6 +13345,7 @@ def main() -> int:
                            api_key=api_key, supervisor=supervisor, switching=os.environ.get("SAGUARO_SWITCH") == "1",
                            family=maya_quants.family_of(cfg) if cfg and kind != "mock" else "",   # (P125m: whose
                            config_path=str(Path(a.config).resolve()) if a.config else None)   # (milestones its log has)
+    load_state.engine_exe = cfg.get("exe")
     try:
         httpd = serve_loading(load_state, host=a.host, port=a.port, allow=allow)
     except OSError:
@@ -13430,7 +13508,9 @@ def main() -> int:
                 engine = host_copies.HostCopies(cfg, stop_ids, gpus=gpu_list(cfg), env_of=child_env, expired=WaitExpired,
                                                 here=host_copies.cards_here(cfg, gpu_list(cfg)), **host_kw)
             else:
-                engine = model_host.ModelHostEngine(cfg, stop_ids, log_path=cfg.get("log"), env=child_env(cfg), **host_kw)
+                env = child_env(cfg)
+                engine = model_host.ModelHostEngine(cfg, stop_ids, log_path=cfg.get("log"), env=env, nice=qfn_host.nice(cfg, env),
+                                                    **host_kw)
                 if cfg.get("session_dir"):              # (chats a start with "copies" saved)
                     host_copies.adopt_strays(cfg["session_dir"], [(None, engine)])
             print(f"[saguaro] model host: {engine.family} ({engine.info.get('model')}), "
@@ -13443,8 +13523,8 @@ def main() -> int:
                 "Thinking about it.</think>\n\nHello from the mock engine."],
                 tok_s=float(os.environ.get("SAGUARO_MOCK_TOK_S") or 0) or None), None, {}
     except Exception as e:                                  # the load failed (issue #20): /health now says
-        load_state.fail(e)                                  #  {"status": "failed", "error": ...}, the page shows it
-        print(f"[saguaro] the model failed to load: {e or type(e).__name__}", flush=True)
+        load_state.fail(e, way_back)                        #  {"status": "failed", "error": ...}, the page shows it
+        print(f"[saguaro] the model failed to load: {load_state.error}", flush=True)
         if ends_on_failed_load(supervisor, a.exit_on_fail):
             # a supervisor owns the starts: llama-swap retries a start whose process ends, but must not wait on one
             # that stands with a page it will never look at.  Give its /health poll one sight of the failure (rather
@@ -13615,7 +13695,6 @@ def main() -> int:
         #  open_ledger, and serve/test_savings.py pins the wiring)
         svc.savings = savings.open_ledger(p, svc.model, q, names=(svc.model_name_pretty, svc.model_quant),
                                           supervised=bool(supervisor), cfg_value=cfg.get("live_prices"))
-        import atexit
         atexit.register(svc.savings.close)               # (PLAN-disk-stall-writes: the stop's last word - the counts
                                                          #  add() queued land in the file before the process ends)
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
@@ -13626,7 +13705,11 @@ def main() -> int:
                   flush=True)
     args = [str(x) for x in cfg.get("args") or []]
     flag = next((f for f in ("--glm-pack", "--gguf") if f in args[:-1]), None)   # (Metal: the first GGUF file, no pack)
-    if flag:                                            # the model's folder: the parent of the pack or GGUF file
+    if CV.host_pack(cfg):                               # (the model host: its GGUF is a key of the config)
+        svc.model_dir = CV.host_pack(cfg).resolve().parent
+        threading.Thread(target=lambda: setattr(svc, "trained_context", models.trained_context_of(cfg)),
+                         daemon=True).start()
+    elif flag:                                            # the model's folder: the parent of the pack or GGUF file
         svc.model_dir = Path(args[args.index(flag) + 1]).resolve().parent
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(svc.model_dir)),
                          daemon=True).start()
@@ -13666,7 +13749,6 @@ def main() -> int:
         except (OSError, ValueError):
             svc.turbo_default = None
     if hub is not None:
-        import atexit
         svc.mcp = hub
         print(f"[saguaro] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
               f"chat: {', '.join(hub.servers)}", flush=True)

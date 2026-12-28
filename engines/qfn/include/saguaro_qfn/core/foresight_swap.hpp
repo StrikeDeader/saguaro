@@ -56,6 +56,8 @@ struct ForesightSwap {
         const uint8_t* src = nullptr;        ///< the host blob being copied in
         uint64_t bytes = 0;
         void* ev = nullptr;                  ///< cudaEvent_t on the layer's card
+        uint64_t src_epoch = 0;              ///< reader_fence async hold for `src`, until the copy lands
+        bool src_hold = false;
     };
 
     int slots = 0, budget = 32, admit = 1, depth = 4;
@@ -114,12 +116,16 @@ struct ForesightSwap {
     /// first) and no copy of it is issued until `unhold`, when its bytes sit at their new place.  Any thread.
     void hold(int64_t layer, int32_t expert);
     void unhold(int64_t layer, int32_t expert);
+    /// Drops the reader-fence holds of the copies that have landed, so that an idle ring does not hold off the RAM
+    /// tier's relief.  Any thread.
+    void release_landed();
     /// The engine log's per-request line (start-up totals; the serve loop pairs it with a per-request snapshot
     /// when it wants this request's own per-token figures - X2b).
     std::string report() const;
 
 private:
     bool request_locked(ExpertSource* src, int64_t layer, int32_t expert, bool predicted);
+    void release_src_hold(Slot& sl);   // the async hold for sl.src, once its copy has landed (or failed)
     std::mutex smu_;                         ///< slot, where, card_* and the counters: the pool thread and the look-ahead thread
     std::mutex mu_;
     std::condition_variable cv_;

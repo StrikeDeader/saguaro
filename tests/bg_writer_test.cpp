@@ -157,7 +157,7 @@ int main() {
         w.drop_queued();
         assert(within(1.0, [&] { return stopped.load(); }));
         assert(saw_cancel.load());
-        assert(w.held_bytes() == 0);
+        assert(within(1.0, [&] { return w.held_bytes() == 0; }));   // (the writer books the end after the write returned)
         assert(w.state(1) == State::no);
     }
 

@@ -118,7 +118,7 @@ class Crosscheck(unittest.TestCase):
 
 
 class EngineRule(unittest.TestCase):
-    """crosscheck.qfn_args_problem mirrors generate.cpp's native-pack rule; the rule's line must still be the one mirrored."""
+    """crosscheck.qfn_args_problem mirrors the engine's native-pack rule (models/qfn/qfn_engine.cpp); the rule's line must still be the one mirrored."""
     def test_the_rule_is_the_engines(self):
         """(was a pin over generate.cpp's native-pack rule line; P1 item 7: it runs the engine's own condition.)
 
@@ -128,7 +128,7 @@ class EngineRule(unittest.TestCase):
         crosscheck.qfn_args_problem (the mirror, driven by test_the_commands_pass_it below) answers the same way."""
         if engine_lines.compiler() is None:
             self.skipTest("a host C++ compiler is needed")
-        src = (HERE.parents[1] / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
+        src = (HERE.parents[1] / "models" / "qfn" / "qfn_engine.cpp").read_text(encoding="utf-8")
         cond = engine_lines.between(src, "o.native_preset.empty() || o.spec", "o.tokens.size() > 1)")
         fixture = r'''
 #include <cstdio>

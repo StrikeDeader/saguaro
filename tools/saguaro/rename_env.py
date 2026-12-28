@@ -290,7 +290,7 @@ ENV_DIRECT = re.compile(r"(?i)(?:\w*env\w*|environ\.get|environ|getenv\w*|setenv
 
 def exc_spans(rel, text):
     """one file's spans that the shared exception list keeps (rename_rules.EXC_TEXT): neither proof nor renameable"""
-    return [m.span() for exc_rel, rx in T.EXC_TEXT if exc_rel == rel for m in rx.finditer(text)]
+    return [m.span() for exc_rel, rx in T.EXC_TEXT if T.exc_at(exc_rel, rel) for m in rx.finditer(text)]
 
 
 def in_spans(spans, s, e):

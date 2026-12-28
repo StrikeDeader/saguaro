@@ -13,6 +13,7 @@ import contextlib
 import http.client
 import io
 import json
+import math
 import queue
 import os
 import socket
@@ -73,6 +74,8 @@ class HostArgsTest(unittest.TestCase):
         args = model_host.host_args({**base, "draft_fixed": True, "pick": "check"})
         self.assertIn("--draft-fixed", args)
         self.assertEqual(args[args.index("--pick") + 1], "check")
+        self.assertNotIn("--root-doc", model_host.host_args({**base, "root_doc": False}))
+        self.assertIn("--root-doc", model_host.host_args({**base, "root_doc": True}))
 
 
 @unittest.skipIf(sys.platform == "win32", "a shell script as the host")
@@ -96,6 +99,28 @@ class OlderHostTest(unittest.TestCase):
         self.assertEqual(model_host.known_args([new] + extra + rest), [new] + extra + rest)
         gone = "/nowhere/saguaro-model"
         self.assertEqual(model_host.known_args([gone] + extra), [gone] + extra)
+
+    def test_the_143_flags_come_off_an_older_host(self):
+        # gl-pictures-141's --vision-exe and shared-openings-gl-142's --root-doc are newer than 1.4.2's host:
+        # a host that does not name them is started without them, --vision-exe's path off with it (a host ends
+        # at an argument it does not know - hunt-serve-143)
+        old = self.host("usage: saguaro-model --pack <gguf> [--mmproj <gguf>] [--draft-fixed] [--serve]")
+        args = model_host.host_args({"exe": old, "pack": "p.gguf", "vision_exe": "/nowhere/vision-glimmer",
+                                     "root_doc": True})
+        self.assertIn("--vision-exe", args)
+        self.assertIn("--root-doc", args)
+        with contextlib.redirect_stdout(io.StringIO()):
+            kept = model_host.known_args(args)
+        self.assertNotIn("--vision-exe", kept)
+        self.assertNotIn("/nowhere/vision-glimmer", kept)
+        self.assertNotIn("--root-doc", kept)
+        self.assertIn("--serve", kept)
+        # and a host that knows them keeps both
+        new = self.host("usage: saguaro-model --pack <gguf> [--vision-exe <path>] [--root-doc] [--serve]")
+        args2 = model_host.host_args({"exe": new, "pack": "p.gguf", "vision_exe": "/nowhere/vision-glimmer",
+                                      "root_doc": True})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(model_host.known_args(args2), args2)
 
     def test_the_real_host_names_every_new_flag(self):
         text = (Path(__file__).resolve().parents[1] / "app" / "model_host" / "host_main.cpp").read_text(encoding="utf-8")
@@ -158,6 +183,35 @@ class HostEngineTest(unittest.TestCase):
         # sampled + seeded: repeats
         s = {"temperature": 0.8, "seed": 42}
         self.assertEqual(run(e, p2, 20, s), run(e, p2, 20, s))
+
+    def test_logprobs_of_every_written_token(self):
+        # host-logprobs-142, end to end on the real host: every written token - drafted ones included - comes
+        # with its row: its logprob and the alternatives over the toy's known logits at the state after every
+        # token before it (the same oracle as the C++ host_loop_test's lp_cases), and an answer that does not
+        # ask stays plain
+        e = self.engine()
+        p = list(range(10, 30))
+        got = run(e, p, 12, {"logprobs": True, "top_logprobs": 3})
+        self.assertEqual([int(t) for t in got], toy_greedy(p, 12))
+        h = 0
+        for t in p:
+            h = mix(h, t)
+        for t in got:
+            row = [((h >> (v % 48)) & 7) * 0.125 for v in range(256)]
+            row[(h >> 17) % 256] = 10.0
+            mx = max(row)
+            lse = mx + math.log(sum(math.exp(x - mx) for x in row))
+            self.assertIsInstance(t, model_host.LpToken)
+            self.assertAlmostEqual(t.lp[0], row[int(t)] - lse, places=5)
+            order = sorted(range(256), key=lambda v: (-row[v], v))[:3]
+            self.assertEqual([i for i, _ in t.lp[1]], order)
+            for (_, v), expect in zip(t.lp[1], order):
+                self.assertAlmostEqual(v, row[expect] - lse, places=5)
+            h = mix(h, int(t))
+        plain = run(e, p, 12)
+        self.assertEqual(plain, toy_greedy(p, 12))
+        for t in plain:
+            self.assertIs(type(t), int)
 
     def test_park_restore_and_session_dir(self):
         d = tempfile.mkdtemp()
@@ -382,8 +436,7 @@ class HostEngineTest(unittest.TestCase):
         self.assertEqual(res.get("out"), toy_greedy(p2, 150))
 
     def test_refusals_carry_their_kind(self):
-        # F7 / F11: the host's context refusal is the server's ContextOverflow kind; a logit_bias is refused, not
-        # dropped
+        # F7 / F11: the host's context refusal is the server's ContextOverflow kind; a banned token does not come
         class Died(RuntimeError):
             pass
 
@@ -395,10 +448,9 @@ class HostEngineTest(unittest.TestCase):
         with self.assertRaises(Overflow) as cm:
             run(e, [5] * (e.max_context + 4), 4)
         self.assertIn(f"maximum context length is {e.max_context}", str(cm.exception))
-        with self.assertRaises(ValueError) as cm:
-            run(e, [5, 6], 4, {"logit_bias": {"7": -100}})
-        self.assertIn("logit_bias", str(cm.exception))
-        self.assertEqual(run(e, [5, 6], 4), toy_greedy([5, 6], 4))
+        want = toy_greedy([5, 6], 4)
+        self.assertEqual(run(e, [5, 6], 4), want)
+        self.assertNotEqual(run(e, [5, 6], 4, {"logit_bias": {want[0]: -100.0}})[0], want[0])   # (a ban holds)
         self.assertTrue(e.alive())
         e.proc.kill()
         e.proc.wait()
@@ -407,6 +459,107 @@ class HostEngineTest(unittest.TestCase):
         self.assertFalse(e.alive())
         e.restart()                          # the Service's restart of a dead host
         self.assertEqual(run(e, [5, 6], 4), toy_greedy([5, 6], 4))
+
+
+# The model host's stand-in (host-logprobs-142): a script speaking wire-3 that answers one bgen with four
+# tokens.  MODE says what its blps do - "ok": each asked token its row, as a correct host writes them;
+# "missing": none at all; "wrong": another token's - the pairing every asked token's logprob rides on, broken
+# on purpose.  A blp goes only to a request that asked (the bgen's sampling carrying logprobs), as the host's.
+FAKE_HOST = r'''#!@PY@
+import struct
+import sys
+
+sys.path.insert(0, "@ROOT@")
+from serve import wire
+from serve.wire import handshake
+
+MODE = "@MODE@"
+
+
+def read_frame():
+    head = sys.stdin.buffer.read(4)
+    if len(head) < 4:
+        raise EOFError
+    (n,) = struct.unpack("<I", head)
+    data = sys.stdin.buffer.read(n)
+    if len(data) < n:
+        raise EOFError
+    return head + data                        # (the whole frame, as decode_frame takes it)
+
+
+out = sys.stdout.buffer
+out.write(handshake.engine_hello("toy", "0", "fake"))
+out.flush()
+read_frame()                                    # (the hello_ack)
+out.write(wire.encode("info", {"entries": {"family": "toy", "multi": 1, "logprobs": 20}}))
+out.write(wire.encode("ready", {"max_context": 8192, "stop": True}))
+out.flush()
+while True:
+    try:
+        name, f = wire.decode_frame(read_frame())
+    except EOFError:
+        break
+    if name == "quit":
+        break
+    if name != "bgen":
+        continue
+    asked = "logprobs" in (f.get("sampling") or {})
+    out.write(wire.encode("bplace", {"slot": 0, "mode": "new", "tier": "none"}))
+    for i in range(4):
+        tok = 100 + i
+        if asked and MODE == "ok":
+            out.write(wire.encode("blp", {"slot": 0, "lp": "%d -0.25 %d:-0.25 7:-1.5" % (tok, tok)}))
+        elif asked and MODE == "wrong":
+            out.write(wire.encode("blp", {"slot": 0, "lp": "%d -0.25" % (900 + i)}))
+        out.write(wire.encode("batch_token", {"req": 0, "tokens": [tok], "flags": 0}))
+    out.write(wire.encode("bdone", {"slot": 0, "produced": 4, "finish": "length", "ms": 1.0}))
+    out.flush()
+'''
+
+
+class FakeHostTest(unittest.TestCase):
+    """The blp pairing at the driver (host-logprobs-142 step 3): an asked token comes with its row, an unasked
+    answer stays plain, and a host that writes a token without its row - or another token's - is refused with a
+    clear sentence, never answered with a missing entry."""
+
+    def engine(self, mode):
+        d = Path(tempfile.mkdtemp())
+        script = d / "fake_host"
+        script.write_text(FAKE_HOST.replace("@PY@", sys.executable).replace("@ROOT@", str(ROOT)).replace("@MODE@", mode))
+        script.chmod(0o755)
+        cfg = {"engine": "model-host", "exe": str(script), "pack": "toy", "family": "toy"}
+        e = model_host.ModelHostEngine(cfg, stop_ids=(), log_path=str(d / "host.log"))
+        self.addCleanup(e.close)
+        return e
+
+    def test_an_asked_token_comes_with_its_row(self):
+        e = self.engine("ok")
+        got = run(e, [5, 6], 4, {"logprobs": True, "top_logprobs": 2})
+        self.assertEqual([int(t) for t in got], [100, 101, 102, 103])
+        for t in got:
+            self.assertIsInstance(t, model_host.LpToken)
+            self.assertEqual(t.lp, (-0.25, [(int(t), -0.25), (7, -1.5)]))
+
+    def test_an_unasked_answer_stays_plain(self):
+        e = self.engine("ok")
+        got = run(e, [5, 6], 4)
+        self.assertEqual(got, [100, 101, 102, 103])
+        for t in got:
+            self.assertIs(type(t), int)
+
+    def test_a_token_without_its_row_is_refused(self):
+        e = self.engine("missing")
+        with self.assertRaises(ValueError) as cm:
+            run(e, [5, 6], 4, {"logprobs": True})
+        self.assertIn("did not write the logprobs", str(cm.exception))
+        self.assertTrue(e.alive())               # (the refusal is this request's: the host goes on)
+
+    def test_another_token_s_row_is_refused(self):
+        e = self.engine("wrong")
+        with self.assertRaises(ValueError) as cm:
+            run(e, [5, 6], 4, {"logprobs": True})
+        self.assertIn("did not write the logprobs", str(cm.exception))
+        self.assertTrue(e.alive())
 
 
 @unittest.skipUnless(TOY and Path(TOY).exists(), "MODEL_HOST_TEST_TOY names no built saguaro-model-toy")
@@ -677,6 +830,31 @@ class HostServerTest(unittest.TestCase):
         self.assertEqual(finish, "stop")
         self.assertGreater((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0, 0, usage)
 
+    def test_a_non_streamed_two_turn_chat_with_tools_reports_its_reused_tokens(self):
+        # the non-streamed twin of the streamed one above (opencode's shape: tools in the request, the answer
+        # collected whole): the same drain-path book (serve/model_host.py, 37f9e9e0bd) - without it the turn
+        # that ended at a stop reported the previous request's figures, 0 cached tokens.
+        def ask(messages, **kw):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+            c.request("POST", "/v1/chat/completions", json.dumps(
+                {"model": "toy-64", "messages": messages, "max_tokens": 24, "temperature": 0,
+                 "tools": [{"type": "function", "function": {"name": "t", "description": "",
+                                                            "parameters": {"type": "object", "properties": {}}}}],
+                 "chat_template_kwargs": {"enable_thinking": False}, **kw}),
+                {"Content-Type": "application/json"})
+            r = json.loads(c.getresponse().read())
+            m = r["choices"][0]["message"]
+            return (m.get("reasoning_content") or "") + (m.get("content") or ""), r["choices"][0]["finish_reason"], r["usage"]
+        first, _, _ = ask([{"role": "user", "content": "the cached figure"}])
+        second = [{"role": "user", "content": "the cached figure"},
+                  {"role": "assistant", "content": first},
+                  {"role": "user", "content": "and again"}]
+        probe, _, _ = ask(second)                       # the same turn, left to run to its max_tokens
+        out, finish, usage = ask(second, stop=[probe[4:7]])   # the turn ended at a stop, as the drain path sees it
+        self.assertLess(len(out), len(probe))
+        self.assertEqual(finish, "stop")
+        self.assertGreater((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0, 0, usage)
+
     def test_chat(self):
         a = self.chat("hello there")
         self.assertTrue(a)
@@ -692,6 +870,57 @@ class HostServerTest(unittest.TestCase):
         self.assertEqual(out["second chat"], self.chat("second chat"))
         self.chat("a long one", stream=True, n=700, early=True)
         self.assertEqual(self.chat("hello there"), a)
+
+    def test_logprobs_over_a_real_host(self):
+        # host-logprobs-142 end to end at the server: the toy host's blp frames become the answer's entries -
+        # streamed and whole alike - and a chat that does not ask carries none (the server's own plumbing is
+        # serve/test_logprobs.py's, over its fake engine)
+        def ask(stream, **kw):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+            body = {"model": "toy-64", "messages": [{"role": "user", "content": "hello there"}],
+                    "max_tokens": 8, "temperature": 0, "stream": stream,
+                    "chat_template_kwargs": {"enable_thinking": False}}
+            body.update(kw)
+            c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+            r = c.getresponse()
+            self.assertEqual(r.status, 200)
+            if not stream:
+                resp = json.loads(r.read())
+                ch = resp["choices"][0]
+                return ch.get("logprobs"), ch.get("finish_reason"), (resp.get("usage") or {}).get("completion_tokens")
+            entries = []
+            for line in r:
+                line = line.decode().strip()
+                if not line.startswith("data:") or line == "data: [DONE]":
+                    continue
+                for c2 in json.loads(line[5:]).get("choices") or ():
+                    lp = c2.get("logprobs") or {}
+                    entries += lp.get("content") or []
+            return entries, None, None
+
+        def check(entries, top):
+            self.assertTrue(entries)
+            for e in entries:
+                self.assertIsInstance(e["logprob"], float)
+                self.assertLessEqual(e["logprob"], 0.0)
+                self.assertEqual(len(e["top_logprobs"]), top)
+                # (greedy: the written token is the row's most likely, its logprob the row's; the list descends)
+                self.assertEqual(e["top_logprobs"][0]["token"], e["token"])
+                self.assertEqual(e["top_logprobs"][0]["logprob"], e["logprob"])
+                self.assertEqual([t["logprob"] for t in e["top_logprobs"]],
+                                 sorted((t["logprob"] for t in e["top_logprobs"]), reverse=True))
+
+        whole, _, _ = ask(False, logprobs=True, top_logprobs=3)
+        self.assertIsNotNone(whole)
+        all_entries = whole["content"] + (whole.get("reasoning_content") or [])
+        check(all_entries, 3)
+        stream, _, _ = ask(True, logprobs=True, top_logprobs=3)
+        check(stream, 3)
+        self.assertEqual([e["token"] for e in stream], [e["token"] for e in all_entries])
+        zero, _, _ = ask(False, logprobs=True)
+        self.assertTrue(all(e["top_logprobs"] == [] for e in zero["content"] + (zero.get("reasoning_content") or [])))
+        plain, _, _ = ask(False)
+        self.assertIsNone(plain)
 
 
 # ---- NemoChonk TINY on a card (skips unless MODEL_HOST_TEST_BIN, MODEL_HOST_TEST_NC_PACK and MODEL_HOST_TEST_NC_RUN
@@ -801,6 +1030,7 @@ def fake_reference(prompt, n, draft=0):
 
 
 @unittest.skipUnless(FAKE and FAKE_PACK and NC_RUN and Path(FAKE).exists(),
+                     f"saguaro-model-fake is not built: {FAKE}" if FAKE and not Path(FAKE).exists() else
                      "no fake-card run asked (MODEL_HOST_TEST_FAKE / _FAKE_PACK / _NC_RUN)")
 class HostFakeCardsTest(unittest.TestCase):
     P1 = [(i * 37 + 11) % 240 for i in range(48)]
@@ -988,7 +1218,7 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertEqual(run(h, self.P1, 16), fake_reference(self.P1, 16), "a second conversation beside it")
         h.close()
         log = self.log.read_text()
-        self.assertRegex(log, r"card 1: the expert cache gave way [\d.]+ MiB")
+        self.assertRegex(log, r"card 1: mem\.give owner=expert cache bytes=\d+ \([\d.]+ MiB\) for_conv=\d+")
         self.assertNotIn("PAST THE PLAN", log)
         # the room back: one conversation kept (the grown one dropped for the next), the quiet point takes it back
         self.log = Path(tempfile.mkdtemp()) / "host.log"
@@ -1000,7 +1230,7 @@ class HostFakeCardsTest(unittest.TestCase):
         self.assertEqual(run(h, self.P2, 16), fake_reference(self.P2, 16), "after the cache took the room back")
         h.close()
         log = self.log.read_text()
-        self.assertRegex(log, r"card 1: the expert cache took back [\d.]+ MiB", log)
+        self.assertRegex(log, r"card 1: mem\.take_back owner=expert cache bytes=\d+ \([\d.]+ MiB\) for_conv=none", log)
         self.assertNotIn("PAST THE PLAN", log)
 
     def test_more_residents_than_rows_park_on_a_full_card(self):
@@ -1144,16 +1374,18 @@ class HostFakeCardsTest(unittest.TestCase):
                 self.assertIn("CUDA_VISIBLE_DEVICES=0,1", msg)
             finally:
                 del os.environ["CUDA_VISIBLE_DEVICES"]
-            # --plan says the same on its stderr; the verdict is still the JSON the check reads (rc 0, invalid:
-            # the card's room is 0) - never the SHORT lines
-            args = [FAKE, "--pack", FAKE_PACK, "--devices", "0,2", "--numa", "0,0", "--p2p", "0-1", "--parallel", "2",
-                    "--max-context", "4096", "--plan", "--json"]
+            # --plan says the same on its stderr and exits 1: no answer about a card that is not there, so no
+            # verdict on stdout - and never the SHORT lines
             env = dict(os.environ, MODEL_HOST_TEST_FAKE_CARDS="2", MODEL_HOST_TEST_FAKE_MIB="1024")
-            out = subprocess.run(args, capture_output=True, text=True, env=env, timeout=120)
-            self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertFalse(json.loads(out.stdout)["valid"])
-            self.assertIn("card 2 is not visible", out.stderr)
-            self.assertNotIn("SHORT", out.stderr)
+            for pack in (FAKE_PACK, os.environ.get("MODEL_HOST_TEST_GLM_PACK")):
+                if not pack:
+                    continue
+                args = [FAKE, "--pack", pack, "--devices", "0,2", "--numa", "0,0", "--p2p", "0-1", "--parallel", "2",
+                        "--max-context", "4096", "--plan", "--json"]
+                out = subprocess.run(args, capture_output=True, text=True, env=env, timeout=120)
+                self.assertEqual((out.returncode, out.stdout), (1, ""), out.stderr)
+                self.assertEqual(out.stderr, "saguaro-model: card 2 is not visible to this process: the machine has no "
+                                             "such card\n")
         finally:
             os.environ.update(held)
 

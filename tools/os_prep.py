@@ -302,17 +302,17 @@ def mac_wired_limit_verdict(wired_mb, need_gib, mode):
     if wired_mb is None:
         return {"status": "ok",
                 "lines": [f"the wired-memory limit (iogpu.wired_limit_mb) is not set: the driver's default applies. "
-                          f"The plan needs {need_gib:g} GB wired; if a Metal map ever fails, raise it with "
+                          f"The plan needs {need_gib:g} GiB wired; if a Metal map ever fails, raise it with "
                           f"sudo sysctl iogpu.wired_limit_mb={need_mb}"]}
     if wired_mb < need_mb:
         return {"status": "refuse" if mode == "dedicated" else "warn",
                 "lines": [f"the wired-memory limit (iogpu.wired_limit_mb) is {wired_mb} MB, under the "
-                          f"{need_gib:g} GB ({need_mb} MB) the plan's memory needs: Metal's unified-memory "
+                          f"{need_gib:g} GiB ({need_mb} MB) the plan's memory needs: Metal's unified-memory "
                           f"allocations fail past it. Fix: sudo sysctl iogpu.wired_limit_mb={need_mb} (at once, "
                           f"resets at reboot; a LaunchDaemon makes it stick)"]}
     return {"status": "ok",
             "lines": [f"the wired-memory limit (iogpu.wired_limit_mb) is {wired_mb} MB, at or above the "
-                      f"{need_gib:g} GB the plan's memory needs"]}
+                      f"{need_gib:g} GiB the plan's memory needs"]}
 
 
 def mac_wired_limit_state():

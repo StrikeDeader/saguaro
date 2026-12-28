@@ -92,6 +92,54 @@ int main() {
         a.end();
         check(window_state(3).load() == 0, "the next window starts at once");
     }
+    {   // the model host's gate: what is let go beside a window waits for the serving thread's next quiet launch
+        static std::atomic<int> gone{0};
+        auto back = [](void*) { return ++gone, 0; };
+        check(!beside_windows(4), "the gate is off: nothing is kept");
+        device_gate().store(true);
+        bool other = false;
+        std::thread([&] { other = beside_windows(4); }).join();
+        check(other && !beside_windows(4), "another thread always keeps, the serving one only beside a window");
+        WindowMark a, b;
+        a.begin(4);
+        check(beside_windows(4), "a window is up");
+        keep_for_later(4, back, nullptr);
+        b.begin(4);
+        check(gone.load() == 0, "a second window beside it gives nothing back");
+        a.end(), b.end();
+        {
+            ReadMark r;
+            a.begin(4), a.end();
+            check(gone.load() == 0, "nor one beside a read");
+        }
+        std::thread([&] { give_back_kept(4); }).join();
+        check(gone.load() == 0, "nor another thread");
+        a.begin(4), a.end();
+        check(gone.load() == 1 && kept_list(4).n.load() == 0, "the first quiet launch does");
+        device_gate().store(false);
+    }
+    {   // saguaro-qfn: the rule for one thread's scope only
+        static std::atomic<int> gone{0};
+        auto back = [](void*) { return ++gone, 0; };
+        WindowMark a;
+        a.begin(5);
+        bool in = false, after = true, kept = false;
+        std::thread([&] {
+            {
+                const GateHere outer;
+                { const GateHere inner; }
+                in = beside_windows(5);
+                if (in) keep_for_later(5, back, nullptr);
+                kept = gone.load() == 0;
+            }
+            after = beside_windows(5);
+        }).join();
+        check(in && kept, "a read's thread in the scope keeps what it lets go");
+        check(!after && !beside_windows(5), "outside it, and on other threads, nothing changes");
+        a.end();
+        a.begin(5), a.end();
+        check(gone.load() == 1, "given back before the next window");
+    }
     std::printf("%s\n", fails == 0 ? "window_guard_test: all passed" : "window_guard_test: FAILED");
     return fails != 0;
 }

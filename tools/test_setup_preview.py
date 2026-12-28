@@ -369,7 +369,8 @@ class TestT40Support(PreviewRun):
     def test_the_amd_note_is_said_only_on_an_amd_menu(self):
         """PLAN-t40-support-141 item 3 (N4): choose_qfn_quant's "not measured on AMD yet" note is said only
         where the cards are AMD - their arch a gfx name (the gate reads the arch, not a name; D-069).  The probe
-        this pins: scratch/qfn_note_probe.py."""
+        this pins: scratch/qfn_note_probe.py.  The note lives on the flat menu (the tree takes the question
+        first), so the tree is held off here to pin the flat menu's gate alone."""
         rows: list = []
 
         def fake_choose(question, intro, options, default, yes, outro=()):
@@ -379,7 +380,8 @@ class TestT40Support(PreviewRun):
         a = argparse.Namespace(qfn_quant=None, yes=True, check=False)
         nv = [{"index": 0, "name": "Tesla T40", "vram_gb": 23.6, "arch": "75"}]
         amd = [{"index": 0, "name": "RX 9070 XT", "vram_gb": 15.9, "arch": "gfx1201"}]
-        with patch.object(maya, "choose", fake_choose):
+        with patch.object(maya, "choose", fake_choose), patch.object(maya, "tree_choose", return_value=None), \
+                patch.object(maya, "qfn_quant_fit", return_value=None):
             with contextlib.redirect_stdout(io.StringIO()):
                 maya.choose_qfn_quant(a, {}, nv, 128.0)
             nv_notes = [r[1] for r in rows]
@@ -532,7 +534,8 @@ class TestPretendPcs(PreviewRun):
 
 
 def model_state(d: Path) -> dict:
-    """Every name under d with its size, times, links, blocks and sha256 (a file over 1 MB: of its first and last MB)."""
+    """Every name under d with its size, times, links and sha256 (a file over 1 MB: of its first and last MB).  Not its
+    blocks: ZFS reports a new file's only seconds later, with nothing written meanwhile."""
     out = {}
     for p in sorted(d.rglob("*")):
         st = p.lstat()
@@ -542,7 +545,7 @@ def model_state(d: Path) -> dict:
                 h = hashlib.sha256(f.read(1 << 20))
                 f.seek(max(0, st.st_size - (1 << 20)))
                 h.update(f.read(1 << 20))
-            what += [st.st_blocks, h.hexdigest()]
+            what.append(h.hexdigest())
         elif not p.is_symlink():
             what[1:4] = what[2:4]
         out[str(p.relative_to(d))] = what

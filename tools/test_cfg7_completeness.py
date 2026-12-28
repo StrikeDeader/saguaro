@@ -58,7 +58,7 @@ FLAG_FILES = ("serve/server.py", "saguaro.py")
 # reads are fixtures), plus the QFN engine's two draft-layer modules (the review's F1).
 KEY_FILES = tuple([p.relative_to(ROOT).as_posix() for p in sorted((ROOT / "serve").glob("*.py"))
                    if not p.name.startswith("test_")]
-                  + ["saguaro.py",
+                  + ["saguaro.py", "tools/config_values.py",
                      "engines/qfn/strata_control/drafting.py",
                      "engines/qfn/strata_control/draft_layer.py"])
 
@@ -233,6 +233,7 @@ FLAG_PINS = {
         "--preview": X(ACTION),
         "--preview-pc": X(ACTION),
         "--port": K("port"),
+        "--quant": X(INSTALL),
         "--qwen4-quant": X(INSTALL),
         "--ram-budget-gib": K("ram_budget_gib"),
         "--rebuild": X(ACTION),
@@ -258,8 +259,7 @@ FLAG_PINS = {
 # section's fields are read off the section's own dict, which the callers also name cfg).
 KEY_PINS = {
     "serve/admin.py": {                       # (P11 server split part B: the admin move - the same reads
-        "args": X(ENGINE_ARGS),               #  serve/server.py's admin carried before, now serve/admin.py's)
-        "model_name": X(IDENTITY),            #  keyed exactly as server.py's and models.py's copies are
+        "model_name": X(IDENTITY),            #  keyed exactly as server.py's and models.py's copies are)
     },
     "serve/mcp.py": {
         "args": X(MCP_DESC),
@@ -294,12 +294,15 @@ KEY_PINS = {
         "turbo": X(TURBO_NOTE),
         "vision": K("vision"),
         "vision_off": K("vision"),
+        "draft": X(DESC),
+        "mmproj": X(DESC),
+        "mtp_pack": X(DESC),
+        "pack": X(DESC),
     },
     "serve/host_copies.py": {                 # (several of serve/model_host.py's engines: the same descriptor)
         "backend": K("backend"),
         "copies": X(DESC),
         "copies_move": X(DESC),
-        "devices": X(DESC),
         "keep": X(DESC),
         "log": X(DESC),
         "numa": X(DESC),
@@ -307,20 +310,37 @@ KEY_PINS = {
         "prompt_cache_root": X(DESC),
         "save_delay": X(DESC),
         "session_dir": X(DESC),
+        "max_context": K("max_context"),
     },
     "serve/model_host.py": {                  # (the model host's driver: the descriptor its command line is built
-        "copy_count": X(DESC),                #  (serve/host_copies.py writes it)
+        "copy_count": X(DESC),                #  from; serve/host_copies.py writes this one)
         "draft_fixed": X(DESC),
-        "devices": X(DESC),                   #  from - the generic host's settings move into settings.toml with
-        "engine": X(DESC),                    #  the host's P6 entry, a follow-up)
+        "root_doc": X(DESC),
+        "exit_save": X(DESC),
+        "save_quiet": X(DESC),
         "exe": X(VISION_EXE),
         "family": X(IDENTITY),
         "layout": X(DESC),
         "mmproj": X(DESC),                    #  (the vision tower's file; absent: no pictures)
+        "picture_limits": X(DESC),            #  (written by serve/qfn_host.py: the size the server resizes to)
         "numa": X(DESC),
         "p2p": X(DESC),
         "pack": X(DESC),
         "mtp_pack": X(DESC),
+        "vision_exe": X(VISION_EXE),         #  (gl-pictures-141: Glimmer's tower drives the external vision program)
+    },
+    "serve/qfn_host.py": {                    # (a saguaro-qfn config read for the model host: the same keys)
+        "family": X(IDENTITY),
+        "backend": K("backend"),
+        "env": X(ENV_MECH),
+        "exe": X(VISION_EXE),
+        "gpu": K("gpus"),
+        "host_exe": X(VISION_EXE),
+        "layer_split": K("layer_split"),
+        "model_name": X(IDENTITY),
+        "parallel": K("parallel"),
+        "settings": X(DESC),                  #  (the engine's settings block, passed on)
+        "vision": K("vision"),
     },
     "serve/qfn_engine.py": {
         "arch": X(DESC),
@@ -371,11 +391,14 @@ KEY_PINS = {
         "live_prices": K("live_prices"),
     },
     "serve/server.py": {
+        "host_notes": X(DESC),                #  (serve/qfn_host.py's own lines, printed at the start)
         "aliases": K("aliases"),
         "allow": K("allow"),
         "api_key": K("api_key"),
         "arch": X(DESC),
         "args": X(ENGINE_ARGS),
+        "host_ignored": X("qfn_host.to_host's words for the start line, never in a file"),
+        "host_notes": X("qfn_host.to_host's words for the start line, never in a file"),
         "backend": K("backend"),
         "copies": X(DESC),
         "cors_origins": K("cors_origins"),
@@ -441,8 +464,8 @@ KEY_PINS = {
         "installer": X(DESC),
         "lib_dirs": X(DESC),
         "log": X(DESC),
-        "max_context": K("max_context"),     # (a model-host config's top-level context - saguaro-model takes its flags as config keys; setup_plan_check reads it back, config_context_parallel)
         "model_name": X(IDENTITY),
+        "mtp_pack": X(DESC),
         "no_peer": K("no_peer"),             # (1.3.11 setup-peer-device-mismatch: the setup's record - a settings.toml entry since settings-1311-env-to-toml)
         "open_browser": K("open_browser"),
         "parallel": K("parallel"),
@@ -454,8 +477,22 @@ KEY_PINS = {
         "thinking_budget": K("thinking_budget"),
         "tokenizer": K("tokenizer"),
         "vision": K("vision"),
+        "vision_exe": X(VISION_EXE),         #  (gl-pictures-141: Glimmer's tower drives the external vision program)
         "vocab_size": N(TOK_META),
         "vram_elastic": K("vram_elastic"),
+    },
+    "tools/config_values.py": {               # (where both kinds of config keep the same values)
+        "args": X(ENGINE_ARGS),
+        "copies": X(DESC),
+        "devices": X(DESC),
+        "exe": X(VISION_EXE),
+        "gpu": K("gpus"),
+        "max_context": K("max_context"),
+        "numa": X(DESC),
+        "p2p": X(DESC),
+        "pack": X(DESC),
+        "parallel": K("parallel"),
+        "tokenizer": K("tokenizer"),
     },
     "engines/qfn/strata_control/drafting.py": {
         "args": X(ENGINE_ARGS),
@@ -501,7 +538,7 @@ MECHANISM_SEEDS = {"memory_mode", "oom_priority", "ram_cap_mib", "vram_cap_mib",
                    # verify.cpp, the GDN and the prefill MMQ's readers consume them), and their old env
                    # names stay accepted through the reader's legacy_env_settings shim
                    "dirty_cap_mb", "qsa_beside", "gdn_p40", "prefill_mmq_skip", "sm61_dense_mmq",
-                   "sm61_dense_mmq_skip"}
+                   "sm61_dense_mmq_skip", "sm61_pattn_scores"}
 
 
 # --------------------------------------------------------------------------------- the completeness functions

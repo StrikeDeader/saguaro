@@ -141,8 +141,8 @@ endif()
 add_library(glimmer_model glm_model.cpp register.cpp ${GLIMMER_MEM_SRC})
 target_include_directories(glimmer_model PUBLIC ${PROJECT_SOURCE_DIR}/models)
 target_link_libraries(glimmer_model PUBLIC glimmer_kernels glimmer_head glimmer_linear glimmer_dflash2
-                      glimmer_tp glimmer_cpu_slice maya_artifact maya_mem_planner maya_exec_choose maya_exec_comm
-                      maya_sample)
+                      glimmer_tp glimmer_cpu_slice glimmer_vision maya_artifact maya_mem_planner maya_exec_choose
+                      maya_exec_comm maya_sample)
 target_link_libraries(glimmer_model PRIVATE maya_warnings)
 if(MAYA_ENABLE_HIP)
   set_source_files_properties(glm_mem.cu PROPERTIES LANGUAGE HIP)
@@ -168,7 +168,10 @@ endif()
 # GL1.5: the family's vision process side (vision/glm_vision.hpp + tower.hpp) - the vision::Tower seat's
 # stub, the two ports of the pinned mtmd, the video's frame plan, the loan and the per-encode place, the
 # IMG1 / SVE1 files.  Host code only: no ggml, no device, no fixtures.
-add_library(glimmer_vision vision/glm_vision.cpp)
+# (gl-pictures-141 step 1: glm_tower.cpp + glm_proc.cpp - the family's seat adapter over the external vision
+#  program (vision-glimmer, tools/glimmer/vision) and the host's minimal child-process wrapper for it; the
+#  loan figure is glm_place.hpp's kVisionLoanEstimate, the one glm_spec.hpp's vision fact counts.)
+add_library(glimmer_vision vision/glm_vision.cpp vision/glm_tower.cpp vision/glm_proc.cpp)
 target_include_directories(glimmer_vision PUBLIC ${PROJECT_SOURCE_DIR}/models)
 # (host-pictures-141 step 1: vision/tower.hpp is the seat's definition now - include/saguaro/model/model.hpp -
 # so the library carries the seat's own include path and its headers' dependencies)
@@ -201,6 +204,24 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_ring_test PRIVATE glimmer_ref maya_kernels_cpu maya_warnings)
   add_test(NAME glm_ring_test COMMAND glm_ring_test)
   set_tests_properties(glm_ring_test PROPERTIES LABELS glimmer TIMEOUT 300)
+
+  # the wide read's host-side pieces: the side -> ring copy's segments and the ring view over them
+  add_executable(glm_read_host_test tests/glm_read_host_test.cpp)
+  target_link_libraries(glm_read_host_test PRIVATE glimmer_ref maya_warnings)
+  add_test(NAME glm_read_host_test COMMAND glm_read_host_test)
+  set_tests_properties(glm_read_host_test PROPERTIES LABELS glimmer TIMEOUT 60)
+
+  # the split global read: its arithmetic, and the kernel's source on the host (ucontext: not on Windows)
+  if(NOT WIN32)
+    add_executable(glm_read_split_test tests/glm_read_split_test.cpp)
+    target_link_libraries(glm_read_split_test PRIVATE glimmer_ref maya_warnings)
+    if(APPLE)   # (its lanes are ucontext's, which macOS declares only so)
+      target_compile_definitions(glm_read_split_test PRIVATE _XOPEN_SOURCE=700 _DARWIN_C_SOURCE)
+      target_compile_options(glm_read_split_test PRIVATE -Wno-deprecated-declarations)
+    endif()
+    add_test(NAME glm_read_split_test COMMAND glm_read_split_test)
+    set_tests_properties(glm_read_split_test PROPERTIES LABELS glimmer TIMEOUT 120)
+  endif()
 
   # when a read stands back for steps: no kernels, no cards
   add_executable(glm_stage_gate_test tests/glm_stage_gate_test.cpp)
@@ -264,6 +285,11 @@ if(MAYA_BUILD_TESTS)
     target_link_libraries(glm_read_bench PRIVATE glimmer_kernels maya_kernels ${_maya_gpu_runtime_target})
     add_test(NAME glm_read_bench COMMAND glm_read_bench)
     set_tests_properties(glm_read_bench PROPERTIES LABELS glimmer-device SKIP_RETURN_CODE 77 TIMEOUT 300)
+    add_executable(glm_read_split_bench tests/glm_read_split_bench.cpp)
+    target_include_directories(glm_read_split_bench PRIVATE ${_maya_gpu_include_directories})
+    target_link_libraries(glm_read_split_bench PRIVATE glimmer_kernels maya_kernels ${_maya_gpu_runtime_target})
+    add_test(NAME glm_read_split_bench COMMAND glm_read_split_bench)
+    set_tests_properties(glm_read_split_bench PROPERTIES LABELS glimmer-device SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     # The decode step's attention over a long chat: microseconds a call, against the kernels before it and the exact sum
     add_executable(glm_decode_bench tests/glm_decode_bench.cpp)
@@ -293,6 +319,14 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_graphs_test PRIVATE glimmer_ref maya_warnings)
   add_test(NAME glm_graphs_test COMMAND glm_graphs_test)
   set_tests_properties(glm_graphs_test PROPERTIES LABELS glimmer)
+
+  # PLAN-gl-grow-fail-141: a failed growth (DevBufT::ensure / WorkT::owned, the grow() and
+  # ensure_lanes() places) keeps the old buffers, the old cap and live p[] pointers.  Header-only
+  # with an injected failing allocator, so it runs in every build under the glimmer label.
+  add_executable(glm_grow_fail_test tests/glm_grow_fail_test.cpp)
+  target_link_libraries(glm_grow_fail_test PRIVATE glimmer_ref maya_warnings)
+  add_test(NAME glm_grow_fail_test COMMAND glm_grow_fail_test)
+  set_tests_properties(glm_grow_fail_test PROPERTIES LABELS glimmer)
 
   # GL0.5's kernel tests: the synthetic ones (incl. the runtime's sampler over the head's window) need
   # no fixtures; the golden-parity one reads the tiny goldens
@@ -367,6 +401,19 @@ if(MAYA_BUILD_TESTS)
   target_link_libraries(glm_vision_test PRIVATE glimmer_vision maya_warnings)
   add_test(NAME glm_vision_test COMMAND glm_vision_test)
   set_tests_properties(glm_vision_test PROPERTIES LABELS glimmer TIMEOUT 300)
+
+  # gl-pictures-141 step 1: the family's seat adapter over the external vision program - the lifecycle
+  # (the lazy start, the READY width check, the ENC round trip, QUIT), the answer file, the refusals, a
+  # program that dies and is started again, and the seat's facts (the loan pinned against glm_place.hpp's
+  # figure, so the tower and the planner cannot drift).  The program is a fake (deterministic records, no
+  # mtmd, no mmproj, no device) - it runs in every build.
+  add_executable(fake_vision_reader tests/fake_vision_reader.cpp)
+  target_compile_features(fake_vision_reader PRIVATE cxx_std_17)
+  add_executable(glm_tower_test tests/glm_tower_test.cpp)
+  target_link_libraries(glm_tower_test PRIVATE glimmer_vision maya_warnings)
+  target_compile_definitions(glm_tower_test PRIVATE FAKE_VISION_READER="$<TARGET_FILE:fake_vision_reader>")
+  add_test(NAME glm_tower_test COMMAND glm_tower_test)
+  set_tests_properties(glm_tower_test PROPERTIES LABELS glimmer TIMEOUT 300)
 
   # Review S1: the split-K decode with more splits than positions at gqa 4 / 8 - an empty split writes its gqa
   # rows only (a canary tail past the partials), the answer against an f64 softmax.  No fixtures; on a card
@@ -559,5 +606,22 @@ if(MAYA_BUILD_TESTS)
     target_compile_definitions(glimmer_cpu_slice_synth_test PRIVATE GLIMMER_CPU_SLICE_NO_FIXTURES=1)
     add_test(NAME glimmer_cpu_slice_synth_test COMMAND glimmer_cpu_slice_synth_test)
     set_tests_properties(glimmer_cpu_slice_synth_test PROPERTIES LABELS glimmer)
+  endif()
+  if(MAYA_KERNELS_METAL)
+    # These hand ordinary host memory to the kernels and read it back without a wait, or want the CPU twin's bits or its
+    # per-token INT8 rows: the CPU build's tests.  On Metal the glm_*_metal tests, glimmer_model_test and
+    # glm_lanes_device_test cover the same kernels.
+    foreach(_t glimmer_linear_test glimmer_head_test glimmer_dflash2_test glimmer_act_int8_test glm_tp_layer_test
+               glimmer_linear_fixture_test glimmer_head_fixture_test glimmer_dflash2_fixture_test
+               glimmer_act_int8_fixture_test)
+      if(TEST ${_t})
+        set_tests_properties(${_t} PROPERTIES DISABLED TRUE)
+      endif()
+    endforeach()
+    foreach(_t glm_rope_bits_test glimmer_model_test)
+      if(TARGET ${_t})
+        target_compile_definitions(${_t} PRIVATE GLIMMER_TEST_METAL=1)
+      endif()
+    endforeach()
   endif()
 endif()

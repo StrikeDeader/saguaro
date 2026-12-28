@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 
+#include <saguaro_qfn/core/guarded_waits.hpp>   // last: from here on a whole-device wait is checked
+
 namespace strata::core {
 
 namespace {

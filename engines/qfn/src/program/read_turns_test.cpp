@@ -74,8 +74,19 @@ int main() {
     check(!rt::applies(true, true, false, false, 2) && rt::applies(true, true, false, false, 1), "a high read gives way to nobody");
     check(!rt::read_gives_way(true, true, 5000, true, true) && rt::read_gives_way(true, true, rt::kStuckReadMs, false, true), "after a stuck turn the read goes on for long");
     check(rt::small_chunk(true, true, 8192, 900, true) == 0, "and in its own chunks");
-    check(rt::default_on(false, false) && !rt::default_on(true, false) && !rt::default_on(false, true), "on with CUDA, off on HIP and Metal");
-    check(rt::on(nullptr, true) == rt::kDefaultOn && rt::on("", true) == rt::kDefaultOn, "unset or empty: the backend's default");
+    check(rt::default_on(false, false) && !rt::default_on(true, false) && rt::default_on(false, true), "on with CUDA and Metal, off on HIP");
+    // the build kind actually being compiled: kDefaultOn is what on() falls back to when the variable is unset,
+    // so pin it (and the unset / empty paths through the default argument) per kind, not only default_on().
+#if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
+    const bool this_default = false;  // HIP: unmeasured
+#elif defined(SAGUARO_GPU_METAL)
+    const bool this_default = true;   // the Mac: measured on an M2 Max
+#else
+    const bool this_default = true;   // CUDA / plain host build
+#endif
+    check(rt::kDefaultOn == this_default, "this build kind's compiled-in default");
+    check(rt::on(nullptr, true) == this_default && rt::on("", true) == this_default, "unset or empty with the file source alone: this build kind's default");
+    check(!rt::on(nullptr, false) && !rt::on("", false), "unset or empty without the file source alone: off on every build kind");
     for (const bool dflt : {false, true})
         for (const bool file : {false, true}) {
             check(rt::on(nullptr, file, dflt) == (dflt && file) && rt::on("", file, dflt) == (dflt && file), "the default needs the file source alone");

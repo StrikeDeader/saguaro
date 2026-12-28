@@ -147,9 +147,13 @@ int main() {
             "saguaro_lock_test_status",
             "Name:\tstrata\nState:\tR (running)\nVmLck:\t   12345 kB\nVmPin:\t   6789 kB\n");
         const PinFigures fig = read_pin_figures(path);
+#if defined(__linux__)   // (the reader is Linux's)
         check(fig.known, "read_pin_figures: the fake status is known");
         check(fig.vmlck_bytes == 12345ull * 1024 && fig.vmpin_bytes == 6789ull * 1024,
               "read_pin_figures: VmLck + VmPin parsed");
+#else
+        (void) fig;
+#endif
         std::remove(path.c_str());
         const PinFigures missing = read_pin_figures("/proc/self/status/absent/no/such/file");
         check(!missing.known, "an unreadable status reads as unknown (never a wrong number)");

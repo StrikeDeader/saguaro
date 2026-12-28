@@ -25,6 +25,12 @@
 // --save-delay: a conversation idle S seconds is saved to the session dir while the host has nothing else to do
 //         (QFN's turn-save delay, default 120; < 0: only at exit). SIGTERM / SIGINT end the session cleanly (the
 //         exit save runs).
+// --session-gib: the session folder's size limit (0: the disk alone). --session-old DIR: saguaro-qfn's own files there count to
+//         it and leave first, and after --session-old-days (7) without use. --save-min-tokens, --save-quiet, --no-exit-save,
+//         --write-budget-gib: QFN's SAGUARO_TURN_SAVE_MIN_TOKENS, _QUIET, SAGUARO_EXIT_SAVE=0 and SAGUARO_WRITE_BUDGET_GIB.
+// --session-append 0: each save writes the chat's whole file; 1, the default: what is new, onto it (QFN's SAGUARO_SESSION_APPEND).
+// --idle-give: a conversation idle S seconds gives its card memory back while nothing runs, its copy stays in RAM
+//         (QFN's SAGUARO_ELASTIC_IDLE_S; 0, the default: only when another conversation needs the room).
 //
 // The composition root (ARCH 0's app layer): the only code that names both the runtime and the families.
 #pragma once
@@ -46,10 +52,18 @@ struct HostSeat {
     uint64_t ttm_limit_bytes = 0;
     // the GPU build's token picks on the head's card (null: on the host)
     std::unique_ptr<sample::WindowPicker> (*make_picker)(mem::PartMemory& memory, int head_dev) = nullptr;
+    // serve: a card's hardware queues opened before any other use of it (null: nothing to do)
+    void (*open_queues)(int dev) = nullptr;
 };
 
 // The program; `memory` builds the part memory the conversations live in (the device seat in a GPU build, the
 // host seat in a CPU build or a host-only family's test).
 int host_main(int argc, char** argv, MemoryFactory memory, const HostSeat& seat = {});
+
+// The --devices refusal on a CPU-only build (the host seat): a card was named, the build has no card backend,
+// and the model's declared weights are past the test packs' allowance - the refusal, naming the backends
+// and how to build one, or "" to serve as before (no --devices, a device seat, or a toy / test pack).
+std::string cpu_only_devices_refusal(const std::vector<int>& devices, bool devices_given, uint64_t weights_bytes,
+                                     bool device_backed);
 
 }  // namespace saguaro::app

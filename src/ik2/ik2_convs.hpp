@@ -302,6 +302,8 @@ public:
         }
         on_ = true;
         int n = 0;
+        size_t aged = 0, bad = 0;
+        double oldest_aged = 0;
         for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
             if (de.path().extension() == ".tmp") {
                 fs::remove(de.path(), ec);
@@ -310,8 +312,15 @@ public:
             if (de.path().extension() != ".ik2c") continue;
             const double age = std::chrono::duration<double>(fs::file_time_type::clock::now() -
                                                              fs::last_write_time(de.path(), ec)).count() / 86400.0;
+            if (age > o_.days) {   // (the age limit, named separately from another model's or format's below)
+                ++aged;
+                oldest_aged = std::max(oldest_aged, age);
+                fs::remove(de.path(), ec);
+                continue;
+            }
             Conv cv;
-            if (age > o_.days || !read_conv(o_, de.path().string(), cv, true)) {   // (old, or another model's or format's)
+            if (!read_conv(o_, de.path().string(), cv, true)) {   // (another model's or format's)
+                ++bad;
                 fs::remove(de.path(), ec);
                 continue;
             }
@@ -319,7 +328,15 @@ public:
             ++n;
         }
         folder_trim();
-        say_("folder " + o_.dir + ": " + std::to_string(n) + " saved conversation(s)");
+        std::string msg = "folder " + o_.dir + ": " + std::to_string(n) + " saved conversation(s)";
+        if (aged) {
+            char age_b[128];
+            std::snprintf(age_b, sizeof age_b, ", %zu older than the age limit (%.1f days at most, %.1f days since last use) - removed",
+                          aged, o_.days, oldest_aged);
+            msg += age_b;
+        }
+        if (bad) msg += ", " + std::to_string(bad) + " not this model's or format's - removed";
+        say_(msg);
     }
 
     // Room for `need` bytes in the folder (session_cap.hpp: its real use under SAGUARO_IK2_SLOT_GB and the disk's
@@ -363,12 +380,8 @@ public:
                     if (cv.loaded) cv.dirty = true;
                 }
         }
-        if (!plan.drop.empty() && say_) {   // (int-134 card: an eviction says so, as GLM's)
-            char gbs[32];
-            std::snprintf(gbs, sizeof gbs, "%.2f GB", (double) plan.cap / 1e9);
-            say_(std::to_string(plan.drop.size()) + " least recently used conversation(s) removed to stay under the "
-                 "folder's cap (" + gbs + ")");
-        }
+        if (!plan.drop.empty() && say_)   // (int-134 card: an eviction says so, as GLM's)
+            say_(maya::session_cap::size_limit_line(plan, plan.drop.size()));
         return true;
     }
     void reap_gone() {   // (kept only in the folder, and its file went)
@@ -636,15 +649,20 @@ private:
         //  save fit: once landed, their .tmp bytes (now unremovable, in the plan's `kept`) become removable files and
         //  their rest is no longer asked; this save's own need must then fit under the cap beside what still stays.
         //  No drain here: a caller may hold a reference into `parked`)
+        //  A write may land between the plan and this look: its .tmp is gone and measures 0 here, while the plan
+        //  counted its bytes as unremovable - `landed`: that plan is out of date, so plan again whatever it said
         uint64_t tmp_on = 0;
-        bool any = false;
+        bool any = false, landed = false;
         for (const Conv& w : parked)
             if (w.writing && &w != &cv) {
                 any = true;
-                tmp_on += folder_.bytes_of(conv_path(o_.dir, w.hist) + ".tmp");
+                const std::string path = conv_path(o_.dir, w.hist);
+                std::error_code ec;
+                tmp_on += folder_.bytes_of(path + ".tmp");
+                if (std::filesystem::exists(path, ec)) landed = true;   // (looked for last: no gap for a rename between)
             }
         const uint64_t kept_after = p.kept >= tmp_on ? p.kept - tmp_on : 0;
-        const bool can_help = any && need <= p.cap && kept_after <= p.cap - need;
+        const bool can_help = any && need <= p.cap && (landed || kept_after <= p.cap - need);
         bool waited = false;
         if (bgw_ && can_help)
             for (const Conv& w : parked)

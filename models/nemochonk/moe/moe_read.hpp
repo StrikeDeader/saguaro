@@ -32,6 +32,6 @@ struct Part {   // one card's picks of a read: those its tables hold
 void run(const Part& p, void* stream);
 
 // sum += far (may be null), then y = rms_norm(sum) * w a row
-void merge_norm(float* sum, const float* far, const float* w, float* y, int64_t T, int64_t lat, float eps, void* stream);
+void merge_norm(float* sum, const float* theirs, const float* w, float* y, int64_t T, int64_t lat, float eps, void* stream);
 
 }  // namespace nemochonk::moe::rd

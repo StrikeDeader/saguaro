@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace gpu = strata::gpu;
@@ -237,6 +238,20 @@ int main(int argc, char** argv) {
         CHECK(wrong == 0, "device_synchronize: %d wrong", wrong);
         std::printf("3c. device_synchronize waits for two streams: %s\n", wrong ? "FAIL" : "OK");
         gpu::free_device(dz);
+    }
+
+    // ---- 3d. an open encoder outlives the thread that made it (a read's worker that stops on an error)
+    {
+        gpu::memset_async(dy, 0, N * 4, s);
+        Axpy w{(uint64_t) dx, (uint64_t) dy, 1.0f, N};
+        std::thread([&] { gpu::metal::dispatch(s, p_axpy, &w, sizeof w, groups, threads); }).join();
+        gpu::metal::dispatch(s, p_axpy, &w, sizeof w, groups, threads);
+        gpu::stream_synchronize(s);
+        const float* yy = (const float*) gpu::host_view(dy);
+        int wrong = 0;
+        for (uint32_t i = 0; i < N; ++i) wrong += yy[i] != 2.0f * x[i];
+        CHECK(wrong == 0, "encoder across threads: %d wrong", wrong);
+        std::printf("3d. an encoder goes on after its thread: %s\n", wrong ? "FAIL" : "OK");
     }
 
     // ---- 4. replay cost of a 1,000-dispatch window

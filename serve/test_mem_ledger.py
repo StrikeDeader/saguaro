@@ -99,6 +99,29 @@ class LoadTable(unittest.TestCase):
         self.assertEqual(mem_ledger.load_table_lines({}), [])
 
 
+class CopyTotals(unittest.TestCase):
+    """copies-figures-141 step 1: several copies' ledgers summed into the totals, each copy kept by itself."""
+
+    def test_prom_rows_without_a_copy_is_the_old_series(self):
+        self.assertEqual(mem_ledger.prom_rows({"0": {"weights": 5}}),
+                         [('saguaro_mem_bytes{device="0",owner="weights"}', 5)])
+
+    def test_prom_rows_with_a_copy_carries_a_copy_label(self):
+        self.assertEqual(mem_ledger.prom_rows({"0": {"weights": 5}}, copy=1),
+                         [('saguaro_mem_bytes{copy="1",device="0",owner="weights"}', 5)])
+
+    def test_sum_tables_adds_per_device_per_owner_in_first_seen_order(self):
+        got = mem_ledger.sum_tables([{"0": {"weights": 5, "kv": 1}}, {"0": {"weights": 7}, "1": {"kv": 2}}, None, {}])
+        self.assertEqual(got, {"0": {"weights": 12, "kv": 1}, "1": {"kv": 2}})
+        self.assertEqual(list(got), ["0", "1"])
+
+    def test_format_report_round_trips_a_table(self):
+        table = {"0": {"weights": 12, "kv": 1}, "1": {"kv": 2}}
+        self.assertEqual(mem_ledger.format_report(table), "weights@0:12,kv@0:1,kv@1:2")
+        self.assertEqual(mem_ledger.parse_report(mem_ledger.format_report(table)), table)
+        self.assertEqual(mem_ledger.format_report(None), "")
+
+
 class SayLoadTable(unittest.TestCase):
     class Engine:
         def __init__(self, info):
@@ -198,6 +221,24 @@ class MetricsSection(unittest.TestCase):
         text = self.service({"engine_kind": "qfn"}).prometheus()
         self.assertNotIn("saguaro_mem_bytes", text)
 
+    def test_without_copies_it_shows_and_exports_exactly_as_before(self):
+        # (copies-figures-141 point 5: no copies_view / copy_infos on the engine - no "copies" key, no
+        #  saguaro_copy_* series, no copy-labelled mem or over-allocation series, the totals as reported)
+        info = {"mem": REPORT, "over_allocated": 1, "overallocation_short_host_bytes": 42}
+        m = self.service(info).metrics()
+        json.dumps(m)
+        self.assertNotIn("copies", m)
+        self.assertEqual(m["mem"], {"0": {"weights": 6678575104, "kv": 665719603, "blas_ws": 536870912},
+                                    "1": {"weights": 6678575104},
+                                    "host0": {"kv": 1073741824}})
+        text = self.service(info).prometheus()
+        self.assertNotIn("saguaro_copy_", text)
+        self.assertNotIn('saguaro_mem_bytes{copy=', text)
+        self.assertNotIn("saguaro_overallocated{copy=", text)
+        self.assertIn('saguaro_mem_bytes{device="0",owner="weights"} 6678575104', text)
+        self.assertIn("saguaro_overallocated 1\n", text)
+        self.assertIn('saguaro_overallocation_shortfall_bytes{where="host"} 42', text)
+
 
 class LoadLine(unittest.TestCase):
     """The one load print, end to end: a fake engine behind the real QfnEngine (the test_qfn_batch_stats pattern)
@@ -250,6 +291,60 @@ while not quit_.is_set():
     def test_the_report_never_reaches_a_requests_stream(self):
         engine, _ = self.start(MEM_INFO)
         self.assertTrue(engine.lines.empty())           # (the INFO line was consumed before READY: no request sees it)
+
+
+class CopiesPrometheus(unittest.TestCase):
+    """copies-figures-141 step 1 at the Service: HostCopies' aggregated `info` (the totals) plus its
+    per-copy views - saguaro_mem_bytes unlabelled is the sum, copy-labelled is each copy, and the
+    over-allocation flag and shortfalls likewise."""
+
+    def service(self, info, view, infos):
+        eng = SimpleNamespace(max_context=4096, info=info, vram=[], multi=4, batch=0, proc=None, progress=None,
+                              stat=None, stat_history=[], turn_saves=None,
+                              copies_view=lambda: view, copy_infos=lambda: infos)
+        return Service(eng, ByteTokenizer(), ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+    def test_mem_totals_and_each_copy(self):
+        info = {"mem": "weights@0:300,kv@0:80"}     # (the sum HostCopies.info carries: 100+200, 50+30)
+        view = [{"copy": 0, "state": "ready", "chats": 0, "waiting": 0, "unread_tokens": 0, "requests": 0, "moved_in": 0, "starts": 1, "mem": {"0": {"weights": 100, "kv": 50}}},
+                {"copy": 1, "state": "ready", "chats": 0, "waiting": 0, "unread_tokens": 0, "requests": 0, "moved_in": 0, "starts": 1, "mem": {"0": {"weights": 200, "kv": 30}}}]
+        text = self.service(info, view, [dict(info), dict(info)]).prometheus()
+        self.assertIn('saguaro_mem_bytes{device="0",owner="weights"} 300', text)
+        self.assertIn('saguaro_mem_bytes{device="0",owner="kv"} 80', text)
+        self.assertIn('saguaro_mem_bytes{copy="0",device="0",owner="weights"} 100', text)
+        self.assertIn('saguaro_mem_bytes{copy="1",device="0",owner="weights"} 200', text)
+        self.assertIn('saguaro_mem_bytes{copy="1",device="0",owner="kv"} 30', text)
+
+    def test_over_allocated_any_copy_with_each_copy_labelled(self):
+        info = {"over_allocated": 1, "overallocation_short_host_bytes": 150}   # (the sum: 100 + 50)
+        view = [{"copy": k, "state": "ready", "chats": 0, "waiting": 0, "unread_tokens": 0, "requests": 0, "moved_in": 0, "starts": 1, "mem": None} for k in (0, 1)]
+        infos = [{"over_allocated": 1, "overallocation_short_host_bytes": 100}, {"overallocation_short_host_bytes": 50}]
+        text = self.service(info, view, infos).prometheus()
+        self.assertIn("saguaro_overallocated 1\n", text)
+        self.assertIn('saguaro_overallocated{copy="0"} 1', text)
+        self.assertIn('saguaro_overallocated{copy="1"} 0', text)
+        self.assertIn('saguaro_overallocation_shortfall_bytes{where="host"} 150', text)
+        self.assertIn('saguaro_overallocation_shortfall_bytes{copy="0",where="host"} 100', text)
+        self.assertIn('saguaro_overallocation_shortfall_bytes{copy="1",where="host"} 50', text)
+
+    def test_prometheus_carries_waiting_per_copy(self):
+        # (copies-figures-141 step 2: waiting was /health and /metrics only; Prometheus now carries it per copy)
+        view = [{"copy": k, "state": "ready", "chats": 0, "waiting": w, "unread_tokens": 0, "requests": 0,
+                 "moved_in": 0, "starts": 1, "mem": None} for k, w in ((0, 2), (1, 0))]
+        text = self.service({}, view, [{}, {}]).prometheus()
+        self.assertIn("# TYPE saguaro_copy_waiting gauge", text)
+        self.assertIn('saguaro_copy_waiting{copy="0"} 2', text)
+        self.assertIn('saguaro_copy_waiting{copy="1"} 0', text)
+
+    def test_one_copy_exports_no_copy_labelled_series(self):
+        info = {"mem": "weights@0:100", "over_allocated": 1, "overallocation_short_host_bytes": 10}
+        text = self.service(info, [{"copy": 0, "state": "ready", "chats": 0, "waiting": 0, "unread_tokens": 0, "requests": 0, "moved_in": 0, "starts": 1, "mem": {"0": {"weights": 100}}}],
+                            [{"mem": "weights@0:100", "over_allocated": 1,
+                              "overallocation_short_host_bytes": 10}]).prometheus()
+        for labelled in ('saguaro_mem_bytes{copy=', 'saguaro_overallocated{copy=',
+                         'saguaro_overallocation_shortfall_bytes{copy='):
+            self.assertNotIn(labelled, text)
+        self.assertIn('saguaro_mem_bytes{device="0",owner="weights"} 100', text)
 
 
 if __name__ == "__main__":

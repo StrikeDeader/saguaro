@@ -155,6 +155,34 @@ int main() {
         c.close();
     }
 
+    // ---- 2b. a give whose wait fails after the cut: the next one frees the chunks, after the card's table ----
+    {
+        strata::core::ExpertCache c;
+        std::string err;
+        open_vmm(c, err);
+        strata::core::VmmRange* r = c.vmm_range();
+        std::vector<int32_t> res = residency();
+        std::vector<float> h = heat();
+        std::vector<std::pair<int32_t, int32_t>> prof;
+        res[3] = 15;   // the slot given up holds an expert
+        int syncs = 0, uploads = 0;
+        bool mapped_at_upload = false;
+        strata::program::VramPlumbing plumb;
+        plumb.synced = [&] { return ++syncs != 2; };   // (the wait after the cut fails once)
+        plumb.residency_uploaded = [&] { ++uploads; mapped_at_upload = r->mapped(15); return true; };
+        plumb.blob_bytes = [](int64_t) { return kBlob; };
+        plumb.log = [](std::string) {};
+        int64_t lo = 16, top = 16;
+        strata::program::ExpertVramEvictable ev(c, 0, 0, kExpert, 0, kLayers, &res, &h, &prof, plumb, &lo, &top, "gv CUDA0");
+        const auto quiet = saguaro::mem::QuietPoint::decode_step_end;
+        check(ev.release(saguaro::mem::Where::device, 0, (size_t) kBlob, quiet) == 0, "the failed wait gives nothing");
+        check(lo == 15 && r->mapped(15), "the slot is cut and its chunk still mapped");
+        check(ev.release(saguaro::mem::Where::device, 0, (size_t) kBlob, quiet) == (size_t) kBlob, "the next give frees it");
+        check(lo == 15 && !r->mapped(15), "without cutting another slot");
+        check(uploads == 1 && mapped_at_upload, "the card's table was uploaded before the chunk left");
+        c.close();
+    }
+
     // ---- 3. release / offer round trip keeps the bytes, and the take-back refills (D-008) -----------
     {
         strata::core::ExpertCache c;
@@ -210,6 +238,69 @@ int main() {
                             "refills landed");
         check(!lines.empty() && lines.back().find("slots refilled from the profile") != std::string::npos,
               "the take-back logged the refill, as the engine's take_back did");
+        c.close();
+    }
+
+    // ---- 3b. the take-back's reader-fence hold (PLAN-relief-fence-fix-142) ---------------------------
+    // The take-back latches a source blob and issues a cudaMemcpyAsync that lands later, on the give-way's
+    // thread - which is not the only thread a K/V grow's relief can run on.  The class takes one AsyncHold per
+    // refill through VramPlumbing::mark_reads, BEFORE blob_stable, and drops them only once plumbing_.synced
+    // has landed the copies, so a relief flipping the source's offsets in that window waits for the DMA instead
+    // of discarding under it.  Pinned here through the fence itself: the hold must still be up when the sync
+    // runs, and gone once it has returned.
+    {
+        strata::core::ExpertCache c;
+        std::string err;
+        open_vmm(c, err);
+        strata::core::VmmRange* r = c.vmm_range();
+        const int64_t mapped0 = r->mapped_count();
+
+        std::vector<int32_t> res = residency();
+        std::vector<float> h = heat();
+        std::vector<std::pair<int32_t, int32_t>> profile = {{0, 5}, {1, 7}};
+
+        std::vector<strata::core::VmmChunk> q;
+        strata::program::VramPlumbing plumb;
+        plumb.chunk_give = [&](int, strata::core::VmmChunk hh) { q.push_back(hh); };
+        plumb.chunk_take = [&](int, int64_t want) {
+            std::vector<strata::core::VmmChunk> out;
+            for (int64_t i = 0; i < want && !q.empty(); ++i) { out.push_back(q.back()); q.pop_back(); }
+            return out;
+        };
+        plumb.residency_uploaded = [] { return true; };
+        plumb.blob_bytes = [](int64_t) { return kBlob; };
+        std::vector<uint8_t> blob((size_t) kBlob, 0xAB);
+        plumb.blob_stable = [&](int64_t, int64_t) -> const uint8_t* { return blob.data(); };
+        // The engine wires this to srcp->mark_reads_async(); here it is the process-wide fence's own hold, so
+        // the test can ask the fence whether one is still up.
+        std::vector<uint64_t> held_epochs;
+        plumb.mark_reads = [&] {
+            strata::core::reader_fence::AsyncHold h = strata::core::reader_fence::global().hold_async();
+            held_epochs.push_back(h.epoch());
+            return h;
+        };
+        // The sync runs AFTER the copies were queued and BEFORE the holds drop: the fence must still report a
+        // hold from before the epoch the next relief would open.
+        bool busy_at_sync = false;
+        plumb.synced = [&] {
+            busy_at_sync = !held_epochs.empty() &&
+                           !strata::core::reader_fence::global().wait_quiet(held_epochs.front() + 1, 0);
+            return true;
+        };
+        plumb.log = [](std::string) {};
+
+        int64_t lo = kSlots, top = kSlots;
+        strata::program::ExpertVramEvictable ev(c, 0, /*staging_slots*/ 0, kExpert, 0, kLayers, &res, &h, &profile,
+                                                plumb, &lo, &top, "gv CUDA0");
+        const size_t give_b = (size_t) (8 * kBlob);
+        check(ev.release(saguaro::mem::Where::device, 0, give_b,
+                         saguaro::mem::QuietPoint::decode_step_end) == give_b, "3b: 8 chunks given");
+        ev.offer(saguaro::mem::Where::device, 0, give_b);
+        check(r->mapped_count() == mapped0, "3b: the round trip kept the bytes");
+        check(held_epochs.size() == 2, "3b: one hold per refilled slot, taken through the plumbing hook");
+        check(busy_at_sync, "3b: the hold was still up when the sync ran (the copies had not landed yet)");
+        check(strata::core::reader_fence::global().wait_quiet(held_epochs.front() + 1, 0),
+              "3b: the holds dropped once the sync had landed the copies");
         c.close();
     }
 

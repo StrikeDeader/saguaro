@@ -280,8 +280,8 @@ def clean_stale_session_tmp(session_dir, started: float | None = None) -> int:
         freed += st.st_size
         n += 1
     if n:
-        print(f"[saguaro] sessions: cleaned {n} old .tmp files a killed server left ({freed / 1e9:.1f} GB freed) "
-              f"in {d}", flush=True)
+        print(f"[saguaro] sessions: cleaned {n} of {len(victims)} .tmp files, older than this server's start "
+              f"({freed / 1e9:.1f} GB freed) in {d}", flush=True)
     return freed
 
 # Opt-in SAGUARO_BATCH_WRAP_SPILL=1 (server env or the config's "env"): the tokens the engine generated past a budget's stop
@@ -721,6 +721,26 @@ def btrace(*a):
         print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
 
 EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids
+
+
+def _eos_ids_from_args(args: list) -> set | None:
+    """The --eos-ids the engine is started with (glimmer-video-bounds-144 item 4: the driver's stop check must
+    name the engine's own stops, not only the defaults), as the engine parses it (its parse_i64_list: ids
+    separated by commas or spaces).  None when the run names none - or names one the engine would refuse at
+    its start (then the engine never comes up, and the driver keeps its defaults)."""
+    for i, a in enumerate(args):
+        if a == "--eos-ids" and i + 1 < len(args):
+            out = set()
+            for tok in args[i + 1].replace(",", " ").split():
+                try:
+                    v = int(tok)
+                except ValueError:
+                    return None
+                if v < 0:
+                    return None
+                out.add(v)
+            return out or None
+    return None
 # a batch slot's own lines, routed to its queue: its tokens and end, and (SAGUARO_SLOT_ADMIT) its admission's read
 # progress (BRP), its start or not (BRA <slot> <1|0>) and a refusal (BRE); plus the P3 interim pause/wait lines
 # (ARCH 1.2, PLAN-p3-line-protocol item 5): BPAUSE/BRESUME/BWAIT are slot lines too - the pump records and logs
@@ -944,6 +964,247 @@ def reply_words(msg) -> str:
     return (words + " " + " ".join(calls)).strip()
 
 
+def _kv_float(kv, key, default=0.0):
+    try:
+        return float(kv.get(key, default))
+    except ValueError:
+        return default
+
+
+def parse_done_line(line):
+    """A solo `DONE ...` line as the figures dict _parse_done books (None when the line is not a well-formed DONE).
+    The tools that start the engine themselves (tools/qfn/speed.py) share this instead of parsing DONE a second way."""
+    f = line.split()
+    if len(f) < 6 or f[0] != "DONE":
+        return None
+    try:
+        out = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
+               "decode_ms": float(f[4]), "finish": f[5]}
+        if len(f) >= 9:
+            out.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
+        if len(f) >= 11:
+            out.update(hits=int(f[9]), lookups=int(f[10]))
+        if len(f) >= 14:
+            out.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
+        if len(f) >= 15:
+            out.update(prompt_read=int(f[14]))
+        if len(f) >= 16:
+            out.update(offloaded=int(f[15]))
+    except ValueError:
+        return None
+    for tok in f[16:]:
+        key, eq, value = tok.partition("=")
+        if eq and key in ("chunk", "experts_streamed", "paused_layer", "paused_chunk", "paused_at"):
+            try:
+                out[key] = int(value)
+            except ValueError:
+                pass
+    return out
+
+
+def parse_bdone_line(line):
+    """A batch slot's `BDONE <slot> <produced> <finish> <ms> [<hits> <lookups> <drafts accepted> <drafts offered>]`
+    as a figures dict (None when the line is not a well-formed BDONE; `generated` is None when the produced field is
+    not a digit string, as _apply_bdone keeps the admission's count then).  Shared by the tools that start the engine
+    themselves instead of parsing BDONE a second way."""
+    f = line.split()
+    if len(f) < 5 or f[0] != "BDONE":
+        return None
+    try:
+        out = {"slot": int(f[1]), "generated": int(f[2]) if f[2].isdigit() else None,
+               "finish": f[3], "decode_ms": float(f[4])}
+    except ValueError:
+        return None
+    if len(f) >= 9:
+        try:
+            out.update(hits=int(f[5]), lookups=int(f[6]),
+                       drafts_accepted=int(f[7]), drafts_offered=int(f[8]))
+        except ValueError:
+            pass
+    return out
+
+
+def parse_bra_line(line):
+    """A batch slot's admission answer `BRA <slot> 1 prompt=<n> reused=<n> read_ms=<ms> wait_ms=<ms> [stage_ms=<ms>]`
+    or `BRA <slot> 0 <reason> [kept=<n>] [more=1] [short_mib=.. available_mib=.. reserve_mib=..]` as a dict
+    (None when the line is not a BRA).  Shared by the tools that start the engine themselves."""
+    f = line.split()
+    if len(f) < 3 or f[0] != "BRA":
+        return None
+    try:
+        slot = int(f[1])
+    except ValueError:
+        return None
+    if f[2] == "1":
+        kv = dict(x.partition("=")[::2] for x in f[3:] if "=" in x)
+        return {"slot": slot, "start": True, "prompt": int(_kv_float(kv, "prompt")),
+                "reused": int(_kv_float(kv, "reused")), "read_ms": _kv_float(kv, "read_ms"),
+                "wait_ms": _kv_float(kv, "wait_ms"), "stage_ms": _kv_float(kv, "stage_ms")}
+    if f[2] == "0":
+        out = {"slot": slot, "start": False, "why": f[3] if len(f) > 3 else ""}
+        for x in f[4:]:
+            if x.startswith("kept="):
+                try:
+                    out["kept"] = max(0, int(x[5:]))
+                except ValueError:
+                    pass
+            elif x == "more=1":
+                out["more"] = True
+            elif x.startswith(("short_mib=", "available_mib=", "reserve_mib=")) and x.partition("=")[2].isdigit():
+                out.setdefault("lack", {})[x.partition("=")[0]] = int(x.partition("=")[2])
+        return out
+    return None
+
+
+_TAG_RE = re.compile(r"<\s*\|?\s*/?\s*[A-Za-z][\w:.-]*\s*\|?\s*>")
+_THINK_TAG = r"<\s*(?:\|\s*)?(?:/\s*)?\s*\|?\s*think(?:ing)?\s*\|?\s*>"
+_THINK_PAIR_RE = re.compile(_THINK_TAG + r".*?" + _THINK_TAG, re.S | re.I)
+
+
+def _after_last_think_close(text: str) -> str:
+    """The text after the last reasoning close (`</think>`, `< |/think|>`, ...): the reasoning is before it."""
+    cut = 0
+    for m in re.finditer(r"<[^<>]*>", text):
+        if re.sub(r"[\s|]", "", m.group(0)[1:-1]).lower().startswith("/think"):
+            cut = m.end()
+    return text[cut:]
+
+
+def _fold_words(text) -> str:
+    """Words with tags and reasoning blocks out, whitespace folded to single spaces (word boundaries kept)."""
+    return " ".join(_TAG_RE.sub(" ", _THINK_PAIR_RE.sub(" ", str(text or ""))).split())
+
+
+def _canon_value(value):
+    """A tool argument as one value: a JSON-looking string (`"2"`, `"true"`) reads as the value it names."""
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return value
+        return parsed if not isinstance(parsed, str) else value
+    return value
+
+
+def _canon_call(name, args) -> tuple:
+    return (str(name), tuple(sorted(
+        (str(k), json.dumps(_canon_value(v), sort_keys=True, default=str, ensure_ascii=False)) for k, v in args.items())))
+
+
+def _split_calls(text: str) -> tuple[str, list[str]]:
+    """(the text outside the tool-call blocks, the blocks' inner texts) - `<tool_calls>` wrappers are not calls."""
+    blocks, first, last_close = [], None, 0
+    for m in re.finditer(r"<[^<>]*>", text):
+        inner = re.sub(r"[\s|]", "", m.group(0)[1:-1]).lower()
+        if inner.startswith("/tool_call") and not inner.startswith("/tool_calls"):
+            last_close = m.end()
+        elif inner == "tool_call" or inner.startswith(("tool_call:", "tool_call=")):
+            if first is None:
+                first = m.start()
+            blocks.append(m.end())
+    if not blocks:
+        return text, []
+    spans = []
+    for start in blocks:
+        end = len(text)
+        for m in re.finditer(r"<[^<>]*>", text[start:]):
+            inner = re.sub(r"[\s|]", "", m.group(0)[1:-1]).lower()
+            if inner.startswith("/tool_call") or inner == "tool_call" or inner.startswith(("tool_call:", "tool_call=")):
+                end = start + m.start()
+                break
+        spans.append(text[start:end])
+    said = text[:first] + text[last_close:] if last_close > first else text[:first]
+    return said, spans
+
+
+def _parse_call_block(block: str):
+    """One call block as (name, arguments): `<function=..><parameter=..>`, `<invoke name=..>`, `<arg_key>` /
+    `<arg_value>`, or JSON.  None for a spelling this does not read (the caller then counts, not compares)."""
+    m = re.search(r"<function\s*=\s*([^\s>]+)\s*>", block, re.I)
+    if m:
+        args = {k: v.strip() for k, v in re.findall(
+            r"<parameter\s*=\s*([^\s>]+)\s*>(.*?)</parameter\s*>", block, re.S | re.I)}
+        return _canon_call(m.group(1), args)
+    m = re.search(r'<invoke\s+name\s*=\s*["\']([^"\']+)["\']\s*>', block, re.I)
+    if m:
+        args = {k: v.strip() for k, v in re.findall(
+            r"<([A-Za-z][\w:.-]*)\s*>(.*?)</\1\s*>", block[m.end():], re.S)}
+        return _canon_call(m.group(1), args)
+    pairs = re.findall(r"<arg_key[^>]*>(.*?)</arg_key[^>]*>\s*<arg_value[^>]*>(.*?)</arg_value[^>]*>", block, re.S | re.I)
+    if pairs:
+        head = block.split("<arg_key", 1)[0]
+        name = _TAG_RE.sub(" ", head).split()
+        if name:
+            return _canon_call(name[0], {k.strip(): v.strip() for k, v in pairs})
+    try:
+        data = json.loads(block.strip())
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        fn = data.get("function") if isinstance(data.get("function"), dict) else data
+        args = fn.get("arguments", fn.get("input", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = {"_text": args}
+        if fn.get("name") and isinstance(args, dict):
+            return _canon_call(fn["name"], args)
+    return None
+
+
+def _client_call(entry):
+    if not isinstance(entry, dict):
+        return None
+    fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+    args = fn.get("arguments", fn.get("input", fn.get("args", {})))
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {"_text": args}
+    if fn.get("name") and isinstance(args, dict):
+        return _canon_call(fn["name"], args)
+    return None
+
+
+def reply_carried(msg, written: str) -> bool:
+    """Whether the assistant message a client sends back is the reply the engine wrote (`written`, its tokens as text)
+    in another spelling: the reasoning left out, the whitespace folded, tags of its own around it.  A changed word, a
+    changed tool call (its name or arguments, added or dropped), or text after the last call is another reply - the
+    splice must not put the engine's original back in place of an edit.  Calls are compared as a multiset, so a
+    client re-ordering them or their arguments still counts as the same reply; a call spelling this does not read is
+    counted, not compared, rather than guessed at."""
+    if not isinstance(msg, dict) or not isinstance(written, str):
+        return False
+    content = msg.get("content")
+    if isinstance(content, list):
+        content = " ".join(p.get("text") or "" for p in content if isinstance(p, dict))
+    said, blocks = _split_calls(_after_last_think_close(written))
+    client_calls = msg.get("tool_calls")
+    if blocks:
+        if not client_calls:
+            return False
+        parsed = [_parse_call_block(b) for b in blocks]
+        if all(p is not None for p in parsed):
+            client_parsed = [_client_call(c) for c in client_calls]
+            if any(c is None for c in client_parsed):
+                return False
+            return _fold_words(said) == _fold_words(content) and collections.Counter(parsed) == collections.Counter(client_parsed)
+        return len(client_calls) == len(blocks) and _fold_words(said) == _fold_words(content)
+    if client_calls:
+        return False
+    return _fold_words(said) == _fold_words(content)
+
+
+class Turn(list):
+    """A request's messages, with its prompt before the pictures' placeholders were expanded: `asked` as the template
+    rendered it, `sent` with an earlier reply's own tokens spliced in (the same list when nothing was).  `length`: the
+    prompt's as it went to the engine."""
+    asked = sent = None
+    length = 0
+
+
 class TurnReuse:
     """PLAN-port-conv-reuse: the engine's own tokens for the turn a client sends back re-rendered.
 
@@ -989,8 +1250,19 @@ class TurnReuse:
         base = len(ids)
         if isinstance(hist, int) and not isinstance(hist, bool) and 0 < hist <= len(ids):
             base = hist                            # (a resumed call: the prompt before the segments that went on)
+        # The next request's prompt is compared with what this one rendered to, not with what was sent: that has the
+        # replies' own tokens in it already, and the client spells those replies its own way in every request.
+        asked, sent = getattr(messages, "asked", None), getattr(messages, "sent", None)
+        if asked and sent:
+            if base != messages.length:            # (a resumed call that does not say where it went on from)
+                return
+            ids = list(sent) + ids[base:]
+        else:
+            asked = ids[:base]
+        tail = max(0, min(int(gen_tail or 0), len(asked) - 1))
+        history = (list(sent) if asked and sent else ids[:base])
         with self.lock:
-            self.ring.append({"ids": ids, "hist": base - max(0, min(int(gen_tail or 0), base - 1)),
+            self.ring.append({"ids": ids, "asked": asked[:len(asked) - tail], "history": history[:len(history) - tail],
                               "gen": gen, "messages": list(messages)})
 
     def forget(self) -> None:
@@ -1004,19 +1276,24 @@ class TurnReuse:
         with self.lock:
             return bool(self.ring)
 
-    def splice(self, messages, prompt, head, at, ends=()) -> tuple[list[int], int] | None:
+    def splice(self, messages, prompt, head, at, ends=(), text=None) -> tuple[list[int], int] | None:
         """-> (the tokens to send for this request instead of `prompt`, how many of them are the reply's - every
         token the engine made for it), or None for `prompt` as it is.  `messages` the
         request's own, `prompt` its prompt as rendered, `head` the tokens of the same prompt up to and including the
         reply it carries back - the template rendered over those messages with no generation prompt (Service.
         prepare renders it to find where the reply's spelling ends) - and `at` the index of that reply in `messages`
         (Service._reply_index's).  `ends`: the token ids that end a turn; the template's closing of the reply (its
-        `<|im_end|>` and newline) goes back in after the engine's tokens, less what they already hold of it.
+        `<|im_end|>` and newline) goes back in after the engine's tokens, less what they already hold of it.  `text` turns
+        the engine's tokens into text: with it, a reply the client edited is not taken for the engine's own (reply_carried).
 
         Every remembered turn is tried, newest first: a side request of its own (a title, a summary) answered
         between two turns of this chat must not hide the chat's record.  A record whose history ends anywhere but
         just before `at` is not this request's last turn - the chat moved on several turns since - and is passed
-        over: splicing at `at` with an older record's tokens would drop what came between."""
+        over: splicing at `at` with an older record's tokens would drop what came between.
+
+        When the last reply is not spliced, the replies before it still keep the engine's tokens, up to the newest turn
+        remembered: the client's spelling of them would send the whole conversation back to be read from the first of
+        them on (the answer is then 0 tokens of the reply's)."""
         with self.lock:
             records = list(reversed(self.ring))
         if not records:
@@ -1025,9 +1302,12 @@ class TurnReuse:
             return None
         if not isinstance(messages, list) or not isinstance(prompt, list) or not isinstance(head, list):
             return None
-        hn, why = len(head), None
+        hn, why, earlier = len(head), None, None
         for rec in records:
-            prev, ids, gen, hist = rec["messages"], rec["ids"], rec["gen"], rec["hist"]
+            prev, ids, gen, asked = rec["messages"], rec["ids"], rec["gen"], rec["asked"]
+            if earlier is None and len(prev) <= at and rec["history"] != asked and prompt[:len(asked)] == asked \
+                    and messages[:len(prev)] == prev:
+                earlier = rec["history"] + prompt[len(asked):]
             if len(prev) != at:
                 why = why or "not the last turn"
                 continue
@@ -1038,21 +1318,19 @@ class TurnReuse:
             if not isinstance(back, dict) or back.get("role") != "assistant":
                 why = why or "no reply carried back"
                 continue
-            # (the guard is the message LIST, not the reply's content - the reply's own spelling is never compared,
-            #  because a client re-renders every answer and only the history and the position can be checked.  The
-            #  assumption, stated so it is a choice and not a surprise (REVIEW-RESULT M3): the assistant message
-            #  carried back IS the reply the engine wrote, re-spelled - a client that EDITS or reverts its last
-            #  answer has the engine's original tokens put back in place of the edit.  Checking the content would
-            #  mean assembling the assistant message this server sent and matching it across templates;
-            #  reply_words() is that comparison's shape, and it stays a tool, not a guard here.)
-            if hn <= hist or hn >= len(prompt) or prompt[:hn] != head:
-                why = why or "the prompt does not split"
-                continue
-            if prompt[:hist] != ids[:hist]:
+            if prompt[:len(asked)] != asked:
                 why = why or "the history moved"
                 continue
+            # (REVIEW-RESULT M3: without this a client that edits its last answer had the engine's original tokens put
+            #  back in place of the edit)
+            if text is not None and not reply_carried(back, text(gen)):
+                why = why or "the reply was edited"
+                continue
+            if hn <= len(asked) or hn >= len(prompt) or prompt[:hn] != head:
+                why = why or "the prompt does not split"
+                continue
             # (an answer cut at max_tokens holds no <|im_end|>, a finished one not the newline after it)
-            close = next((k for k in range(hn - 1, hist - 1, -1) if head[k] in ends), hn)
+            close = next((k for k in range(hn - 1, len(asked) - 1, -1) if head[k] in ends), hn)
             if close < hn and gen[-1] == head[close]:
                 close += 1
             out = list(ids) + list(gen) + list(prompt[close:])
@@ -1062,7 +1340,7 @@ class TurnReuse:
             return out, len(gen)
         with self.lock:
             self.missed[why or "nothing remembered"] += 1
-        return None
+        return (earlier, 0) if earlier is not None else None
 
     def figures(self) -> dict:
         """/metrics: how often the re-injection happened, and why it did not when it could have."""
@@ -1116,6 +1394,9 @@ class StrataEngine:
         self.proc, self.pump, self.err_pump, self.log = None, None, None, None
         self.ended, self.unloaded = True, True
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
+        # (glimmer-video-bounds-144 item 4: the engine's own stops when the run names them - the driver's
+        #  "the answer ended by itself" check below reads this, not the hard-coded default pair)
+        self.eos_ids = _eos_ids_from_args(args) or set(EOS_IDS)
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.ready_words: tuple = ()     # READY's capability words (stop, pause, keepread), whatever the engine says
         self.last = {}
@@ -1850,27 +2131,10 @@ class StrataEngine:
         self.info = {**info, **self.info}
 
     def _parse_done(self, line):
-        f = line.split()
-        self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
-                     "decode_ms": float(f[4]), "finish": f[5]}
-        if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
-            self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
-        if len(f) >= 11:                                  # decode hit rate fields
-            self.last.update(hits=int(f[9]), lookups=int(f[10]))
-        if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
-            self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
-        if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
-            self.last.update(prompt_read=int(f[14]))
-        if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
-            self.last.update(offloaded=int(f[15]))
-        for tok in f[16:]:                                # key=value fields after the positional ones (the prompt's
-            key, eq, value = tok.partition("=")           # first chunk and its streamed expert blobs)
-            if eq and key in ("chunk", "experts_streamed",
-                              "paused_layer", "paused_chunk", "paused_at"):   # P125j: where a layer pause cut it
-                try:
-                    self.last[key] = int(value)
-                except ValueError:
-                    pass
+        parsed = parse_done_line(line)
+        if parsed is None:
+            raise ValueError(f"malformed DONE line: {line!r}")
+        self.last = parsed
 
     stat = None       # the engine's latest STAT line (the batch windows' Monitor line: vram_hit, the MTP drafts)
 
@@ -2367,15 +2631,21 @@ class StrataEngine:
     def _apply_bdone(self, f: list[str]) -> None:
         """`BDONE <slot> <produced> <finish> <ms> [<hits> <lookups> <drafts accepted> <drafts offered>]` into this
         request's figures (the last four: the slot's own, engine 0.1.50+; an older engine's line has only the five)."""
-        if len(f) >= 5 and isinstance(self.last, dict):
-            self.last = {**self.last, "finish": f[3], "decode_ms": float(f[4]),
-                         "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
-            if len(f) >= 9:
-                try:
-                    self.last.update(hits=int(f[5]), lookups=int(f[6]),
-                                     drafts_accepted=int(f[7]), drafts_offered=int(f[8]))
-                except ValueError:
-                    pass
+        parsed = parse_bdone_line(" ".join(f))
+        if parsed is None:
+            # (glimmer-video-bounds-144 item 3: the engine prints its BDONE with fixed printf forms, so a broken
+            #  one is corruption in the line stream: the request keeps the admission's figures - failing a fully
+            #  answered request over a broken figures line would be worse, and the nonfinite end is read from the
+            #  line's own word, not the parse - but the drop is said in the log, not silent)
+            print(f"[saguaro] a malformed BDONE line was ignored: {' '.join(f)!r}", flush=True)
+            return
+        if isinstance(self.last, dict):
+            self.last = {**self.last, "finish": parsed["finish"], "decode_ms": parsed["decode_ms"],
+                         "generated": parsed["generated"] if parsed["generated"] is not None
+                         else self.last.get("generated")}
+            for key in ("hits", "lookups", "drafts_accepted", "drafts_offered"):
+                if key in parsed:
+                    self.last[key] = parsed[key]
 
     def _bdone_after_eos(self, slot: int, wait_s: float = 2.0, q=None):
         """#1869: a request in a slot whose consumer left at the stop token has its BDONE right behind it (the engine prints it
@@ -2723,6 +2993,29 @@ class StrataEngine:
             def going_on(e):
                 return not (self.room_elders and len(e) > 3 and e[3] not in self.room_elders)
             return any(len(e) > 5 and e[5] == PRIO_HIGH and going_on(e) for e in self.wait_lens)
+
+    def _remember_turn(self, prompt, out, gen0, ids, sampling, cancel) -> None:
+        """PLAN-port-conv-reuse: remember one answered turn, by its tokens - the prompt as sent and every
+        token the engine made for the reply (`out[gen0:]`; the slot's own held stream is that less the last
+        one).  Both sites that see a finished answer call this: the BDONE branch (the consumer drained to
+        BDONE) and the finally's EOS path (the consumer broke on the stop token and closed, so the BDONE
+        branch never ran - turn-reuse-stop-142).  The rule is the same at both: nothing is remembered while
+        the request is cancelled, or without the server's `_turn` messages; a cut or partial answer reaches
+        neither site."""
+        if cancel.is_set():
+            return
+        turn = (sampling or {}).get("_turn")
+        if turn is None:
+            return
+        # (the boundary's base: a call that went on after earlier segments - or made a hand-back itself -
+        #  has the original prompt plus what they wrote, and the generation prompt is no longer at its end;
+        #  the server names the original length (_turn_hist), a hand-back this call made leaves it at `ids`.
+        #  A call that ran whole needs neither, and remember derives the boundary.)
+        hist = (sampling or {}).get("_turn_hist")
+        if not isinstance(hist, int) or isinstance(hist, bool) or not 0 < hist <= len(prompt):
+            hist = len(ids) if len(prompt) > len(ids) else None
+        self.turn_reuse.remember(list(prompt), list(out[gen0:]) if gen0 is not None else [],
+                                 (sampling or {}).get("_gen_tail"), turn, hist)
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Every request goes to a slot from its first token (PLAN-solo-mode-flag): a BGEN that names no
@@ -3097,22 +3390,7 @@ class StrataEngine:
                         #  retries for memory (BWAIT heartbeats) and never ends a slot for it, so no branch here
                         #  reads those words any more.  D-053: the memory classes are the last resort only -
                         #  _leave_slot's bound - and a finish word is not that site.)
-                        # PLAN-port-conv-reuse: the turn, by its tokens - the prompt as sent and every token the
-                        # engine made for the reply (out[gen0:]; the slot's own held stream is that less the last
-                        # one).
-                        if not cancel.is_set():
-                            turn = (sampling or {}).get("_turn")
-                            if turn is not None:
-                                # (the boundary's base: a call that went on after earlier segments - or made a
-                                #  hand-back itself - has the original prompt plus what they wrote, and the
-                                #  generation prompt is no longer at its end; the server names the original
-                                #  length (_turn_hist), a hand-back this call made leaves it at `ids`.  A call
-                                #  that ran whole needs neither, and remember derives the boundary.)
-                                hist = (sampling or {}).get("_turn_hist")
-                                if not isinstance(hist, int) or isinstance(hist, bool) or not 0 < hist <= len(prompt):
-                                    hist = len(ids) if len(prompt) > len(ids) else None
-                                self.turn_reuse.remember(list(prompt), list(out[gen0:]) if gen0 is not None else [],
-                                                    (sampling or {}).get("_gen_tail"), turn, hist)
+                        self._remember_turn(prompt, out, gen0, ids, sampling, cancel)
                         left = int(max_new) - len(out)
                         # (PLAN-solo-mode-flag: a slot left alone decodes at solo speed in place, so the request is never moved back to the solo path mid-reply;
                         #  PLAN-solo-loop-removal step 4: the main context is no longer a home at all)
@@ -3145,11 +3423,16 @@ class StrataEngine:
                 slot, sq = live["slot"], live.get("q")     # the engine placed this request (BPLACE claimed the slot) but _control had
                 #  not returned yet: the consumer left mid-admission.  The claim must be given back below.
             bdone_in = False
-            if phase == "slot" and slot is not None and out and out[-1] in EOS_IDS and self.gen == born:
+            if phase == "slot" and slot is not None and out and out[-1] in self.eos_ids and self.gen == born:
                 bd = self._bdone_after_eos(slot, q=sq)            # (#1869) the slot's figures, not the admission's
                 if bd is not None:
                     self._apply_bdone(bd.split())
                     bdone_in = True
+                # (turn-reuse-stop-142: the answer ended by itself - the EOS token - but the consumer closed
+                #  before the BDONE branch ran.  Remember it here, on the EOS alone when no BDONE came in
+                #  time; a nonfinite BDONE dropped the slot's state, so it remembers nothing.)
+                if bd is None or bd.split()[3:4] != ["nonfinite"]:
+                    self._remember_turn(prompt, out, gen0, ids, sampling, cancel)
             if reused0 is not None and isinstance(self.last, dict):
                 self.last = {**self.last, "reused": reused0}
             self._room_elder_leave(cancel)             # PLAN-room-wait-bound: whatever ended it, the requests
@@ -3427,31 +3710,28 @@ class StrataEngine:
                     beat = time.monotonic()
                     yield None
             elif line.startswith("BRA "):                    # BRA <slot> 1 prompt=N reused=R read_ms=M wait_ms=W
-                if f[2:3] != ["1"]:
-                    out = {"start": False, "why": f[3] if len(f) > 3 else ""}
-                    for x in f[4:]:               # G10: `BRA <slot> 0 cancel kept=<n>`: the stopped read kept its part
-                        if x.startswith("kept="):  #  in the slot: the driver books it, the next BGEN continues there
-                            try:
-                                out["kept"] = max(0, int(x[5:]))
-                            except ValueError:
-                                pass
-                        elif x == "more=1":       # a memory refusal while memory is on its way back
-                            out["more"] = True
-                        elif x.startswith(("short_mib=", "available_mib=", "reserve_mib=")) and x.partition("=")[2].isdigit():
-                            out.setdefault("lack", {})[x.partition("=")[0]] = int(x.partition("=")[2])
+                bra = parse_bra_line(line)
+                if bra is None and (len(f) < 3 or f[2] not in ("0", "1")):
+                    # as before the parse_bra_line extraction: any flag other than "1" (including a short
+                    # line) is a refusal, not a reason to keep waiting for a BRA that will not come
+                    return {"start": False, "why": f[3] if len(f) > 3 else ""}
+                if bra is None:
+                    yield None
+                    continue
+                if not bra["start"]:
+                    out = {"start": False, "why": bra["why"]}
+                    if "kept" in bra:                          # G10: the stopped read kept its part in the slot
+                        out["kept"] = bra["kept"]              #  - the driver books it, the next BGEN continues there
+                    if bra.get("more"):                        # a memory refusal while memory is on its way back
+                        out["more"] = True
+                    if bra.get("lack"):
+                        out["lack"] = bra["lack"]
                     return out
-                kv = dict(x.partition("=")[::2] for x in f[3:] if "=" in x)
-
-                def num(k, default=0.0):
-                    try:
-                        return float(kv.get(k, default))
-                    except ValueError:
-                        return default
-                n, reused = int(num("prompt")), int(num("reused"))
                 return {"start": True,
-                        "figures": {"generated": 0, "prompt_tokens": n, "prompt_ms": num("read_ms") + num("wait_ms"),
-                                    "decode_ms": 0.0, "finish": "length", "reused": reused,
-                                    "prompt_read": max(0, n - reused)}}
+                        "figures": {"generated": 0, "prompt_tokens": bra["prompt"],
+                                    "prompt_ms": bra["read_ms"] + bra["wait_ms"],
+                                    "decode_ms": 0.0, "finish": "length", "reused": bra["reused"],
+                                    "prompt_read": max(0, bra["prompt"] - bra["reused"])}}
             elif line.startswith("RHB "):                    # U5 read heartbeat: the slot's read ~four times a
                 kv = dict(x.partition("=")[::2] for x in f[1:] if "=" in x)   #  pump kept read_live's copy current)
                 try:
@@ -3880,6 +4160,7 @@ class Vision:
         self.stopped = True
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        self.sources: dict[bytes, str] = {}             # an image as it came (its hash) -> its key in the cache
         # opt-in (the vision section's "elastic": true, with the engine lending its room): the encoder starts with the
         # first picture and stops after elastic_idle_s without one (VRAM back at once, VLEND/VRECLAIM); its weight
         # files stay hot in the OS file cache for elastic_keep_s after that, so the next restart loads from RAM -
@@ -4160,6 +4441,24 @@ class Vision:
                 raise ClientGone()
             out.append(self.encode(src, keep=[p for p, _ in out]))
         return out
+
+    def cached(self, raw: bytes) -> tuple[Path, int] | None:
+        """The answer known() noted for an image as it came (before normalize and the scaling, 0.4 s for a full-HD
+        screenshot), without the encoder running; else None."""
+        with self.lock:
+            key = self.sources.get(hashlib.sha256(raw).digest())
+            hit = self.cache.pop(key, None)
+            if hit is None or not hit[0].is_file():
+                return None
+            self.cache[key] = hit                                      # most recently used last
+            return hit
+
+    def known(self, raw: bytes, item: tuple[Path, int]):
+        """`raw`, an image as it came, encodes to `item` (encode()'s answer)."""
+        with self.lock:
+            self.sources[hashlib.sha256(raw).digest()] = item[0].stem
+            while len(self.sources) > 4096:
+                self.sources.pop(next(iter(self.sources)))
 
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.

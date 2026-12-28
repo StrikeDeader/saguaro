@@ -387,7 +387,9 @@ class EngineSourcePins(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        # main() after its load half
+        cls.src = ((ROOT / "models/qfn/qfn_engine.cpp").read_text(encoding="utf-8")
+                   + (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8"))
         cls.batch_src = (ROOT / "engines/qfn/include/saguaro_qfn/obs/batch_stats.hpp").read_text(encoding="utf-8")
 
     def test_the_solo_vram_fit_parks_idle_conversations_and_retries(self):
@@ -438,7 +440,7 @@ class EngineSourcePins(unittest.TestCase):
         self.assertIn("if (conc_serving || in_prompt_read || adm_active ||", body)
         self.assertIn("share_live || cy_held_n > 0 || pipe_inflight()) return 2;", body)
         # the declaration beside ram_reclaim's, with the same 0/1/2 contract
-        self.assertIn("std::function<int(size_t, int, bool)> vram_reclaim;", self.src)
+        self.assertIn("std::function<int(size_t, int, bool)>& vram_reclaim = state_.vram_reclaim;", self.src)
 
     def test_only_a_device_fault_ends_the_request(self):
         """pin: the refusal site keeps the sticky check BEFORE the ERR (a poisoned context names the fault and

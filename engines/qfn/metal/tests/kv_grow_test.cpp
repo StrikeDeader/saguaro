@@ -57,6 +57,12 @@ int main() {
     check(d.begin == 0 && d.end == 0, "nothing written: nothing copied");
     d = kv_delta_bytes(0, 70000, 512, 1, 65536ull * 512, 131072ull * 512);
     check(d.end == 65536ull * 512, "clipped to the old buffer");
+    // a noted trim at the slot's next step: the noted capacity, or what the step needs
+    check(kv_trim_cap(32768, 48, 32768, 65536, 262144) == 32768, "a short chat after a long one: the first capacity");
+    check(kv_trim_cap(32768, 40000, 32768, 65536, 262144) == 65536, "the step needs more than was noted: a whole step");
+    check(kv_trim_cap(32768, 100001, 32768, 65536, 131072) == 131072, "the slot went on with its long chat after all: nothing is cut");
+    check(kv_trim_cap(259, 300, 32768, 65536, 262144) == 32768, "a request's own size, noted unrounded");
+    check(kv_trim_cap(200000, 48, 32768, 65536, 230000) == 230000, "never past the context");
     std::printf("kv_grow_test: %d checks OK\n", checks);
     return 0;
 }

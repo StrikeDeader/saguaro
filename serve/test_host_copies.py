@@ -108,6 +108,7 @@ class Fake(NoEngine):
         super().__init__(cfg)
         self.Died, self.tls, self.started, self.load = died, tls, started, load
         self.fail = None                              # (an Event: set, the running requests' step fails)
+        self.fail_msg = "decode: no"                  # (the failed step's kind: `prefill:` ends one row, `decode:` every live one)
         self.go, self.dies, self.says, self.ran, self.closed, self.aborted = threading.Event(), False, 0, [], 0, False
         self._load()
 
@@ -148,7 +149,7 @@ class Fake(NoEngine):
             if not self.up:
                 raise self.Died("the model host is gone")
             if self.fail is not None and self.fail.is_set():
-                raise self.Died("the model host failed a step: decode: no")
+                raise self.Died(f"the model host failed a step: {self.fail_msg}")
             yield None
         yield 5
         yield 6
@@ -156,6 +157,59 @@ class Fake(NoEngine):
 
 class Gone(RuntimeError):
     pass
+
+
+class FiguresTest(unittest.TestCase):
+    """copies-figures-141 step 1: the totals (HostCopies.info) sum the copies' ledgers and flags, and
+    copies_view keeps each copy's own ledger and flag; step 2's waiting sits beside them in copies_view."""
+
+    class PerCopy(NoEngine):
+        def __init__(self, cfg, *a, **kw):
+            super().__init__(cfg, *a, **kw)
+            if cfg["devices"] == [0]:      # (each copy numbers its own devices from 0)
+                self.info.update(mem="weights@0:100,kv@0:50", over_allocated=1, pin_failed=1,
+                                 overallocation_short_host_bytes=100)
+            else:
+                self.info.update(mem="weights@0:200,kv@0:30", overallocation_short_host_bytes=50)
+
+    def copies(self):
+        return hc.HostCopies({"copies": [[0], [1]], "parallel": 1}, make=self.PerCopy)
+
+    def test_info_sums_mem_and_shortfalls_and_takes_any_flag(self):
+        e = self.copies()
+        self.assertEqual(hc.mem_ledger.parse_report(e.info["mem"]),
+                         {"0": {"weights": 300, "kv": 80}})
+        self.assertEqual((e.info["over_allocated"], e.info["pin_failed"]), (1, 1))
+        self.assertEqual(e.info["overallocation_short_host_bytes"], 150)
+        self.assertEqual(e.info["copies"], 2)
+
+    def test_copy_infos_and_copies_view_keep_each_copy(self):
+        e = self.copies()
+        self.assertEqual([i.get("mem") for i in e.copy_infos()],
+                         ["weights@0:100,kv@0:50", "weights@0:200,kv@0:30"])
+        view = e.copies_view()
+        self.assertEqual([v["mem"] for v in view],
+                         [{"0": {"weights": 100, "kv": 50}}, {"0": {"weights": 200, "kv": 30}}])
+        self.assertEqual([v["over_allocated"] for v in view], [True, False])
+        self.assertEqual([v["waiting"] for v in view], [0, 0])
+        e.copies[1].queue.append(hc._Chat(10, 10))
+        self.assertEqual([v["waiting"] for v in e.copies_view()], [0, 1])
+
+    def test_one_copy_info_is_the_engine_facts_as_reported(self):
+        e = hc.HostCopies({"copies": [[0]], "parallel": 1}, make=self.PerCopy)
+        self.assertEqual(e.info["mem"], "weights@0:100,kv@0:50")
+        self.assertEqual(e.info["overallocation_short_host_bytes"], 100)
+
+    def test_the_copies_card_shows_each_copy_memory_and_over_allocation(self):
+        text = (ROOT / "serve" / "web" / "monitor.js").read_text(encoding="utf-8")
+        for needle in ("r.mem", "r.over_allocated", ">Memory<", ">Over-allocated<"):
+            self.assertIn(needle, text)
+
+    def test_the_copies_card_shows_waiting_per_copy(self):
+        # (step 2: waiting was /health and /metrics only)
+        text = (ROOT / "serve" / "web" / "monitor.js").read_text(encoding="utf-8")
+        self.assertIn(">Waiting<", text)
+        self.assertIn("${fmt(r.waiting)}", text)
 
 
 class LifeTest(unittest.TestCase):
@@ -266,16 +320,41 @@ class LifeTest(unittest.TestCase):
                 e.copies[1].chats.discard(x)
             e.copies[1].chats.add(x := hc._Chat(10, 10 ** 7))
             c.retry_at = 0.0
-            ts = [self.ask(e, 1, n=9 + k) for k in range(1, 7)]
-            self.until(lambda: len(c.chats) == 6)
+            ts = [self.ask(e, 1, n=9 + k) for k in range(1, 7)]   # (a decode failure ends every live row: a shared
+            self.until(lambda: len(c.chats) == 6)                  #  fault, so each runs once more on the other copy)
             a.fail.set()
             for t in ts:
                 t.join(10)
-                self.assertEqual(t.out, [[5, 6]])     # (each once more, on the other copy)
+                self.assertEqual(t.out, [[5, 6]])
             e.copies[1].chats.discard(x)
             self.assertEqual(len(c.falls), fault)
         self.assertTrue(c.up())
         self.assertFalse([h for h in c.held if h.serves(hc._ids([1] * 30))])   # the lost chat is not listed any more
+
+    def test_a_prefill_failure_is_refused_not_tried_on_the_next_copy(self):
+        e = self.copies()
+        a, b = (c.engine for c in e.copies)
+        a.fail, a.fail_msg = threading.Event(), "prefill: no"   # (one row only: this prompt ended copy 0's run)
+        a.fail.set()
+        b.go.set()
+        with self.assertRaisesRegex(ValueError, "failed a step.*not tried on another copy"):
+            list(e.generate([1] * 9, 9, {}, threading.Event()))
+        self.assertEqual(b.ran, [])                       # (the prompt that ended copy 0 is not tried on copy 1)
+        self.assertTrue(e.copies[0].up())                 # (the copy goes on: it was the prompt, not the copy)
+        a.fail.clear()
+        a.go.set()
+        self.assertEqual([t for t in e.generate([1] * 9, 9, {}, threading.Event()) if t is not None], [5, 6])
+
+    def test_a_decode_failure_is_tried_once_more_on_the_next_copy(self):
+        e = self.copies()
+        a, b = (c.engine for c in e.copies)
+        a.fail = threading.Event()                        # (the default fail_msg: decode, every live row)
+        a.fail.set()
+        b.go.set()
+        self.assertEqual([t for t in e.generate([1] * 9, 9, {}, threading.Event()) if t is not None], [5, 6])
+        self.assertEqual((a.ran, b.ran), ([1], [1]))       # (once on each, not refused)
+        self.assertTrue(e.copies[0].up())
+        self.assertEqual(len(e.copies[0].falls), 1)        # (one fault, as for many chats in one step)
 
     def test_a_wait_ends_at_the_clients_deadline(self):
         class Late(RuntimeError):
@@ -346,16 +425,44 @@ class LifeTest(unittest.TestCase):
         a = e.copies[0].engine
         ts = [self.ask(e, 1)]
         self.until(lambda: a.ran == [1])
+        seen = 0
         for first, rank in ((2, 5), (3, 5), (4, 8), (6, 5)):
             ts.append(self.ask(e, first, rank=rank))
-            self.until(lambda: len(e._waiting) == len(ts) - 1)
+            # (copies-rank-room: the rank-8 waiter is sent on at once, past the running rank-5 chat)
+            seen += rank != 8
+            self.until(lambda: a.ran == [1, 4] if rank == 8 else len(e._waiting) == seen)
         ts[2].cancel.set()                            # (the one that starts with 3)
         ts[2].join(10)
-        self.assertEqual((ts[2].out, len(e._waiting)), ([[]], 3))
+        self.assertEqual((ts[2].out, len(e._waiting)), ([[]], 2))   # (the rank-8 one is already on the host)
         a.go.set()
         for t in ts:
             t.join(10)
         self.assertEqual(a.ran, [1, 4, 2, 6])
+
+    def test_a_rank_is_clamped_to_0_to_9(self):
+        for rank, want in ((-3, 0), (0, 0), (5, 5), (9, 9), (12, 9)):
+            self.assertEqual(hc._Chat(10, 10, rank=rank).rank, want)
+            self.assertEqual(hc._Wait(hc._ids([1] * 9), 9, rank).rank, want)
+        self.assertEqual((hc._Chat(10, 10, rank="high").rank, hc._Wait(hc._ids([1] * 9), 9, True).rank), (5, 5))
+
+    def test_a_higher_rank_waiter_is_sent_to_a_full_copy(self):
+        e = hc.HostCopies({"copies": [[0], [1]], "parallel": 1}, died=Gone, make=Fake)
+        for _ in range(2):                                # copy 0 full of lower-rank chats
+            e.copies[0].chats.add(hc._Chat(10, 10, rank=2))
+        e.copies[1].chats.add(hc._Chat(10, 10 ** 6))      # copy 1 busy reading: the rule names copy 0
+        w = hc._Wait(hc._ids([1] * 9), 9, 9)
+        e._waiting.append(w)
+        e._place()
+        self.assertTrue(w.placed.is_set())                # sent on, so the host sees it and pauses lower ranks
+        self.assertEqual(len(e.copies[0].chats), 3)
+        e.copies[0].chats = {hc._Chat(10, 10, rank=5)}
+        w2 = hc._Wait(hc._ids([2] * 9), 9, 5)
+        e._waiting.append(w2)
+        e._place()
+        self.assertFalse(w2.placed.is_set())
+        self.assertEqual(len(e.copies[0].chats), 1)
+        # (equal rank: queued on the copy `choose()` named - copy 0, not copy 1, which would pass the asserts above)
+        self.assertEqual((len(e.copies[0].queue), e.copies[1].queue), (1, []))
 
     def test_a_chat_waits_for_its_copy_only_so_long(self):
         e = self.copies()

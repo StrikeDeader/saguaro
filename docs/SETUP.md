@@ -97,7 +97,7 @@ It first asks which model to set up:
   never VRAM; both are pinned and sha256-checked. NVIDIA (Pascal on) and AMD, Linux, and Apple Silicon (one conversation
   at a time: [METAL.md](METAL.md#qwen4)); up to a 1M context (int8 K/V grown as
   it fills, the older part in RAM); pictures; drafting with its MTP block, several conversations at once (not on AMD
-  yet); saved conversations. [MODELS.md](MODELS.md#qwen4-saguaro-qfn).
+  yet); saved conversations. [Qwen4-35B-A3B](models/qwen4-35b-a3b.md).
   A pack (NVIDIA, AMD and the Mac alike) is one a quant, `<model folder>/pack-<quant>`
   (`Qwen4-35B-A3B/pack-ud-q4_k_xl` beside `pack-ud-iq3_xxs`), so quants set up side by side each keep their own;
   the shared `pack/` of an earlier setup is renamed to the quant whose files it indexes when that quant is set up
@@ -129,9 +129,11 @@ It first asks which model to set up:
   the Models page or by hand) - a Prompt chunk that does not fit the card is said, and the fitting one offered. It is the model the setup recommends on a PC with one or two NVIDIA cards under
   24 GB or one 16-23 GB AMD RDNA 3 / 4 GPU, where no Qwen3.8-Flash-Next quant runs there. Speeds:
   [INKLING2-MINI.md](INKLING2-MINI.md), and on [SPEEDS.md](SPEEDS.md) beside the other models.
-- **NemoChonk Nano** (`--model nemochonk`) and **Muse Glimmer 1.5 30B** (`--model glimmer`) - new in 1.4.0, text only and
-  not fully tuned yet, on NVIDIA (Tesla P40 / GTX 10 and newer) and AMD; the setup does not offer them on the Mac. Both run on
-  `build/saguaro-model`. The setup asks which published file to use, with the size of each and whether it fits this PC.
+- **NemoChonk Nano** (`--model nemochonk`, text only) and **Muse Glimmer 1.5 30B** (`--model glimmer`), on NVIDIA
+  (Tesla P40 / GTX 10 and newer) and AMD. The setup offers Muse Glimmer on the Mac too (up to 262,144 tokens of context,
+  one conversation at a time, no pictures yet), and does not offer NemoChonk there. Both run on `build/saguaro-model`
+  (`build-metal/saguaro-model` on a Mac). The setup asks which published file to use, with the size of each and whether
+  it fits this PC.
   A file bigger than this PC's memory gets a warning and a question, and is never refused. The licence notice is shown
   before the download, and every file is checked against its sha256. The contexts are 32768 to 1048576, 262144 by
   default. The files and the licences: [NemoChonk](models/nemochonk.md), [Muse Glimmer](models/glimmer.md).
@@ -199,7 +201,8 @@ It first asks which model to set up:
   `--calibrate` leaves it; only a fixed number there is still swept by an 8K read's speed), `--speed-calibration` measures the drafter
   alone and keeps the faster, and `--bench` benchmarks the model - all on `saguaro-qfn`. Its settings:
   [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); what it is and its measured speeds:
-  [MODELS.md](MODELS.md#qwen38-flash-next-saguaro-qfn); the AMD install and its measurements:
+  [Qwen3.8-Flash-Next](models/qwen3.8-flash-next.md); which program serves it (`SAGUARO_QFN_HOST`):
+  [SETTINGS.md](SETTINGS.md#qwen-on-the-model-host); the AMD install and its measurements:
   [AMD_SAGUARO.md](AMD_SAGUARO.md#qwen38-flash-next-on-the-saguaro-qfn-engine); every measured figure on one screen:
   [SPEEDS.md](SPEEDS.md).
 
@@ -352,7 +355,8 @@ sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-
   the `saguaro-*.json` files at the root, plus any config a supervisor names (`--config` repeated, `--configs-dir
   DIR`). A Qwen4 config written by 1.3.1 (engine `saguaro-qfn-qwen4`) is rewritten to `saguaro-qfn` first, the one
   engine both Qwen models run on since 1.3.2. It compiles in the install's own build dirs, prints what changed and
-  what was compiled, and never starts a server. A build that fails puts the engine (or reader) from before back in
+  what was compiled, and never starts a server. A Qwen config on Linux with NVIDIA or AMD cards has two programs, `saguaro-qfn` and
+  `saguaro-model`: both are compiled (a full compile takes about 60 % longer than `saguaro-qfn` alone), and go back, together. A build that fails puts the engine (or reader) from before back in
   place (kept as `<exe>.update-prev` during the build) and exits non-zero. A config whose engine cannot be compared (no build stamp in its
   build dir, or an engine this version does not build) is said as "not checked", with `--setup --rebuild` as the way
   to compile it.

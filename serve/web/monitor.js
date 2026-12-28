@@ -1264,13 +1264,16 @@ function Copies({rows}) {
     <div class="card__head"><span class="card__title">Copies of the model</span>
       <span class="card__sub">${`${rows.filter((r) => r.state === "ready").length} of ${rows.length} running`}</span></div>
     <div class="twrap"><table class="t num">
-      <thead><tr><th class="l">Copy</th><th class="l">State</th><th>Chats</th><th title="Prompt tokens waiting to be read">To read</th>
+      <thead><tr><th class="l">Copy</th><th class="l">State</th><th>Chats</th><th title="Requests given to this copy, waiting for a row">Waiting</th><th title="Prompt tokens waiting to be read">To read</th>
         <th title="Prompt tokens per second, lately">Read tok/s</th><th title="Conversations it holds in VRAM, RAM or on disk">Held</th>
-        <th title="Conversations taken over from another copy">Moved in</th></tr></thead>
+        <th title="Conversations taken over from another copy">Moved in</th>
+        <th title="The engine's memory ledger, all owners and devices, in MiB">Memory</th><th>Over-allocated</th></tr></thead>
       <tbody>${rows.map((r) => html`<tr key=${r.copy}><td class="l">${`GPU ${r.gpus.join(", ")}`}</td>
         <td class="l" title=${r.error || ""}><span class=${`pill pill--${tone[r.state] || "muted"}`}>${r.state}</span></td>
-        <td>${`${fmt(r.chats)} of ${fmt(r.parallel)}`}</td><td>${fmt(r.unread_tokens)}</td>
-        <td>${r.read_tok_s == null ? "–" : fmt(Math.round(r.read_tok_s))}</td><td>${fmt(r.held)}</td><td>${fmt(r.moved_in)}</td></tr>`)}</tbody>
+        <td>${`${fmt(r.chats)} of ${fmt(r.parallel)}`}</td><td>${fmt(r.waiting)}</td><td>${fmt(r.unread_tokens)}</td>
+        <td>${r.read_tok_s == null ? "–" : fmt(Math.round(r.read_tok_s))}</td><td>${fmt(r.held)}</td><td>${fmt(r.moved_in)}</td>
+        <td>${r.mem ? `${fmt(Math.round(Object.values(r.mem).reduce((a, per) => a + Object.values(per).reduce((x, y) => x + y, 0), 0) / 1048576))} MiB` : "–"}</td>
+        <td>${r.over_allocated ? "yes" : "–"}</td></tr>`)}</tbody>
     </table></div></section>`;
 }
 

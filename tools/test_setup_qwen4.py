@@ -374,6 +374,10 @@ class Ladder(unittest.TestCase):
         self.assertEqual(Q.resolve("qwen4-35b-a3b-q8"), ("qwen4", "35b-a3b-q8_0"))
 
     def test_menu_rows(self):
+        # (REVIEW-RESULT F1: the quant question is the tree where the tree's catalog covers the model - the
+        #  curated picks, the flow's own rec (Q4F.best_quant) marked.  The flat menu's rows - the ladder's one
+        #  per card size with the download GB and the KLD - stand on the path the tree does not cover: a GGUF
+        #  of the user's own; both surfaces pin the same answer.)
         seen = {}
 
         def choose(title, intro, rows, default, yes):
@@ -381,6 +385,13 @@ class Ladder(unittest.TestCase):
             return default
         with mock.patch.object(maya, "choose", choose):
             got = maya.qwen4_choice(args(qwen4_key=None), {}, [{"vram_gb": 15.6}], 96, "cuda")
+        self.assertEqual(got, ("35b-a3b", "ud-q4_k_xl"))
+        self.assertIn("Which Qwen4-35B-A3B file?", seen)               # (the tree's question)
+        rows, default = seen["Which Qwen4-35B-A3B file?"]
+        self.assertEqual(rows[default][1], "recommended for this PC")  # (the tree's mark - the flow's rec)
+        seen = {}
+        with mock.patch.object(maya, "choose", choose):
+            got = maya.qwen4_choice(args(qwen4_key=None, gguf_dir="/x"), {}, [{"vram_gb": 15.6}], 96, "cuda")
         rows, default = seen["Which quant?"]
         self.assertEqual(len(rows), 7)
         self.assertEqual(got, ("35b-a3b", "ud-q4_k_xl"))
@@ -627,9 +638,11 @@ class Setup(unittest.TestCase):
             got = maya.qwen4_choice(args(), {}, [{"vram_gb": 15}], 64, "cuda")
         self.assertEqual(got, ("35b-a3b", "ud-q4_k_xl"))                # (RAM holds the rest: the default)
         self.assertEqual([r[0] for r in seen[0][1]], ["Qwen4-35B-A3B", "Qwen4-Next"])
-        rows = seen[1][1]
-        self.assertEqual(rows[seen[1][2]][1], "recommended")
-        self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ1_M"], "all of it on this card")
+        # (the quant question is the tree where the catalog covers the model - REVIEW-RESULT F1: the curated
+        #  picks, the flow's own rec marked; the flat menu's per-row fit words stand on the path the tree does
+        #  not cover, pinned in Ladder.test_menu_rows)
+        self.assertEqual(seen[1][0], "Which Qwen4-35B-A3B file?")
+        self.assertEqual(seen[1][1][seen[1][2]][1], "recommended for this PC")
 
     def write(self, model, quant, n_cards, gpus=None, out=None, pictures=False, backend="cuda", drafter=False, dmtp=False, **kw):
         with tempfile.TemporaryDirectory() as t:
@@ -1365,6 +1378,7 @@ class Metal(unittest.TestCase):
             with mock.patch.object(maya, "qfn_vision_reader", return_value=Path("/v")) as reader, \
                     mock.patch.object(maya, "read_json", return_value=meta), \
                     mock.patch.object(maya.S, "source_hash", return_value="now"), \
+                    mock.patch.object(maya, "engine_stamp_verdict", return_value=("current", maya.QFN_TARGET, None)), \
                     mock.patch.object(maya, "compile_engine_metal") as engine, contextlib.redirect_stdout(io.StringIO()):
                 maya.refresh_engine(cfg)
             self.assertEqual(reader.call_count, calls)

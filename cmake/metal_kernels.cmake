@@ -28,6 +28,9 @@ set(_maya_gpu_runtime_target maya_metal_runtime)   # (what the families' GPU tes
 
 add_library(maya_kernels_metal STATIC ${PROJECT_SOURCE_DIR}/src/kernels/metal/glimmer_linear.cpp
                                       ${PROJECT_SOURCE_DIR}/src/kernels/metal/glimmer_attn.cpp)
+# kernel-names-143: Metal is a GPU backend - declare maya::kernels::* directly
+# (the CPU library's define loses when this one is present).
+target_compile_definitions(maya_kernels_metal PUBLIC MAYA_KERNELS_GPU_IMPL=1)
 target_link_libraries(maya_kernels_metal PUBLIC maya_metal_runtime)
 
 if(MAYA_BUILD_TESTS)
@@ -58,7 +61,10 @@ if(MAYA_BUILD_TESTS)
   add_library(glm_drafter_cpu_ref OBJECT ${PROJECT_SOURCE_DIR}/models/glimmer/tests/glm_dflash2_metal_ref.cpp
               ${PROJECT_SOURCE_DIR}/models/glimmer/kernels/dflash2_cpu.cpp ${PROJECT_SOURCE_DIR}/models/glimmer/kernels/head_cpu.cpp
               ${PROJECT_SOURCE_DIR}/src/kernels/cpu/glimmer_linear.cpp)
-  target_compile_definitions(glm_drafter_cpu_ref PRIVATE maya=maya_cpu glimmer=glimmer_cpu)
+  # kernel-names-143: the CPU reference's glimmer_linear.cpp defines
+  # maya_cpu::kernels::cpu::*; the CPU_IMPL define makes the headers declare
+  # exactly that (with forwarders) under the maya -> maya_cpu rename.
+  target_compile_definitions(glm_drafter_cpu_ref PRIVATE maya=maya_cpu glimmer=glimmer_cpu MAYA_KERNELS_CPU_IMPL=1)
   target_include_directories(glm_drafter_cpu_ref PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include)
   add_executable(glm_dflash2_metal_test ${PROJECT_SOURCE_DIR}/models/glimmer/tests/glm_dflash2_metal_test.cpp
                  $<TARGET_OBJECTS:glm_drafter_cpu_ref>

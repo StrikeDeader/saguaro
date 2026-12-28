@@ -185,7 +185,9 @@ int64_t ExpertVramEvictable::give_chunks(int64_t need, std::vector<int32_t>* def
                             std::to_string(dev_) + ": " + cudaGetErrorString(cudaGetLastError()) + "\n");
         return 0;
     }
-    if (gave > 0 && plumbing_.residency_uploaded && !plumbing_.residency_uploaded()) return 0;
+    // (a give that failed after its cuts left the card's table behind the mirror, and this one may have cut nothing:
+    //  no chunk leaves before the table says so)
+    if ((gave > 0 || freeable() > 0) && plumbing_.residency_uploaded && !plumbing_.residency_uploaded()) return 0;
     int64_t given = 0;
     const int64_t c0 = (int64_t) ((cache_.slot_offset(*lo_) + G - 1) / G);
     const int64_t c1 = (int64_t) (cache_.slot_offset(*top_) / G);
@@ -259,6 +261,11 @@ bool ExpertVramEvictable::take_back_chunks(int64_t n) {
     // engine's take_back): the blob is copied up from the source, the copy is waited for, and only then
     // does the residency mirror say the slot holds an expert.
     std::vector<std::pair<size_t, int32_t>> filled;
+    // PLAN-relief-fence-fix-142: one reader-fence hold per queued refill, taken BEFORE blob_stable and dropped
+    // once plumbing_.synced below has landed the copies.  The take-back runs on the give-way's thread, which is
+    // not the only thread a K/V grow's relief can run on (layer.cpp:1361/1739/1878), so the latch..copy window
+    // is the fault's shape here too.
+    std::vector<core::reader_fence::AsyncHold> refill_holds;
     if (profile_ != nullptr && residency_ != nullptr) {
         size_t pi = 0;
         for (int64_t s = lo0; s < *lo_; ++s) {
@@ -268,6 +275,7 @@ bool ExpertVramEvictable::take_back_chunks(int64_t n) {
                 const size_t i = (size_t) l * (size_t) n_expert_ + (size_t) e;
                 const int64_t bb = plumbing_.blob_bytes ? plumbing_.blob_bytes(l) : 0;
                 if (i >= residency_->size() || (*residency_)[i] >= 0 || bb == 0 || room < (uint64_t) bb) continue;
+                if (plumbing_.mark_reads) refill_holds.push_back(plumbing_.mark_reads());
                 const uint8_t* b = plumbing_.blob_stable ? plumbing_.blob_stable(l, e) : nullptr;
                 if (b == nullptr) continue;
                 cudaMemcpyAsync(cache_.device_slot((int32_t) s), b, (size_t) bb, cudaMemcpyHostToDevice, nullptr);
@@ -280,8 +288,9 @@ bool ExpertVramEvictable::take_back_chunks(int64_t n) {
     if (plumbing_.synced && !plumbing_.synced()) {
         emit(plumbing_, std::string("saguaro: elastic slots: refilling CUDA") + std::to_string(dev_) +
                             "'s expert cache failed: " + cudaGetErrorString(cudaGetLastError()) + "\n");
-        return false;
+        return false;   // refill_holds drop here: the sync failed, so the copies may not have landed
     }
+    refill_holds.clear();   // the refills have landed: the holds release now
     for (const auto& [i, s] : filled) (*residency_)[i] = s;
     if (!filled.empty() && plumbing_.residency_uploaded && !plumbing_.residency_uploaded()) return false;
     ++backs_;

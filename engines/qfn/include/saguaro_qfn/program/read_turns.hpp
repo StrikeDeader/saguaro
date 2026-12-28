@@ -24,8 +24,10 @@ inline constexpr double kStuckReadMs = 30000.0;  ///< a read goes on so long aft
 inline constexpr double kIdleMs = 50.0;       ///< with kIdleLooks: no window or draft under way for so long ...
 inline constexpr int kIdleLooks = 8;          ///< ... and at so many looks in a row (one slow step is not idleness)
 
-/// The default: on with CUDA (P40, experts from the file: an answer's longest pause 106.5 -> 2.7 s), off where unmeasured.
-constexpr bool default_on(bool hip, bool metal) { return !hip && !metal; }
+/// The default: on with CUDA (P40, experts from the file: an answer's longest pause 106.5 -> 2.7 s) and on the Mac (M2 Max,
+/// a 100K read: a new short chat's first word 163-171 -> 5 s, a running answer's longest pause 174-186 -> 7.5 s), off with
+/// HIP, where it is unmeasured.
+constexpr bool default_on(bool hip, bool metal) { (void) metal; return !hip; }
 #if defined(SAGUARO_USE_HIP) || defined(SAGUARO_HIP_GFX906)
 inline constexpr bool kDefaultOn = default_on(true, false);
 #elif defined(SAGUARO_GPU_METAL)

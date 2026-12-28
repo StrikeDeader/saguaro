@@ -27,7 +27,7 @@ class BackgroundResponses(ResponseCase):
         with self.request(path="/v1/responses/" + rid + suffix, headers=headers) as response:
             return response.status, json.load(response)
 
-    def wait(self, rid, status=None, timeout=5):
+    def wait(self, rid, status=None, timeout=60):   # (a limit for a test that hangs; it returns at the state)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             code, out = self.get(rid)
@@ -138,7 +138,7 @@ class BackgroundResponses(ResponseCase):
             self.svc.fifo.release()
 
     def test_running_cancel_drains_engine_and_is_idempotent(self):
-        self.script("x" * 2000, delay_s=0.002)
+        self.script("x" * 2000, delay_s=0.05)
         _, initial = self.post(background=True, store=True)
         self.wait(initial["id"], "in_progress")
         status, out = self.cancel(initial["id"])
@@ -163,31 +163,37 @@ class BackgroundResponses(ResponseCase):
 
     def test_queued_cancel_never_starts_a_second_generation(self):
         self.configure(JOB_WORKERS=1)
-        self.script("x" * 2000, delay_s=0.002)
-        _, first = self.post(background=True, store=True, input="first")
-        self.wait(first["id"], "in_progress")
-        _, queued = self.post(background=True, store=True, input="second")
-        self.assertEqual(self.get(queued["id"])[1]["status"], "queued")
-        self.assertEqual(self.cancel(queued["id"])[1]["status"], "cancelled")
-        self.cancel(first["id"])
-        self.assertLessEqual(len(self.svc.history), 1)
-        self.assertEqual(len(self.svc.response_jobs._queue), 0)
+        self.svc.fifo.acquire()   # (the first holds the one worker until it is cancelled)
+        try:
+            _, first = self.post(background=True, store=True, input="first")
+            self.wait(first["id"], "in_progress")
+            _, queued = self.post(background=True, store=True, input="second")
+            self.assertEqual(self.get(queued["id"])[1]["status"], "queued")
+            self.assertEqual(self.cancel(queued["id"])[1]["status"], "cancelled")
+            self.cancel(first["id"])
+            self.assertEqual((len(self.svc.history), self.engine.last_prompt, self.svc.fifo.waiting()), (0, [], 0))
+            self.assertEqual(len(self.svc.response_jobs._queue), 0)
+        finally:
+            self.svc.fifo.release()
 
     def test_expired_queued_job_never_starts_generation(self):
         self.configure(JOB_WORKERS=1)
-        self.script("x" * 2000, delay_s=0.002)
-        _, first = self.post(background=True, store=True)
-        self.wait(first["id"], "in_progress")
-        _, second = self.post(background=True, store=True)
-        manager = self.svc.response_jobs
-        with manager._cv:
-            manager._jobs[("public", second["id"])]["deadline"] = time.monotonic() - 1
-        expired = self.get(second["id"])[1]
-        self.assertEqual(expired["status"], "failed")
-        self.assertIn("deadline", expired["error"]["message"])
-        self.cancel(first["id"])
-        self.assertLessEqual(len(self.svc.history), 1)
-        self.assertEqual(len(manager._queue), 0)
+        self.svc.fifo.acquire()   # (the first holds the one worker until it is cancelled)
+        try:
+            _, first = self.post(background=True, store=True)
+            self.wait(first["id"], "in_progress")
+            _, second = self.post(background=True, store=True)
+            manager = self.svc.response_jobs
+            with manager._cv:
+                manager._jobs[("public", second["id"])]["deadline"] = time.monotonic() - 1
+            expired = self.get(second["id"])[1]
+            self.assertEqual(expired["status"], "failed")
+            self.assertIn("deadline", expired["error"]["message"])
+            self.cancel(first["id"])
+            self.assertEqual((len(self.svc.history), self.engine.last_prompt, self.svc.fifo.waiting()), (0, [], 0))
+            self.assertEqual(len(manager._queue), 0)
+        finally:
+            self.svc.fifo.release()
 
     def test_completion_and_cancellation_publish_only_one_terminal_state(self):
         self.script("ok", delay_s=0.001)

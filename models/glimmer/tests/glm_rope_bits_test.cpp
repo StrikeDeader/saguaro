@@ -14,6 +14,7 @@
 #include "glimmer/kernels/glm_rope.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -82,15 +83,24 @@ int main(int argc, char** argv) {
                 for (int64_t i = 0; i < pairs; ++i) {
                     dc[(size_t) i] = trig[(size_t) (r * hd + 2 * i)];
                     ds[(size_t) i] = trig[(size_t) (r * hd + 2 * i + 1)];
+#ifdef GLIMMER_TEST_METAL   // (Metal's cos / sin: near a zero many ulps, never more than 1.2e-7 off at any position)
+                    worse += std::fabs(dc[(size_t) i] - ct[(size_t) i]) > 1.5e-7f || std::fabs(ds[(size_t) i] - st[(size_t) i]) > 1.5e-7f;
+#endif
                     for (const int64_t u : {ulps(dc[(size_t) i], ct[(size_t) i]), ulps(ds[(size_t) i], st[(size_t) i])}) {
                         one_ulp += u == 1;
+#ifndef GLIMMER_TEST_METAL
                         worse += u > 1;
+#endif
                     }
                 }
                 for (int64_t h = 0; h < heads; ++h) {
                     float* w = want.data() + (r * heads + h) * hd;
                     gk::glm_rope_rotate(w, dc.data(), ds.data(), hd);
+#ifdef GLIMMER_TEST_METAL   // (its products are fused)
+                    for (int64_t d = 0; d < hd; ++d) rot_off += std::fabs(w[d] - x[(size_t) ((r * heads + h) * hd + d)]) > 5e-7f;
+#else
                     for (int64_t d = 0; d < hd; ++d) rot_off += std::memcmp(w + d, x.data() + (r * heads + h) * hd + d, 4) != 0;
+#endif
                 }
             }
             values += rows * pairs * 2;
@@ -98,7 +108,7 @@ int main(int argc, char** argv) {
         checks += 2;
         if (worse) {
             ++fail;
-            std::fprintf(stderr, "FAIL head_dim %lld: %lld of %lld cos / sin values more than 1 ulp from the CPU twin's\n",
+            std::fprintf(stderr, "FAIL head_dim %lld: %lld of %lld cos / sin values too far from the CPU twin's\n",
                          (long long) hd, (long long) worse, (long long) values);
         }
         if (rot_off) {
@@ -108,7 +118,7 @@ int main(int argc, char** argv) {
         }
         std::printf("head_dim %lld: %lld positions x %lld pairs: %lld of %lld cos / sin 1 ulp from the twin, the rotation %s\n",
                     (long long) hd, (long long) n_pos, (long long) pairs, (long long) one_ulp, (long long) values,
-                    rot_off ? "DIFFERENT" : "bit for bit");
+                    rot_off ? "DIFFERENT" : "as the twin's");
     }
     std::printf("glm_rope_bits_test: %d checks, %d failed%s\n", checks, fail,
                 card ? " (the device kernel, every position)" : all ? " (the CPU backend, every position)"

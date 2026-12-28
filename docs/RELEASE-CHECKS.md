@@ -89,10 +89,14 @@ Each host, in order:
  9. the engine's unexplained RAM (`tools/ram_growth.py run`; 1.4.0-rc2 passed every gate, then its RAM grew ~20 MB
    an answer overnight): `--ram-answers` short answers (default 300) on the install's own server at its own slot
    count, prompts of mixed length and long conversations reused, then the engine's `host RAM ledger` lines of that
-   run judged. It fails when "other" (what no named holder explains, swap included) passes 4 GiB above its value
-   after warm-up, or grows over 2 MB an answer over the last half of the run, or when the lines are missing. The Mac
-   and Windows engines print no such line: NOT-RUN, recorded as that. `--release` refuses an rc whose hosts have no
-   verdict for this step. By hand over any log: `tools/ram_growth.py judge <engine.log>`,
+  run judged. It fails when "other" (what no named holder explains, swap included) passes 4 GiB above its value
+  after warm-up, or grows over 2 MB an answer over the last half of the run, or when the lines are missing. Over
+  300 answers the ~+-0.5 GiB swing of "other" fails the 2 MB rule ~12% of the time on a level run
+  (PLAN-ram-gate-noise-142): when only that rule failed and the level holds, and the slope is not over 10 MB an
+  answer (a real leak fails at once), the step goes on to 1000 answers on the same server and that verdict
+  counts. The Mac and Windows engines print no such line: NOT-RUN, recorded as that. `--release` refuses an rc whose hosts have no
+  verdict for this step. By hand over any log: `tools/ram_growth.py judge <engine.log>` (a slope verdict needs
+  600 answers: below that NOT-RUN, never PASS, unless the level rule fails on its own),
 10. for the engines that changed, a short load run (`--load`: `tools/parity_load.py --steady-s 120`, SKIP where the
    tree has no such tool),
 11. the soak - for rc tags by default (`--soak` forces it on any ref, `--no-soak` skips it; `--soak-min N`,

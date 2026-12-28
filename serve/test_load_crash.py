@@ -188,6 +188,10 @@ class LoadAgain(unittest.TestCase):
         return req(self.base, "POST", "/api/load-again", {})
 
     def test_while_a_model_is_only_loading_there_is_nothing_to_retry(self):
+        host = LoadState("qwen")
+        host.engine_exe = "/i/build/saguaro-model"       # (a Qwen config the model host serves)
+        host.fail(RuntimeError("no room"), "SAGUARO_QFN_HOST=0 starts it on saguaro-qfn")
+        self.assertEqual(host.error, "no room.  SAGUARO_QFN_HOST=0 starts it on saguaro-qfn")
         state = LoadState("glm-5.3-flash")
         httpd = serve_loading(state, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"

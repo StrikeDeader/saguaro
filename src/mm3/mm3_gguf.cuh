@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 
 #include "mm3_exl3.hpp"
+#include "mm3_gguf_host.hpp"
 
 namespace mm3::gg {
 
@@ -53,9 +54,8 @@ void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_i
                  cudaStream_t s);
 void set_down(const x3::SetArgs& a, const uint16_t* h16, int ldh, float* y, int ldy, cudaStream_t s);
 /// The per-stream scratch (the activations' int8 rows, a token's down outputs, the GEMMs' FP16 weight bands and their
-/// cuBLAS handle): allocated here at the load, so the plan counts it.  scratch_bytes(): what prepare() takes a stream.
+/// cuBLAS handle): allocated here at the load, so the plan counts it.  scratch_bytes() (mm3_gguf_host.hpp): what prepare() takes a stream.
 bool prepare(cudaStream_t s);
-size_t scratch_bytes();
 /// The prompt path's dense GEMMs (gemm_rows with beta 0): 0 the BLAS (cuBLAS / hipBLAS's FP16 GEMM), 1 hipBLASLt with
 /// each shape's fastest kernel measured on this GPU at its first product (src/ds4/ds4_lt; the picks kept in
 /// set_lt_store's file) - an AMD build with hipBLASLt only, else the BLAS.  The prefill calibration chooses.

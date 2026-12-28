@@ -39,6 +39,7 @@ endif()
 # Ledger, it does not allocate through it (P3's DeviceArena does); the Metal build already compiles the
 # backend for its own target (cmake/backend_metal.cmake).
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/mem/include)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/exec/include)
 # MU-5 (1.4 P3 item 17): the macOS memory samplers' one copy - runtime/mem/platform/mac/mac_memory.hpp, included as
 # "platform/mac/mac_memory.hpp" by the engine's host sources (conversation_memory, expert_source, host_telemetry,
 # generate.cpp; stubs answering false / 0 off macOS) and by the platform lock library's source compiled here
@@ -84,6 +85,21 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/sample/include)
 if(WIN32)
   add_compile_definitions(NOMINMAX)
 endif()
+# saguaro-model also links the other engines' MMQ (another llama.cpp's, its mmq_args one pointer longer): the same names
+# there would be merged into one, so QFN's take names of their own
+function(_saguaro_qfn_mmq_names)
+  foreach(_t IN LISTS ARGN)
+    set(_names mmq_args ggml_cuda_info ggml_cuda_error ggml_cuda_get_device ggml_backend_cuda_context ggml_cuda_pool)
+    if(NOT _t STREQUAL "strata_mmq_w4a4")   # (its functions have their own already: _strata_w4a4_renames)
+      list(APPEND _names mul_mat_q_case quantize_mmq_fp4_cuda quantize_mmq_q8_1_cuda quantize_row_q8_1_cuda
+                         quantize_scatter_mmq_fp4_cuda quantize_scatter_mmq_q8_1_cuda)
+    endif()
+    foreach(_n IN LISTS _names)
+      target_compile_definitions(${_t} PRIVATE ${_n}=qfn_${_n})
+    endforeach()
+  endforeach()
+endfunction()
+
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(SAGUARO_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -689,6 +705,10 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
+  # PR #54 review: the turn-save rest gate and the idle poll that re-ticks it (header-only, CPU)
+  add_executable(turn_save_gate_test tests/program/turn_save_gate_test.cpp)
+  target_include_directories(turn_save_gate_test PRIVATE include)
+  add_test(NAME turn_save_gate_test COMMAND turn_save_gate_test)
   # PLAN resume-first-1212: the admission queue's rule - a returning turn's small read (at most the fast lane's
   # size of new tokens after the deepest held start) goes on its own, out of line behind a line the run cannot
   # take (header-only, CPU; the read itself and the long read's pieces are the manager's card test)
@@ -1047,6 +1067,22 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     target_link_libraries(qsa_pattn_parity PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME qsa_pattn_parity COMMAND qsa_pattn_parity)
     set_tests_properties(qsa_pattn_parity PROPERTIES SKIP_RETURN_CODE 77)
+    # the same at Qwen4-35B-A3B's shape: the exact kernels' bytes, which are the default (sm61_pattn_scores "exact");
+    # then the integer-query score kernel (8 and 16 bits) against its CPU reference
+    add_test(NAME qsa_pattn_parity_qwen4 COMMAND qsa_pattn_parity --qwen4)
+    add_test(NAME qsa_pattn_parity_int8 COMMAND qsa_pattn_parity --bits 8)
+    add_test(NAME qsa_pattn_parity_int16 COMMAND qsa_pattn_parity --bits 16)
+    set_tests_properties(qsa_pattn_parity_qwen4 qsa_pattn_parity_int8 qsa_pattn_parity_int16
+                         PROPERTIES SKIP_RETURN_CODE 77)
+    if(UNIX)   # is sm61_pattn_scores accurate enough?  (a P40; without captures of a real read it looks for bugs only)
+      add_executable(pattn_int_test tests/cuda/pattn_int/accuracy_test.cpp)
+      target_include_directories(pattn_int_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+      target_link_libraries(pattn_int_test PRIVATE strata_kernels CUDA::cudart)
+      foreach(_b 8 16)
+        add_test(NAME pattn_int_test_${_b} COMMAND pattn_int_test --bits ${_b})
+        set_tests_properties(pattn_int_test_${_b} PROPERTIES SKIP_RETURN_CODE 77)
+      endforeach()
+    endif()
   endif()
   # #512: the top-k's active-block bound (Turing's dispatch, forced on any card by SAGUARO_TOPK_ACTIVE_ANY) against
   # the capacity rule, selected ids bitwise
@@ -1545,6 +1581,26 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # is directory-scoped at the top of this file (line 41)
   target_include_directories(strata PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/conv/include")
   target_link_libraries(strata PRIVATE strata_obs strata_config strata_conv strata_platform strata_engine strata_prefill strata_spec strata_turbo strata_sched strata_model strata_mem strata_exec strata_serve ${_strata_gpu_runtime_target})
+  if(TARGET pattn_int_test)   # the engine that writes pattn_int_test's captures (not built by default)
+    add_executable(strata_pattn_capture EXCLUDE_FROM_ALL $<TARGET_PROPERTY:strata,SOURCES> tests/cuda/pattn_int/capture.cpp)
+    target_include_directories(strata_pattn_capture PRIVATE $<TARGET_PROPERTY:strata,INCLUDE_DIRECTORIES>)
+    target_link_libraries(strata_pattn_capture PRIVATE $<TARGET_PROPERTY:strata,LINK_LIBRARIES>)
+    target_link_options(strata_pattn_capture PRIVATE
+      "-Wl,--wrap=_ZN6strata7kernels15qsa_pattn_batchEPKfRKNS0_12QsaAttnPoolsEPKiS7_lRKNS0_9QsaShapesEPfmSB_lPv")
+  endif()
+  # the engine for the model host (SAGUARO_QFN_HOST): the program's sources without main(), as a library
+  if(SAGUARO_QFN_HOST)
+    set(_qfn_host_sources ${SAGUARO_QFN_SRC_PROGRAM})
+    list(REMOVE_ITEM _qfn_host_sources src/program/generate.cpp)
+    add_library(saguaro_qfn_host STATIC EXCLUDE_FROM_ALL ../../models/qfn/qfn_host_engine.cpp ../../models/qfn/qfn_draft.cpp
+      ../../models/qfn/qfn_shared_experts.cpp ../../models/qfn/qfn_expert_host.cpp ${_qfn_host_sources})
+    # (built into the host: QfnEngine::load_args' parse gives 2 to its caller instead of ending the process)
+    target_compile_definitions(saguaro_qfn_host PRIVATE SAGUARO_QFN_HOST_ENGINE=1)
+    get_target_property(_qfn_program_dirs strata INCLUDE_DIRECTORIES)
+    target_include_directories(saguaro_qfn_host PRIVATE ${_qfn_program_dirs})
+    get_target_property(_qfn_program_libs strata LINK_LIBRARIES)
+    target_link_libraries(saguaro_qfn_host PUBLIC ${_qfn_program_libs} ${_strata_gpu_runtime_target} saguaro_experts_tier)
+  endif()
   if(WIN32 AND SAGUARO_ENABLE_HIP)
     # 0.2.1.2: the ROCm math libraries live in <package>\rocm\bin, which is on PATH only when the launcher starts the engine; load them on first
     # use (main() adds that folder to the DLL search first) so `strata.exe --version` works from the package folder.  amdhip64_7.dll and the
@@ -2515,13 +2571,19 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(window_plan_test tests/program/window_plan_test.cpp)
   target_link_libraries(window_plan_test PRIVATE strata_spec)
   add_test(NAME window_plan_test COMMAND window_plan_test)
+  add_executable(qfn_lookup_test ../../models/qfn/tests/qfn_lookup_test.cpp)   # the model host's copied drafts
+  target_link_libraries(qfn_lookup_test PRIVATE strata_spec)
+  add_test(NAME qfn_lookup_test COMMAND qfn_lookup_test)
+  add_executable(qfn_faults_test ../../models/qfn/tests/qfn_faults_test.cpp)   # ... and who pays for a failure
+  target_link_libraries(qfn_faults_test PRIVATE strata_spec)
+  add_test(NAME qfn_faults_test COMMAND qfn_faults_test)
   add_executable(spec_start_test src/spec/spec_start_test.cpp)
   target_include_directories(spec_start_test PRIVATE include)
   add_test(NAME spec_start_test COMMAND spec_start_test)
 endif()
 if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   # SAGUARO_NUMA_PLACE's helpers (CPU only): the layer -> node map, the spans, a bound mapping read back
-  add_executable(platform_numa_test src/platform/numa_test.cpp src/platform/numa.cpp)
+  add_executable(platform_numa_test src/platform/numa_test.cpp src/platform/numa.cpp src/platform/numa_cpus.cpp)
   target_include_directories(platform_numa_test PRIVATE include)
   add_test(NAME platform_numa_test COMMAND platform_numa_test)
   # SAGUARO_PARALLEL_LOAD: a node's CPUs from sysfs, a thread pinned to them (CPU only)
@@ -2907,6 +2969,20 @@ set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITI
 find_package(Threads REQUIRED)
 target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads)
 
+# kernel-names-143 step 3: no strong symbol defined twice between the GPU
+# kernel library and its CPU twin (strata_engine links both; the CPU side
+# already lives in strata::kernels::cpu).  Same script as the top build's
+# kernel_symbol_duplicates test; ELF nm output only.
+if(SAGUARO_BUILD_TESTS AND TARGET strata_kernels AND UNIX AND NOT APPLE)
+  find_program(SAGUARO_KERNEL_DUP_PYTHON3 python3)
+  if(SAGUARO_KERNEL_DUP_PYTHON3)
+    add_test(NAME kernel_symbol_duplicates
+             COMMAND ${SAGUARO_KERNEL_DUP_PYTHON3}
+                     ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/kernel_symbol_dup.py
+                     $<TARGET_FILE:strata_kernels> $<TARGET_FILE:strata_kernels_cpu>)
+  endif()
+endif()
+
 # ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
 #
 # The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ
@@ -3222,6 +3298,7 @@ if(SAGUARO_NATIVE_EXPERTS)
     endif()
     target_link_libraries(strata_mmq_w4a4 PUBLIC ggml-base ${_strata_gpu_runtime_target})
     target_link_libraries(strata_mmq PRIVATE strata_mmq_w4a4)
+    _saguaro_qfn_mmq_names(strata_mmq strata_mmq_w4a4)
     # SAGUARO_MMQ_TAB: the pointer-table copy of MMQ's scheduler mirrors mmq.cuh from mul_mat_q_process_tile through
     # mul_mat_q_case (struct mmq_args included).  A fingerprint of that text instead of a compile probe: nothing is
     # compiled at configure time, and a llama.cpp tree with another scheduler turns the feature off instead of
@@ -3548,6 +3625,7 @@ if(SAGUARO_NATIVE_EXPERTS)
     set_source_files_properties(src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_f16_kq.cu
                                 PROPERTIES INCLUDE_DIRECTORIES "${SAGUARO_HIP_COMPAT_INCLUDE_DIR}")
     add_library(strata_mmq STATIC ${_strata_mmq_sources})
+    _saguaro_qfn_mmq_names(strata_mmq)
     target_include_directories(strata_mmq
       PRIVATE "${_strata_gg}/include" "${_strata_gg}/src" "${_strata_mmq}"
       PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

@@ -109,7 +109,7 @@ inline Plan plan_room(uint64_t need, uint64_t cap, uint64_t used, const std::vec
     const auto over = [&](uint64_t u) { return need > cap || u > cap - need; };
     p.fits = need <= cap && kept <= cap - need;
     if (!p.fits) {
-        p.why = "the session folder's cap (" + std::to_string(cap >> 20) + " MiB) would be crossed: " +
+        p.why = "the session folder's size cap (" + std::to_string(cap >> 20) + " MiB) would be crossed: " +
                 std::to_string(need >> 20) + " MiB to write, " + std::to_string(kept >> 20) +
                 " MiB in the folder that cannot go now (in use, or not conversation files)";
         return p;
@@ -126,6 +126,31 @@ inline Plan plan_room(uint64_t need, uint64_t cap, uint64_t used, const std::vec
         p.drop.push_back(i);
     }
     return p;
+}
+
+/// The one line a caller logs when it drops `dropped` conversations for `p`: it names the limit that was hit
+/// (the folder's SIZE cap - this policy has no file-count or age limit), with the cap's value and the folder's
+/// present figure, so a count or age drop elsewhere is never read as a size one.
+inline std::string size_limit_line(const Plan& p, size_t dropped) {
+    char b[256];
+    if (p.need)
+        std::snprintf(b, sizeof b, "%zu least recently used conversation(s) removed: the folder's size cap "
+                    "(%.1f GB at most, %.1f GB in the folder, %.1f GB to write): the %zu oldest go",
+                    dropped, (double) p.cap / 1e9, (double) p.used / 1e9, (double) p.need / 1e9, dropped);
+    else
+        std::snprintf(b, sizeof b, "%zu least recently used conversation(s) removed: the folder's size cap "
+                    "(%.1f GB at most, %.1f GB in the folder): the %zu oldest go",
+                    dropped, (double) p.cap / 1e9, (double) p.used / 1e9, dropped);
+    return b;
+}
+
+/// The count-limit counterpart of size_limit_line, for the places that cap the folder by number (QFN's
+/// max_files, runtime/conv's keep): the limit's value, the present figure, and how many go.
+inline std::string count_limit_line(size_t limit, size_t found, size_t dropped, const char* noun = "files") {
+    char b[256];
+    std::snprintf(b, sizeof b, "%zu removed: %zu %s at most, %zu found: the %zu oldest go", dropped, limit, noun,
+                  found, dropped);
+    return b;
 }
 
 /// A file's bytes on the disk: its allocated blocks, and never less than its size (int-134 card: on ZFS st_blocks

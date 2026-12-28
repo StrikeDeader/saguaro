@@ -12,7 +12,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 namespace strata::core {
 
@@ -72,10 +74,87 @@ inline void window_begin(int dev) {
 }
 inline void window_end(int dev) { window_state(dev).fetch_sub(1, std::memory_order_seq_cst); }
 
+/// The model host's rule (off: saguaro-qfn's own way): nothing that waits for the card under the driver's lock is called
+/// beside a window.  Such a call from another thread, or from the serving one with a window up, held the lock the next
+/// launch needs, and that launch was what the window waited for.
+inline std::atomic<bool>& device_gate() {
+    static std::atomic<bool> on{false};
+    return on;
+}
+/// The same rule for one thread's scope, in either engine (the drafter's graphs, dropped on a prompt read's thread).
+inline int& gate_here() {
+    thread_local int depth = 0;
+    return depth;
+}
+struct GateHere {
+    GateHere() { ++gate_here(); }
+    ~GateHere() { --gate_here(); }
+    GateHere(const GateHere&) = delete;
+    GateHere& operator=(const GateHere&) = delete;
+};
+inline bool gate_on() { return device_gate().load(std::memory_order_acquire) || gate_here() > 0; }
+/// The blocking call under way, for the watchdog (the newest one: threads share the place).
+inline std::atomic<const char*>& blocking_call() {
+    static std::atomic<const char*> at{nullptr};
+    return at;
+}
+struct BlockingCall {
+    explicit BlockingCall(const char* what) : was_(blocking_call().exchange(what)) {}
+    ~BlockingCall() { blocking_call().store(was_); }
+    const char* was_;
+};
+inline std::atomic<int>& reads_up() {
+    static std::atomic<int> n{0};
+    return n;
+}
+struct ReadMark {
+    ReadMark() { ++reads_up(); }
+    ~ReadMark() { --reads_up(); }
+};
+inline bool beside_windows(int dev) {
+    return gate_on() && quiet_depth(dev) == 0 && (off_window_server() || windows_in_flight(dev) > 0);
+}
+
+/// Graphs and memory let go beside a window: given back by the serving thread, before the next window of a card that has
+/// none up, once no read is under way either (or `kKeptMost` wait).
+struct Kept {
+    int (*back)(void*) = nullptr;
+    void* p = nullptr;
+};
+constexpr size_t kKeptMost = 512;
+struct KeptList {
+    std::mutex mu;
+    std::vector<Kept> v;
+    std::atomic<size_t> n{0};
+};
+inline KeptList& kept_list(int dev) {
+    static KeptList* l = new KeptList[kGuardDevices];   // (never destroyed: a card's last graphs go with the process)
+    return l[(unsigned) dev % kGuardDevices];
+}
+inline void keep_for_later(int dev, int (*back)(void*), void* p) {
+    KeptList& l = kept_list(dev);
+    std::lock_guard<std::mutex> lk(l.mu);
+    l.v.push_back({back, p});
+    l.n.store(l.v.size());
+}
+inline void give_back_kept(int dev) {
+    KeptList& l = kept_list(dev);
+    const size_t n = l.n.load();
+    if (n == 0 || off_window_server() || windows_in_flight(dev) > 0 || (reads_up().load() > 0 && n < kKeptMost)) return;
+    std::vector<Kept> v;
+    {
+        std::lock_guard<std::mutex> lk(l.mu);
+        v.swap(l.v);
+        l.n.store(0);
+    }
+    const BlockingCall at("giving back kept graphs and memory");
+    for (const Kept& k : v) (void) k.back(k.p);
+}
+
 /// One verifier's windows in the count: begun at most once, ended at most once.
 class WindowMark {
 public:
-    void begin(int dev) { if (!on_.exchange(true)) { dev_ = dev; window_begin(dev); } }
+    void begin(int dev) { if (!on_.exchange(true)) { dev_ = dev; give_back_kept(dev); window_begin(dev); } }
     void end() { if (on_.exchange(false)) window_end(dev_); }
     ~WindowMark() { end(); }
 private:

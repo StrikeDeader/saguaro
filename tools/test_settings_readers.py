@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import settings_schema as SS  # noqa: E402
 
 ENGINE = ROOT / "engines" / "qfn"
+MODEL = ROOT / "models" / "qfn"                # the load half of the engine's main() (qfn_engine.cpp)
 READER_HPP = ENGINE / "include" / "saguaro_qfn" / "core" / "settings_file.hpp"
 CXX = {".cpp", ".hpp", ".h", ".cu", ".cuh", ".mm", ".metal"}
 
@@ -31,6 +32,7 @@ BLOCK_FUNCTIONS = {
     ("tools/turbo_registry.py", "declared"): "server",
     ("tools/turbo_registry.py", "problems"): "server",
     ("tools/turbo_registry.py", "migrate_turbo_config"): "server",
+    ("serve/qfn_host.py", "to_host"): "other",                     # (hands the whole block to the engine)
     ("saguaro.py", "keep_no_peer"): "other",                       # (carries it over to the next config)
     ("saguaro.py", "inherit_server_settings"): "other",            # (carries refused keys over, so they still refuse)
     ("saguaro.py", "bench_compare"): "other",                      # (warns when the other build cannot read the block)
@@ -79,8 +81,8 @@ def engine_reads(reader: str, sources: list) -> set:
 
 def engine_sources() -> list:
     out = []
-    for d in ("src", "include", "metal"):
-        for p in sorted((ENGINE / d).rglob("*")):
+    for d in (ENGINE / "src", ENGINE / "include", ENGINE / "metal", MODEL):
+        for p in sorted(d.rglob("*")):
             if p.suffix in CXX and p != READER_HPP and not p.stem.endswith("_test") and p.is_file():
                 out.append(p.read_text(encoding="utf-8", errors="replace"))
     return out
@@ -159,13 +161,13 @@ class TheTable(unittest.TestCase):
         """The other engines' command lines carry no --settings-file: a new one makes READER_DRIVERS wrong."""
         givers = [p.relative_to(ROOT).as_posix() for p in python_files()   # (as_posix: backslashes on Windows)
                   if re.search(r"""["']--settings-file["']""", p.read_text(encoding="utf-8-sig"))]
-        self.assertEqual(givers, ["saguaro.py", "serve/server.py", "tools/gate_plan_precheck.py",
+        self.assertEqual(givers, ["saguaro.py", "serve/qfn_host.py", "serve/server.py", "tools/gate_plan_precheck.py",
                                   "tools/settings_schema.py"])
         # (saguaro.py and the precheck: --plan, a question to the Qwen engine, no start; serve/server.py: the Qwen
         #  engine's own driver - its start's settings_argv and the card wait's --plan question (wait-for-card-real,
         #  _ask_plan_cards hands the spawn's own config to the engine), both addressed to the Qwen engine alone, so
         #  READER_DRIVERS stands; settings_schema.py: the one builder, for serve/server.py and the measuring tools,
-        #  Qwen engine only)
+        #  Qwen engine only; serve/qfn_host.py: the same engine loaded inside the model host, from its config alone)
         src = (ROOT / "serve/server.py").read_text(encoding="utf-8")
         self.assertEqual(len(re.findall(r"= qfn_settings_args\(", src)), 1)
         self.assertIn("settings_argv = qfn_settings_args(cfg, config_path)", src.split("def start_qfn(", 1)[1][:3000])

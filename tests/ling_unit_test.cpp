@@ -19,13 +19,18 @@
 //      only reference, a failed write drains ok=false (saguaro/program/bg_writer.hpp)
 //  15. evict-skip-saved's decision at the restore folder: the point's path is its identity (model key mixed
 //      with the tokens and the pictures' hashes), save_restore_file writes exactly it (ling_restore.hpp)
+//  16. the restore of lent expert slots (ling_slot_restore.hpp): a fake file whose read fails once leaves
+//      its slot free and says so - the old mark-before-read bookkeeping would leave it resident over the
+//      prompt's rows (PLAN-ling-prompt-slot-143)
 #include "ling_conv_pick.hpp"
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
 #include "ling_elastic.hpp"
+#include "ling_host_seam.hpp"
 #include "ling_kv_reuse.hpp"
 #include "ling_moe_plan.hpp"
 #include "ling_restore.hpp"
+#include "ling_slot_restore.hpp"
 #include "ling_serve_wire.hpp"
 #include "ling_sys.hpp"
 
@@ -325,6 +330,8 @@ static void test_restore_dir_cap_eviction() {
         return sec ? 0 : n;
     };
     seams.disk_space = [](uint64_t& f, uint64_t& t) { f = 1ull << 40, t = 2ull << 40; return true; };
+    std::vector<std::string> cap_lines;
+    seams.log = [&cap_lines](const std::string& m) { cap_lines.push_back(m); };
 
     std::string err;
     EXPECT(ling::sys::save_restore_file(sp1, ex, td.string(), cap, err, seams), "save sp1: %s", err.c_str());
@@ -343,6 +350,11 @@ static void test_restore_dir_cap_eviction() {
     }
     EXPECT(count == 2 && total_b <= cap, "cap enforced: count=%zu total_b=%llu cap=%llu",
            count, (unsigned long long) total_b, (unsigned long long) cap);
+    bool named = false;
+    for (const std::string& m : cap_lines)
+        named |= m.find("size cap") != std::string::npos && m.find("GB at most") != std::string::npos &&
+                 m.find("GB in the folder") != std::string::npos && m.find("the 1 oldest go") != std::string::npos;
+    EXPECT(named, "the eviction line names the size cap with its value and the present figure");
 
     std::vector<ling::sys::RestoreSnapshotData> loaded;
     EXPECT(ling::sys::load_restore_dir(td.string(), ex, cap, loaded, nullptr, seams) == 2, "2 newest snapshots kept");
@@ -1396,7 +1408,149 @@ static void test_restore_point_saved_decision() {
     std::printf("PASS test_restore_point_saved_decision\n");
 }
 
+// 16. the restore of lent expert slots (ling_slot_restore.hpp, PLAN-ling-prompt-slot-143): a fake
+//     file whose read fails once leaves its slot free - the expert the next request reads again -
+//     and the restore says so, while the old mark-before-read bookkeeping would leave the slot
+//     resident over the prompt's bytes and compute with them
+static void test_slot_restore_fake_file() {
+    constexpr int NE = 4, NRES = 3, BLOB = 16, FROM = 1;   // slot 0 sits below the lent run (FROM)
+    // the fake file: expert e's bytes are e+1 everywhere; the fake slots hold the prompt's rows (0xAA)
+    std::vector<uint8_t> file((size_t) NE * BLOB, 0);
+    for (int e = 0; e < NE; ++e) std::fill(file.begin() + (size_t) e * BLOB, file.begin() + (size_t) (e + 1) * BLOB, (uint8_t) (e + 1));
+    std::vector<uint8_t> vram((size_t) NRES * BLOB, 0xAA);
+    std::vector<int> owner = {0, 1, 2};                       // what each slot held before the lend
+    std::vector<int> slot(NE, -1), out_owner(NRES, -1);       // the maps the restore decides
+    slot[0] = 0;                                               // slot 0 was resident before and is not lent
+    out_owner[0] = 0;
+    int fail_left = 1;                                         // (the fake file fails once)
+    int put_failed = 0, reads = 0;
+    auto read = [&](int, int) {
+        ++reads;
+        if (fail_left > 0) {
+            --fail_left;
+            return false;
+        }
+        return true;
+    };
+    auto put = [&](int sl, int e) {
+        if (e == 1) ++put_failed;
+        std::memcpy(vram.data() + (size_t) sl * BLOB, file.data() + (size_t) e * BLOB, BLOB);
+    };
+
+    // run 1: the read of expert 1 (the first read the run issues, slot 1) fails once
+    const ling::slot_restore::Result r1 = ling::slot_restore::restore(NRES, FROM, owner, slot, out_owner, read, put);
+    EXPECT(r1.failed == 1, "the failed read is reported (got %d)", r1.failed);
+    EXPECT(r1.first_sl == 1 && r1.first_e == 1, "the failure names its slot and expert (got %d/%d)", r1.first_sl,
+           r1.first_e);
+    EXPECT(slot[1] == -1, "a failed read leaves the slot free (got %d)", slot[1]);
+    EXPECT(out_owner[1] == -1, "the failed slot's owner is cleared (got %d)", out_owner[1]);
+    EXPECT(slot[2] == 2 && out_owner[2] == 2, "the slots after the failure are still decided (got %d/%d)", slot[2],
+           out_owner[2]);
+    EXPECT(slot[0] == 0 && out_owner[0] == 0, "the slot below the lent run is untouched (got %d/%d)", slot[0],
+           out_owner[0]);
+    EXPECT(reads == 2, "every lent slot was read (got %d)", reads);
+    EXPECT(put_failed == 0, "nothing is copied for the failed read (got %d)", put_failed);
+    bool still_prompt = true;
+    for (int i = 0; i < BLOB; ++i) still_prompt = still_prompt && vram[(size_t) 1 * BLOB + i] == 0xAA;
+    EXPECT(still_prompt, "the failed slot still holds the prompt's rows - the old rule would compute with them");
+
+    // the old bookkeeping, on the same fake: the slot entered as resident before the read, so the
+    // failed read leaves it resident over the prompt's bytes (the defect PLAN-ling-prompt-slot-143 fixes)
+    std::vector<int> old_slot(NE, -1), old_owner(NRES, -1);
+    old_slot[0] = 0;
+    old_owner[0] = 0;
+    int fail2 = 1;
+    auto old_read = [&](int, int) { return fail2-- <= 0; };   // (the first read fails, as in run 1)
+    auto old_put = [&](int sl, int e) {
+        std::memcpy(vram.data() + (size_t) sl * BLOB, file.data() + (size_t) e * BLOB, BLOB);
+    };
+    for (int sl = FROM; sl < NRES; ++sl) {   // (mark first, read after: the released code's order)
+        const int e = owner[(size_t) sl];
+        old_slot[(size_t) e] = sl;
+        old_owner[(size_t) sl] = e;
+        if (!old_read(sl, e)) continue;
+        old_put(sl, e);
+    }
+    EXPECT(old_slot[1] == 1, "the old rule leaves the failed slot resident - the defect the fix removes");
+    EXPECT(old_slot[1] != slot[1], "the fixed rule differs from the old one exactly where the read failed");
+
+    // run 2: the next request reads the expert again - the same restore on a healthy file decides all
+    vram.assign((size_t) NRES * BLOB, 0xAA);
+    slot.assign(NE, -1);
+    out_owner.assign(NRES, -1);
+    slot[0] = 0;
+    out_owner[0] = 0;
+    const ling::slot_restore::Result r2 = ling::slot_restore::restore(NRES, FROM, owner, slot, out_owner, read, put);
+    EXPECT(r2.failed == 0, "the re-read decides every slot (got %d)", r2.failed);
+    EXPECT(slot[1] == 1 && out_owner[1] == 1 && slot[2] == 2 && out_owner[2] == 2, "the re-read's maps");
+    EXPECT(vram[(size_t) 1 * BLOB] == 2, "the re-read put the expert's bytes into the slot");
+
+    // an owner the lend never touched (-1) is skipped, never read, never marked
+    std::vector<int> sp = {0, -1, 2};
+    std::vector<int> s2(NE, -1), o2(NRES, -1);
+    int reads2 = 0;
+    const ling::slot_restore::Result r3 =
+        ling::slot_restore::restore(NRES, 0, sp, s2, o2, [&](int, int) { ++reads2; return true; },
+                                    [&](int, int) {});
+    EXPECT(r3.failed == 0 && reads2 == 2, "the -1 owner is skipped (reads %d)", reads2);
+    EXPECT(s2[1] == -1 && o2[1] == -1, "the skipped slot stays free");
+
+    std::printf("PASS test_slot_restore_fake_file (a fake file that fails once; NE=%d NRES=%d FROM=%d)\n", NE, NRES,
+                FROM);
+}
+
+// 17. the model host's seat: a drive that fails leaves no slot counted without an expert; a stop ends a read of several
+//     cards at one block on all of them; the options the seat cannot serve are refused
+static void test_host_seam() {
+    using namespace ling;
+    {
+        std::vector<int> slot(8, -1), owner = {5, 6};
+        slot[5] = 0, slot[6] = 1;
+        const std::vector<int> order = {0, 1, 2, 3, 4, 7};
+        const auto bad = [](int e) { return e != 1 && e != 4; };   // (only these two can be read)
+        const int n = seam::refill(2, 7, order, slot, owner, [&](int e, int) { return !bad(e); });
+        EXPECT(n == 4 && (int) owner.size() == n, "the slots end where the experts do (%d)", n);
+        for (int sl = 0; sl < (int) owner.size(); ++sl)
+            EXPECT(owner[(size_t) sl] >= 0 && slot[(size_t) owner[(size_t) sl]] == sl, "slot %d holds its expert", sl);
+        EXPECT(slot[0] == -1 && slot[7] == -1, "an unread expert has no slot");
+        int asked = 0;
+        std::vector<int> many(100), s2(100, -1), o2;
+        std::iota(many.begin(), many.end(), 0);
+        EXPECT(seam::refill(0, 50, many, s2, o2, [&](int, int) { return ++asked, false; }) == 0 && asked == seam::kBadReads,
+               "a dead drive is asked %d times", asked);
+        slot.assign(8, -1), owner.clear();
+        EXPECT(seam::refill(0, 3, order, slot, owner, [](int, int) { return true; }) == 3 && owner == (std::vector<int>{0, 1, 2}),
+               "a good drive fills every slot in order");
+    }
+    for (const int stop_at : {-1, 0, 1, 5, 11}) {   // three cards, twelve blocks, the stop set while card 0 reads block stop_at
+        std::atomic<bool> stop{false};
+        seam::ReadFeed feed(12, &stop);
+        std::atomic<int> stands[3] = {{0}, {0}, {0}};
+        std::vector<std::thread> t;
+        for (int g = 0; g < 3; ++g)
+            t.emplace_back([&, g] {
+                for (int b = 0; b < 12; ++b) {
+                    if (g == 0 && !feed.feed(b)) break;
+                    while (g > 0 && stands[g - 1].load() <= b && !feed.over(b)) std::this_thread::yield();
+                    if (feed.over(b)) break;
+                    if (g == 0 && b == stop_at) stop = true;
+                    if (g == 2) std::this_thread::sleep_for(std::chrono::microseconds(200));   // (the last card is behind)
+                    stands[g] = b + 1;
+                }
+            });
+        for (auto& x : t) x.join();
+        const int want = stop_at < 0 ? 12 : stop_at + 1;
+        EXPECT(feed.end() == want, "stop at %d: the read ends at %d", stop_at, feed.end());
+        for (int g = 0; g < 3; ++g) EXPECT(stands[g].load() == want, "stop at %d: card %d stands at %d", stop_at, g, stands[g].load());
+    }
+    EXPECT(seam::refusal(1, false, false).empty(), "the family's own options start");
+    EXPECT(!seam::refusal(2, false, false).empty() && !seam::refusal(1, true, false).empty() && !seam::refusal(1, false, true).empty(),
+           "parallel, tensor parallel and the drafter are refused");
+    std::printf("PASS test_host_seam\n");
+}
+
 int main() {
+    test_host_seam();
     test_expert_slot_order_regression();
     test_restore_validation_and_model_keys();
     test_restore_dir_cap_eviction();
@@ -1419,6 +1573,7 @@ int main() {
     test_numa_helpers();
     test_direct_reader();
     test_os_layer();
+    test_slot_restore_fake_file();
     if (g_fail != 0) {
         std::fprintf(stderr, "ling_unit_test: %d failure(s)\n", g_fail);
         return 1;

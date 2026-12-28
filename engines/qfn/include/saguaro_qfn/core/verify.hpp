@@ -137,6 +137,11 @@ public:
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    /// The same row where it lies on the head's card (null before a window; the model host copies it into its own).
+    const float* device_logits(int t) const {
+        if (next_ != nullptr) return next_->device_logits(t);
+        return head_logits_ == nullptr || t < 0 ? nullptr : head_logits_ + (size_t) t * (size_t) n_vocab_;
+    }
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
@@ -252,6 +257,9 @@ public:
     // `init_slots` once after `init` (S <= max_t); a layer split's stages each get their own sessions.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
+    /// The device addresses of `slot`'s session changed (its arrays grew elsewhere, or it holds another conversation):
+    /// the batch graphs with a row of it are captured again.  No window or deferred commit of the slot may be pending.
+    void slot_moved(int slot);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
     size_t batch_graph_limit() const { return batch_graph_limit_; }
@@ -379,6 +387,10 @@ public:
     // queues the commit.  Nothing chains to `next_`: the caller drives every stage.
     /// The compute stream to use instead of a private one (the two verifiers of one stage share it).  Before `init`.
     void set_stream(cudaStream_t s) { ext_stream_ = s; }
+    /// Free VRAM that batch window graphs leave to other launches: older layouts are freed first (the last 4 stay; 0: off).
+    void set_graph_room(uint64_t bytes) { graph_room_ = bytes; }
+    /// Frees batch window graphs, oldest first, until `room` bytes are free on the card or `keep` layouts are left.
+    bool free_graphs(uint64_t room, size_t keep, const std::vector<int>& but, int& freed, std::string& err);
     /// Every layer copies the token rows to the host (doorbell_publish), not only the layers with a routed expert
     /// outside the VRAM tier by the device's residency table: with windows in flight the adaptive tier marks an
     /// expert evicted on the host (the pool then computes it on the CPU) before the device table follows.  Also turns
@@ -503,6 +515,8 @@ private:
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
+    std::vector<cudaGraphExec_t> bm_gone_;   ///< slot_moved's graphs: freed at a launch, once the stream has run them
+    void free_gone_graphs(bool wait);
     uint64_t bm_tick_ = 0;
     size_t batch_graph_limit_ = 0;         ///< 0: keep every captured batch graph (0.1.39); N: LRU-evict beyond N layouts
     uint64_t bgraph_bytes_ = 0, bgraph_n_ = 0, bgraph_evictions_ = 0;   ///< batch_graph_bytes; evictions (and reliefs) so far
@@ -599,6 +613,7 @@ private:
                               std::string& err, int keep_t = -1);
     /// Free the graph of the largest window size other than `keep_t` (and the prelaunched one); `evicted`: there was one.
     bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
+    uint64_t graph_room_ = 0;
     bool no_window_eviction_ = false;   ///< capture_all wants every size at once: it must not free one to capture another
     void collect_profile();   ///< SAGUARO_VERIFY_PROFILE: add the last window's stamps to prof_sum_
     void accumulate_profile(const unsigned long long* stamps);

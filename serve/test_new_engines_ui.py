@@ -29,7 +29,9 @@ from tools import engine_lines  # noqa: E402
 HY4_SRC = (ROOT / "src" / "hy4" / "hy4_main.cpp").read_text(encoding="utf-8")
 HY4_FLAGS = set(re.findall(r'a == "(--[a-z0-9-]+)"', HY4_SRC))
 HY4_BARE = {"--mtp", "--dfly2", "--serve", "--top", "--verbose", "--room-report"}
-QFN_SRC = (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
+# main() after its load half
+QFN_SRC = ((ROOT / "models/qfn/qfn_engine.cpp").read_text(encoding="utf-8")
+           + (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8"))
 BATCH_STATS_SRC = (ROOT / "engines" / "qfn" / "include" / "saguaro_qfn" / "obs" / "batch_stats.hpp").read_text(encoding="utf-8")
 QFN_FLAGS = set(re.findall(r'a == "(--[a-z0-9-]+)"', QFN_SRC))    # every flag saguaro-qfn's parser knows
 
@@ -879,6 +881,29 @@ const s = {context: 262144, kv: "int8", kv_resident: 32768, parallel: 1, draft: 
 const m = {family: "qfn", running: false, choices: {draft: ["mtp", "none"], images: true}, settings: s, file: "qfn.json"};
 console.log(JSON.stringify(mp.fieldsOf(m, {...s}).map((g) => g.label)));""")
         self.assertEqual(got, ["Model", "GPUs and memory", "Prompts and cache"])
+
+    def test_the_model_hosts_settings_card(self):
+        """Muse Glimmer and NemoChonk (the model host): their own settings, not GLM's."""
+        from serve import models
+        from tools.glimmer import setup as GL
+        from tools.nemochonk import setup as NC
+        files = {"model": "m.gguf", "drafter": "d.gguf", "mtp": "d.gguf"}
+        for cfg, drafter in ((GL.host_config("/m", "saguaro-model", [0], files=files), "DFlash2"),
+                             (NC.host_config("/m", "saguaro-model", "nano", files, [0]), "MTP")):
+            with self.subTest(model=cfg["family"]):
+                m = {"family": models.family(cfg), "host": True, "running": False, "file": "x.json",
+                     "choices": models.choices(cfg), "settings": models.settings_of({**cfg, "gpu": [0]})}
+                got = self.node(f"""
+const mp = await import(web + "/models.js");
+mp.MS.data = {{gpus: []}};
+const m = {json.dumps(m)}, text = [];
+const walk = (n) => {{ if (Array.isArray(n)) n.forEach(walk); else if (n && n.props) {{ text.push(n.props.label, ...(n.props.options || []).map((o) => o.label)); walk(n.props.children); }} }};
+for (const g of mp.fieldsOf(m, {{...m.settings}})) walk(g.rows);
+console.log(JSON.stringify(text.filter(Boolean)));""")
+                self.assertEqual([x for x in got if x in ("Context size", "Answers at once", "Drafting", "GPUs", "Images",
+                                                          "Expert cache", "KV streaming", drafter, "Off")],
+                                 ["Context size", "Answers at once", "Answers at once", "Drafting", "Drafting", drafter,
+                                  "Off", "GPUs"])
 
     def test_an_open_page_follows_a_model_switch(self):
         """item 10: the server restarts into another config - the page re-reads the identity (on reconnect, or when

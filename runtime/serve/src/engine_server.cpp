@@ -3,6 +3,7 @@
 
 #include "handshake.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -61,16 +62,20 @@ sample::Params params_from(const wire::Kv& kv, std::vector<int32_t>* stop) {
     sample::Params p;
     p.greedy = true;
     p.temperature = 0.0f;
+    p.top_p = 1.0f;   // QFN's request path's own default (admission_parse.hpp:221,279): absent = the cut off,
+                      // not the Params struct's 0.95 - a request that names no top_p sampled the whole list there
     for (const auto& [k, v] : kv) {
         const double x = num(v);
         if (k == "temperature" && x > 0) p.temperature = (float) x, p.greedy = false;
         else if (k == "top_p") p.top_p = (float) x;
         else if (k == "top_k") p.top_k = (int) x;
-        else if (k == "min_p") p.min_p = (float) x;
+        else if (k == "min_p") p.min_p = (float) std::clamp(x, 0.0, 1.0);   // QFN's parse clamps it to 0..1
+                                                          // (admission_parse.hpp:282): above 1 keeps the head alone there
         else if (k == "penalty_repeat") p.penalty_repeat = (float) x;
         else if (k == "penalty_freq") p.penalty_freq = (float) x;
         else if (k == "penalty_present") p.penalty_present = (float) x;
-        else if (k == "penalty_last_n") p.penalty_last_n = (int) x;
+        else if (k == "penalty_last_n")   // QFN's window: 0..4096 (admission_parse.hpp:283's std::max, then
+            p.penalty_last_n = (int) std::clamp(x, 0.0, 4096.0);   // generate.cpp:1084's cap at :17020)
         else if (k == "seed") p.seed = (uint64_t) x;
         else if (k == "stop" && stop) {
             const std::string s = v.t == wire::Value::T::Str ? v.s : std::to_string((long long) x);
@@ -238,10 +243,47 @@ void EngineServer::reader(sched::HostLoop& loop) {
                 s.prompt = std::move(b.tokens);
                 s.max_new = b.max_new;
                 s.params = params_from(b.sampling.value_or(wire::Kv{}), &s.stop);
+                // host-logprobs-142: the request's logprobs=<n> (the server's OpenAI logprobs / top_logprobs,
+                // checked against this host's INFO logprobs=<n>): the alternatives a token's row reports, 0..20.
+                // Absent or not a number: none asked, none paid
+                if (b.sampling) {
+                    if (auto it = b.sampling->find("logprobs"); it != b.sampling->end()) {
+                        const double x = num(it->second);
+                        s.lp_top = x > 0 ? (int) std::min<double>(x, (double) sample::kTopLogprobs) : 0;
+                    }
+                }
+                if (b.sampling) {
+                    if (auto it = b.sampling->find("logit_bias"); it != b.sampling->end() && it->second.t == wire::Value::T::Str) {
+                        const char* c = it->second.s.c_str();   // <id>:<bias>,...
+                        while (*c) {
+                            char* e = nullptr;
+                            const long id = std::strtol(c, &e, 10);
+                            if (e == c || *e != ':') break;
+                            c = e + 1;
+                            const float x = std::strtof(c, &e);
+                            if (e == c) break;
+                            s.bias.emplace_back((int32_t) id, x);
+                            c = *e == ',' ? e + 1 : e;
+                        }
+                    }
+                }
+                if (b.sampling) {   // (the server's turbo_keys)
+                    if (auto it = b.sampling->find("turbo_drop"); it != b.sampling->end())
+                        s.turbo_drop = std::clamp((int) num(it->second), 0, 9);
+                    if (auto it = b.sampling->find("turbo_skip"); it != b.sampling->end() && it->second.t == wire::Value::T::Str)
+                        s.turbo_skip = it->second.s == "ram" ? 2 : it->second.s == "ssd" ? 1 : 0;
+                }
                 s.hint = b.conv.value_or(0);
                 s.rank = b.rank.value_or(5);
                 s.pictures = std::move(pictures);
                 s.img_keys = std::move(img_keys);
+                // (the bgen k=v `root_doc`: a named shared-document cut, read as a number; anything else
+                //  is no cut - the host's root_scan stands, as for a request that names none)
+                if (b.sampling) {
+                    auto it = b.sampling->find("root_doc");
+                    if (it != b.sampling->end() && it->second.t == wire::Value::T::Int && it->second.i >= 0)
+                        s.root_doc = it->second.i;
+                }
                 loop.submit(std::move(s));
             } else if (kind == wire::Bstop::msg_kind) {
                 loop.cancel(wire::decode_bstop(f).slot);
@@ -310,6 +352,11 @@ void EngineServer::read_done(int slot, int64_t prompt, int64_t reused, double re
 
 void EngineServer::token(int slot, int32_t tok) {
     io_.write(wire::encode_batch_token(wire::BatchToken{(uint32_t) slot, {tok}, (uint16_t) slot}));
+}
+
+void EngineServer::token_lp(int slot, int32_t tok, const sample::LogprobRow& lp) {
+    io_.write(wire::encode_blp(wire::Blp{slot, sample::lp_fields(lp)}));   // (before the token's batch_token)
+    token(slot, tok);
 }
 
 void EngineServer::done(int slot, int64_t produced, const char* finish, double ms, int64_t accepted,

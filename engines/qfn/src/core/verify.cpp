@@ -775,6 +775,7 @@ Verifier::~Verifier() {
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+    for (cudaGraphExec_t e : bm_gone_) cudaGraphExecDestroy(e);
     if (arena_b_) cudaFree(arena_b_);
     for (float* p : dsave_) cudaFree(p);
     if (spec_gdn_) strata::mem_route::routed_cudaFree(spec_gdn_);
@@ -3676,17 +3677,20 @@ Verifier::HostGateSet Verifier::host_gates_rows(const int* rows, int S) const {
 
 bool Verifier::host_grow_solo(int64_t end_cell, std::string& err) {
     if (ss_ == nullptr || ss_->qsa_states == nullptr) return true;
-    end_cell = std::min(end_cell, ss_->max_cells);   // (host-small-141 point 3: never ask past the K/V's end - the same cap host_grow_rows and mtp.cpp's host_backed_grow put on their asks; prelaunch's window may sit at the very last cell, so pos0 + T + 1 can run one past the limit)
     for (int64_t i = ss_->qsa_ord0; i < ss_->qsa_ord0 + ss_->qsa_alloc; ++i) {
         const QsaState& st = ss_->qsa_states[i];
         if (st.host_gate == nullptr) continue;
-        if (strata::core::host_backed_covers(st.host_gate, end_cell)) continue;
+        // qfn-ask-cap-142 (B6, B7): never ask past the K/V's end - cap_host_grow_ask at this state's
+        // max_cells (not the session's figure); prelaunch's window may sit at the very last cell, so
+        // pos0 + T + 1 can run one past the limit.  Per state, so each grow asks only its own bound.
+        const int64_t capped = strata::program::window_plan::cap_host_grow_ask(end_cell, st.max_cells);
+        if (strata::core::host_backed_covers(st.host_gate, capped)) continue;
         // grow first (qsa_host_grow takes the pool gate exclusive and is a cheap no-op once covered)
-        if (!qsa_host_grow(st, end_cell) || !qsa_host_write_covers(st, end_cell)) {
+        if (!qsa_host_grow(st, capped) || !qsa_host_write_covers(st, capped)) {
             // (fix-host-grow-need (rc2c-nits-141 B5): the words are host_grow's kRefusalMarker - the one copy
             //  refused_grow matches and this message carries, so a rewording cannot quietly drop the match)
             err = std::string("verify: a ") + std::string(strata::core::host_grow::kRefusalMarker) +
-                  " for the window's rows (cell " + std::to_string(end_cell) + "; the ring recorded the bound failure)";
+                  " for the window's rows (cell " + std::to_string(capped) + "; the ring recorded the bound failure)";
             return false;
         }
     }
@@ -3699,8 +3703,8 @@ bool Verifier::host_grow_rows(const int* rows, int S, const int64_t* pos, std::s
         if (sx == nullptr || sx->qsa_states == nullptr) continue;
         // fix-host-grow-need: the ask is window_plan.hpp's launch_end_cell - the ONE figure the pump sizes a
         // slot's need from (generate.cpp's slot_grow_or_end) - so the grow before the window backs what the
-        // launch asks.  host-small-141 point 3: the ask is host_grow_end_cell, that figure CAPPED at the
-        // conversation's own limit (sx->max_cells, which session_init sized to --max-context), exactly as the
+        // launch asks.  qfn-ask-cap-142 (B6, B7): capped per state below by cap_host_grow_ask at the
+        // state's max_cells (session_init sizes every state in a session to --max-context), exactly as the
         // pump's slot_need is capped.  At the very end of the context an UNCAPPED ask runs past the K/V's end
         // (a row's widest window reaches max_t_ past it); qsa_host_grow is then refused by the arena's bound
         // and the pump holds the slot on the refusal to its 120 s memory end instead of the verdict's `length`
@@ -3708,10 +3712,11 @@ bool Verifier::host_grow_rows(const int* rows, int S, const int64_t* pos, std::s
         // that stays short for such a row is still the ring's bound-fail event and a refused window - the pump
         // holds the slot on it (host_grow::refused_grow matches kRefusalMarker, which this message carries -
         // rc2c-nits-141 B5: the one copy, so the match cannot drift), never the engine.
-        const int64_t end_cell = strata::program::window_plan::host_grow_end_cell(pos[t], max_t_, sx->max_cells);
+        const int64_t raw_end_cell = strata::program::window_plan::launch_end_cell(pos[t], max_t_);
         for (int64_t i = sx->qsa_ord0; i < sx->qsa_ord0 + sx->qsa_alloc; ++i) {
             const QsaState& st = sx->qsa_states[i];
             if (st.host_gate == nullptr) continue;
+            const int64_t end_cell = strata::program::window_plan::cap_host_grow_ask(raw_end_cell, st.max_cells);
             if (strata::core::host_backed_covers(st.host_gate, end_cell)) continue;
             if (!qsa_host_grow(st, end_cell) || !qsa_host_write_covers(st, end_cell)) {
                 err = "verify: slot " + std::to_string(rows[t]) + "'s " +
@@ -4611,6 +4616,30 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     return true;
 }
 
+void Verifier::slot_moved(int slot) {
+    const auto holds = [&](const std::vector<int>& key) {   // bkey: hbase, the rows, ar_off, a level a row
+        const size_t S = (key.size() - 2) / 2;
+        return std::find(key.begin() + 1, key.begin() + 1 + (long) S, slot) != key.begin() + 1 + (long) S;
+    };
+    for (auto* m : {&exec_bm_, &commit_bm_})
+        for (auto it = m->begin(); it != m->end();) {
+            if (!holds(it->first)) { ++it; continue; }
+            if (it->second != nullptr) bm_gone_.push_back(it->second);
+            it = m->erase(it);
+        }
+    for (auto it = bm_used_.begin(); it != bm_used_.end();) it = holds(it->first) ? bm_used_.erase(it) : std::next(it);
+}
+
+void Verifier::free_gone_graphs(bool wait) {
+    if (bm_gone_.empty() || released_.load()) return;
+    if ((wait ? cudaStreamSynchronize(cs_) : cudaStreamQuery(cs_)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    for (cudaGraphExec_t g : bm_gone_) cudaGraphExecDestroy(g);
+    bm_gone_.clear();
+}
+
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
@@ -4867,6 +4896,17 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     return true;
 }
 
+bool Verifier::free_graphs(uint64_t room, size_t keep, const std::vector<int>& but, int& freed, std::string& err) {
+    for (bool evicted = true; evicted && exec_bm_.size() > keep;) {
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); break; }
+        if (fb >= room) break;
+        if (!evict_batch_graph(but, evicted, err)) return false;
+        freed += evicted;
+    }
+    return true;
+}
+
 bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 1) return true;
@@ -4899,8 +4939,9 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     // #997: every layout of active slots keeps its own graph pair (20-30 MiB each on an L40S), and with an expert cache
     // sized to the reserve the next window graph - a batch layout or a one-request window captured on first use - can
     // find no VRAM left: free the least recently used layouts until it fits (they are captured again when needed)
-    cudaError_t ie = cudaGraphInstantiate(&ex, graph, 0);
     int freed = 0;
+    if (graph_room_ > 0 && !free_graphs(graph_room_, 4, key, freed, err)) return false;
+    cudaError_t ie = cudaGraphInstantiate(&ex, graph, 0);
     for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted;) {
         (void) cudaGetLastError();
         if (!evict_batch_graph(key, evicted, err)) return false;
@@ -5004,6 +5045,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
         return false;
     bm_used_[key] = ++bm_tick_;
     const bool fresh = exec_bm_.find(key) == exec_bm_.end();
+    free_gone_graphs(fresh);   // (a capture waits for the stream anyway)
     size_t f0 = 0, f1 = 0, tb = 0;
     const uint64_t ev0 = bgraph_evictions_;
     if (fresh && cudaMemGetInfo(&f0, &tb) != cudaSuccess) { (void) cudaGetLastError(); f0 = 0; }

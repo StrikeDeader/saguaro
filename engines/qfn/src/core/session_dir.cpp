@@ -1,4 +1,5 @@
 // --session-dir: a folder of session files, one per conversation (session_dir.hpp).
+#include "saguaro/program/session_cap.hpp"
 #include "saguaro_qfn/core/session_dir.hpp"
 #include "saguaro_qfn/core/idle_host_ram.hpp"
 #include "saguaro_qfn/core/progress.hpp"
@@ -83,6 +84,10 @@ SessionPeek peek_of(const SavedConversation& image, uint64_t bytes) {
         if (floor != nullptr) {
             p.floor.ids = floor->ids;
             p.floor.imgs = floor->imgs;
+        }
+        for (const size_t i : session_checkpoint_indexes(image.checkpoints)) {
+            const ConversationCheckpoint& c = image.checkpoints[i];
+            if (&c != deepest && &c != floor) session_peek_start(p, c);
         }
     }
     return p;
@@ -949,7 +954,16 @@ int64_t SessionDir::match(const Entry& e, const std::vector<int32_t>& ids, const
     const int64_t t = conversation_prefix(e.peek.live, ids, imgs);
     if (t > 0) return t;
     const int64_t d = conversation_prefix(e.peek.deepest, ids, imgs);
-    return d > 0 ? d : conversation_prefix(e.peek.floor, ids, imgs);
+    if (d > 0) return d;
+    int64_t best = conversation_prefix(e.peek.floor, ids, imgs);
+    for (const int64_t n : e.peek.starts) {   // (lengths only: each is a start of the live conversation)
+        if (n <= best || n >= (int64_t) ids.size() || !std::equal(ids.begin(), ids.begin() + n, e.peek.live.ids.begin())) continue;
+        const auto below = [&](const std::vector<ConversationImageKey>& v) {
+            return std::vector<ConversationImageKey>(v.begin(), std::find_if(v.begin(), v.end(), [&](const auto& k) { return k.start >= n; }));
+        };
+        if (below(imgs) == below(e.peek.live.imgs)) best = n;
+    }
+    return best;
 }
 
 int64_t SessionDir::match_image(const SavedConversation& s, const std::vector<int32_t>& ids,
@@ -1704,6 +1718,13 @@ bool SessionDir::make_room_locked(uint64_t need, std::string* why) {
     for (size_t i = 0; i < entries_.size(); ++i)
         if (evictable_locked(i)) kept -= std::min(kept, u.entry[i]);
     const bool fits = need <= cap && kept <= cap - need;
+    // name the limit this drop hit, with its value and the folder's present figure: the folder's SIZE cap
+    // (bytes), not the file-count one (the count loop in enforce_caps_locked below).  "least recently" stays
+    // the drop_entry_locked key's match ("lru").
+    char size_b[192];
+    std::snprintf(size_b, sizeof size_b, "least recently used, over the folder's size cap (%.1f GB at most, %.1f GB in the folder, %.1f GB to write)",
+                  (double) cap / 1e9, (double) used / 1e9, (double) need / 1e9);
+    const std::string size_why = size_b;
     while (fits && over()) {
         size_t oldest = entries_.size();
         for (size_t i = 0; i < entries_.size(); ++i)
@@ -1711,40 +1732,45 @@ bool SessionDir::make_room_locked(uint64_t need, std::string* why) {
         if (oldest == entries_.size()) break;   // the rest is in use (or not ours)
         used -= std::min(used, u.entry[oldest]);
         u.entry.erase(u.entry.begin() + (std::ptrdiff_t) oldest);
-        // name the limit this drop hit, with its number: the folder's SIZE cap (bytes), not the file-count one
-        // (PLAN-qfn-small-141 step 2 - the same "over the folder's cap" line read as the size cap even when the
-        // 64-file limit was the one crossed, at enforce_caps_locked's count loop below).  "least recently" stays
-        // the drop_entry_locked key's match ("lru").
-        const std::string size_why = "least recently used, over the folder's size cap (" + std::to_string(cap >> 20) + " MiB)";
         drop_entry_locked(oldest, size_why.c_str());
         ++dropped;
     }
     if (dropped) state_locked();
     if (!over()) return true;
     if (why != nullptr)
-        *why = "the session folder's cap (" + std::to_string(cap >> 20) + " MiB) would be crossed: " +
+        *why = "the session folder's size cap (" + std::to_string(cap >> 20) + " MiB) would be crossed: " +
                std::to_string(need >> 20) + " MiB to write, " + std::to_string(kept >> 20) +
                " MiB in the folder that cannot go now (in use, or not conversation files)";
     return false;
 }
 
 void SessionDir::enforce_caps_locked() {
-    const auto cutoff = std::chrono::system_clock::now() - o_.max_age;
+    const auto now = std::chrono::system_clock::now();
+    const auto cutoff = now - o_.max_age;
+    const double limit_days = std::chrono::duration<double>(o_.max_age).count() / 86400.0;
     for (size_t i = 0; i < entries_.size();) {
-        if (evictable_locked(i) && entries_[i].used < cutoff) drop_entry_locked(i, "not used for the folder's age limit");
-        else ++i;
+        if (evictable_locked(i) && entries_[i].used < cutoff) {
+            // name the limit, with its value and this file's present age
+            char age_b[160];
+            std::snprintf(age_b, sizeof age_b, "not used for the folder's age limit (%.1f days at most, %.1f days since last use)",
+                          limit_days, std::chrono::duration<double>(now - entries_[i].used).count() / 86400.0);
+            drop_entry_locked(i, age_b);   // (drop erases the entry: do not advance i)
+        } else ++i;
     }
     // the count cap (a safety net), then the size cap on what the folder really takes on the disk
-    for (;;) {
-        size_t oldest = entries_.size();
-        for (size_t i = 0; i < entries_.size(); ++i)
-            if (evictable_locked(i) && (oldest == entries_.size() || entries_[i].seq < entries_[oldest].seq)) oldest = i;
-        if (entries_.size() <= o_.max_files || oldest == entries_.size()) break;
-        // name the limit this drop hit, with its number: the folder's FILE-count cap (a safety net), not the
-        // size cap above (PLAN-qfn-small-141 step 2).  "file limit" is the drop_entry_locked key's
-        // match ("count").
-        const std::string file_why = "least recently used, over the folder's file limit (" + std::to_string(o_.max_files) + " files)";
-        drop_entry_locked(oldest, file_why.c_str());
+    if (entries_.size() > o_.max_files) {
+        // name the limit this drop hit, with its value and the present figure (the count at the pass's start)
+        // ("file limit" is the drop_entry_locked key's match, "count")
+        const std::string file_why = "least recently used, over the folder's file limit (" +
+                                     maya::session_cap::count_limit_line(o_.max_files, entries_.size(),
+                                                                         entries_.size() - o_.max_files, "files") + ")";
+        for (;;) {
+            size_t oldest = entries_.size();
+            for (size_t i = 0; i < entries_.size(); ++i)
+                if (evictable_locked(i) && (oldest == entries_.size() || entries_[i].seq < entries_[oldest].seq)) oldest = i;
+            if (entries_.size() <= o_.max_files || oldest == entries_.size()) break;
+            drop_entry_locked(oldest, file_why.c_str());
+        }
     }
     make_room_locked(0, nullptr);
 }

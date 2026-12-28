@@ -505,6 +505,8 @@ class Preview:
         self._p(maya, "select_build_backend", select_build_backend)
         self._p(maya, "ik2_metal_exe", lambda: self.root / "build-ik2-metal" / "saguaro-ik2-metal")
         self._p(maya, "QFN_VBUILD", self.root / "build-vision-qfn")
+        self._p(maya, "GLIMMER_VBUILD", self.root / "build-vision-glimmer")
+        self._p(maya, "GLIMMER_VSTAMP", self.root / "build-vision-glimmer" / "MAYA-BUILD.json")
         self._p(maya, "VBUILD", self.root / "build-vision")
         self._p(maya, "VEXE", self.root / "build-vision" / "bin" / ("vision-glm.exe" if maya.WIN else "vision-glm"))
         self._p(maya, "VSTAMP", self.root / "build-vision" / "MAYA-BUILD.json")
@@ -518,6 +520,16 @@ class Preview:
             return True
 
         self._p(maya, "compile_vision_qfn", compile_vision_qfn)
+
+        def compile_vision_glimmer(pc, meta, llama, src):
+            vexe = maya.glimmer_vision_exe()
+            vexe.parent.mkdir(parents=True, exist_ok=True)
+            vexe.write_bytes(b"")            # (the stub: the flow only asks that the reader is there)
+            self.would("build", f"Glimmer's picture reader ({vexe.name}) - llama.cpp's image library with this "
+                                "PC's GPU kernels (a few minutes, once)")
+            return True
+
+        self._p(maya, "compile_vision_glimmer", compile_vision_glimmer)
 
         # the build log: a real build's every line goes to a log file in the install folder; the preview's builds
         # are said, so the log is the preview's own (never a file in the install)
@@ -853,6 +865,26 @@ def all_text(a, prev: dict, pv: Preview) -> None:
             print(f"  {i + 1}) {label}" + (f"   ({note})" if note else "") + mark)
             if about:
                 print(f"     {about}")
+
+    # the tree (D-068): every tree family's full menu text for this PC - the front list with the recommendation
+    # marked, then one branch per maker (PLAN item 1; item 3's hold point reads this)
+    pc = {"vram_gb": sum(g.get("vram_gb", 0) for g in cards), "ram_gb": ram}
+    print()
+    print("=" * 72)
+    print("The tree (D-068): every file of every maker, the way the setup offers it - the front list with the")
+    print("recommendation marked (*), then one branch per maker.  --quant names any leaf directly.")
+    print("=" * 72)
+    for family in ("glm", "deepseek", "minimax", "qfn", "qwen4", "ik2", "glimmer", "nemochonk"):
+        ids = ("ds4-1017", "ds4-1214") if family == "deepseek" else (maya.tree_model_id(a, family),)
+        for model_id in ids:
+            if not model_id:
+                continue
+            try:
+                print()
+                print(maya.QT.menu_text(model_id, pc, getattr(a, "backend", None) or "cuda",
+                                        rec=maya.tree_rec(a, model_id, pc)))
+            except Exception as e:  # noqa: BLE001 - a tree this PC cannot read: said, not fatal
+                print(f"  ({model_id}: no tree text on this PC - {e})", file=sys.stderr)
 
 
 def _cards_for(backend: str) -> list:

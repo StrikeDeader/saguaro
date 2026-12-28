@@ -22,6 +22,7 @@
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/model/model.hpp"
+#include "saguaro/sample/logprobs.hpp"
 #include "saguaro/sample/picker.hpp"
 #include "saguaro/sched/img1.hpp"
 #include "saguaro/sample/sampler.hpp"
@@ -37,6 +38,8 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <list>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -54,23 +57,61 @@ struct HostConfig {
     int lanes = 0;           // steps under way at once, at most the model's lanes() (0: those)
     int group_min = 4;       // ... each with this many chats at least: on two T4 pairs one step over 6 chats beats two over 3
                              // (103 against 95 tok/s); at 4 and at 8 chats both ways are level
+    double gather_ms = 0;    // after a request is placed, wait this long for the next: the server sends it once it has the answer
+    bool keep_lanes = false; // a chat decodes in one lane, the lanes level within one chat (QFN's slot groups and
+                             // SAGUARO_REGROUP); group_min is then 1
     int chunk = 512;         // prompt tokens a prefill call
-    // Beside decoding rows, one row's call at a time.  0: a call of about beside_ms (at least 512 tokens), then one step.
+    int64_t lone_chunk = 0;  // ... while that read is the only work (Model::lone_read; 0: chunk)
+    // Beside decoding rows, one row's call at a time.  0: a call of about beside_ms (at least beside_least tokens), then one step.
     // Above 0 (QFN: SAGUARO_BATCH_DECODE_SHARE, 0.5; 1 for its reads on a layer split): decoding gets up to this share of the
     // read's time - within the call where the model reads beside steps (Model::reads_beside), else after such a call.
     double decode_share = 0;
-    double beside_ms = 1000;
+    double beside_ms = 1000;   // (Model::read_turn_ms)
+    int64_t beside_least = 512;   // ... and never fewer tokens than this
+    int64_t read_turn = 2048;   // a part of a read that takes turns with others (QFN's SAGUARO_READ_YIELD_CHUNK)
     double read_starve_s = 20;   // beside decoding rows the read with the least left goes first, one that got no call for this long before it (QFN's)
+    int64_t read_alone_over = 2048;   // while nothing decodes, a read with more than this left goes alone (Model::reads_yield)
+    size_t keep_freed = (size_t) 1 << 30;   // so much memory chats gave up is kept beside steps before they land for it (quiet_memory.hpp)
     int head_dev = 0;        // the device the logits window lives on (the head's; -1: host)
+    int vision_dev = -1;     // the card a picture is encoded on: the one the plan books the loan on (-1: none)
     double age_step_s = 60;  // ARCH 7's admission aging: +1 rank a step, at most +3, at most 9
     double save_delay_s = 120;  // a conversation idle this long is saved to the session dir (QFN's turn-save
                                 // delay), while the loop has nothing else to do; < 0: only at exit
+    int64_t save_min_tokens = 0;   // a shorter conversation is not saved at its turns (QFN's SAGUARO_TURN_SAVE_MIN_TOKENS)
+    bool save_quiet = false;       // turn saves begin only while no row runs (SAGUARO_TURN_SAVE_QUIET)
+    double idle_give_s = 0;  // a conversation idle this long gives its card memory back, its copy stays in RAM (QFN's
+                             // SAGUARO_ELASTIC_IDLE_S), while no row runs; 0: only when another needs the room
+    std::function<bool()> cache_short;   // the family's cache misses room the chats took: with nothing run for `short_rest_s`
+    double short_rest_s = 15;            // every idle chat but the newest rests before idle_give_s (QFN's settled rest)
     int32_t turn_token = -1; // the turn-start id (<|im_start|>): the reply-start checkpoint stands before the
                              // prompt's last one (QFN's held_prefix); -1: one token before the prompt's end
     int32_t root_token = -1; // the turn-start id the shared opening is found by (conv/root.hpp); -1: turn_token
     int64_t root_min = 2048; // a shorter opening is read again (QFN's --prompt-cache-root); 0: no roots
+    bool root_doc = false;   // a request's named cut inside its first user message (Submit::root_doc) is a
+                             // root_at too (docs/research/SHARED-OPENINGS.md section 3); off until measured
+                             // on a card: a named cut is then ignored and root_scan stands
     int64_t retry_ms = grow_wait::kRetryMs, stuck_ms = grow_wait::kStuckMs;   // (tests shorten them)
+    // SAGUARO_HOST_WAIT_ON_SHORTFALL (host_main reads it; off by default): a memory shortfall holds the row and
+    // retries on the hold timer instead of ending one answer after stuck_ms.  Only a `length` end at max_cells,
+    // a cancel, or a failure that is not a memory shortage (a need past max_cells, a copy or prefill failure -
+    // the callers fail those, they never hold) ends it: there is no stuck-clock end behind the switch.
+    bool wait_on_shortfall = false;
+    // The picture encoder's room on a card: the family's cache gives `bytes` way (Model::give_way; the bytes it gave) and
+    // takes them back after card_back().  Unset: only parked chats make room for it.
+    std::function<uint64_t(int dev, uint64_t bytes)> card_lend;
+    std::function<void(int dev)> card_back;
+    std::function<void()> on_ended;   // beside other answers: some have ended, no chat opens or is read (at most once in `ended_every_s`)
+    double ended_every_s = 1;
     std::function<void()> on_quiet;   // the host's own quiet point before the family's (book as used: take_back)
+    std::function<void(int slot, int64_t tokens)> on_done;   // an answer ended, its room is settled (the RAM ledger's line)
+    std::string vision_file;          // the picture encoder's file (the mmproj): part of every picture's cache key
+                                      // (mmproj-reserve-142 step 2; empty: the key is the picture alone)
+    double pic_idle_s = 10;           // the picture encoder's memory goes back after this long without an encode
+    int64_t watchdog_ms = 0, watchdog_io_ms = 0;   // run(): no progress for this long ends the process (watchdog.hpp; 0: off)
+    std::function<void()> on_stall;   // (the tests': in the place of that end)
+    int pic_cache_cap = 64;           // the picture-encoding cache's entries (QFN's Vision cap, serve/qfn_engine.py):
+                                      // host RAM, oldest out; 0: every request encodes again
+    uint64_t pic_cache_bytes = kPicCacheBytes;   // ... and its bytes: the oldest leave past either
 };
 
 // One request (the wire's bgen). `slot` is the request's handle on the wire (batch_token's flags), chosen by
@@ -80,9 +121,20 @@ struct Submit {
     std::vector<int32_t> prompt;
     int64_t max_new = 0;
     sample::Params params;
+    int lp_top = -1;            // the wire's bgen `logprobs=<n>` (host-logprobs-142): -1 the request asked none
+                                // (no blp, no host copy, no host pick forced); 0..sample::kTopLogprobs it asked
+                                // - how many alternatives a token's row reports (0: the token's logprob alone),
+                                // clamped at intake
+    int turbo_drop = 0, turbo_skip = 0;   // the wire's bgen `turbo_drop=<n>` and `turbo_skip=ssd|ram` (1 | 2): model.hpp's SeqView
+    std::vector<std::pair<int32_t, float>> bias;   // the wire's bgen `logit_bias`: token ids and what their logits get (-100: never)
+    std::vector<float> bias_row;                   // ... as Params::logit_bias takes it, written by the loop
     std::vector<int32_t> stop;   // end-of-turn ids: the reply ends after one ("stop")
     int64_t hint = 0;            // the server's conversation id (a display key; never the match)
     int rank = 5;
+    int64_t root_doc = -1;       // the wire's bgen k=v `root_doc`: a named shared-document cut in this
+                                 // prompt - the first root_doc tokens are a document other chats begin
+                                 // with, kept as a root at that position when HostConfig::root_doc is on
+                                 // (conv::root_cut checks it); -1: none named
     uint64_t seq = 0;            // the loop's arrival order (set by submit(): a cancel ends only what came before it)
     std::string pictures;        // the wire's bgeni `file`: the request's IMG1 blob's path (empty: a text
                                  // request).  The host's picture step (host_loop.cpp) encodes it with the
@@ -105,6 +157,10 @@ public:
     virtual void read_progress(int slot, int64_t pos, int64_t total, double ms, int64_t fresh) = 0;   // brp
     virtual void read_done(int slot, int64_t prompt, int64_t reused, double read_ms, double wait_ms) = 0;   // bra
     virtual void token(int slot, int32_t tok) = 0;                                            // batch_token
+    // The written token's logprob row (the wire's blp, before the token's batch_token): the request asked for
+    // logprobs (Submit.lp_top).  The default is the token itself - an Events that does not care about
+    // logprobs loses them, never fails (host-logprobs-142).
+    virtual void token_lp(int slot, int32_t tok, const sample::LogprobRow& /*lp*/) { token(slot, tok); }
     virtual void done(int slot, int64_t produced, const char* finish, double ms, int64_t accepted,
                       int64_t offered) = 0;                                                   // bdone
     virtual void failed(int slot, const std::string& msg) = 0;                                // bre
@@ -183,6 +239,10 @@ private:
         std::atomic<bool> failed{false};      // the tower refused or failed: err says why
         std::atomic<bool> abandoned{false};   // the row ended before the read: the encoder skips it
         std::string err;                      // the tower's words (written before done / failed)
+        int slot = -1;                        // the request's (the log lines')
+        // chosen when the encode starts (pic_place), before the encoder thread has the job
+        bool gpu = false;
+        std::vector<uint64_t> parked;         // the chats parked for its room, by Record::id: one may be dropped meanwhile
     };
     struct Row {
         bool used = false;
@@ -193,7 +253,9 @@ private:
         grow_wait::Hold hold;       // memory is short: the row sits out, the others go on
         int64_t wide_next = 0;      // room for drafts was refused: asked again then
         int64_t reused = 0;
+        bool root_tried = false;    // a shared opening's copy was tried and failed: read as if there were none
         int64_t root_at = -1;       // the prompt's shared opening ends here (-1: none, or the state is past it)
+        int64_t msg_at = -1, point_at = -1;   // ... and its next restore points (StoreConfig::point_every)
         int64_t ckpt_at = -1;       // the read's checkpoint position (-1: none this read)
         int32_t pending = 0;        // the last sampled token, not yet in the state
         int64_t produced = 0;
@@ -220,6 +282,7 @@ private:
         std::vector<model::PictureRows> pic_rows;
         std::vector<std::vector<float>> pic_bufs;
         int lane = -1;              // the step it is in
+        int home = -1;              // keep_lanes: the lane it decodes in
         uint64_t turn = 0;          // its last step: the group takes the chats that waited longest
         Clock::time_point t_submit, t_admit, t_first, t_read;   // t_read: its read's last call, or its start
     };
@@ -248,13 +311,35 @@ private:
     };
 
     void drain();
+    struct Reading {
+        Row* row = nullptr;       // whose call is under way (null: none)
+        int64_t pos = 0, n = 0;
+        model::SeqView view;
+        sample::LogitsWindow logits;
+        model::ReadCtx ctx;
+        bool over = false;        // answered before the call's end (Model::read_part_over)
+    };
+    // a lone call's restore points, copied card by card at the ends of its chunks
+    struct {
+        std::mutex mu;
+        std::map<int, int64_t> last;    // [card] where its last one stands
+        std::list<conv::Point> points;
+        int64_t most = 0;               // (what the RAM takes)
+    } ahead_;
+    bool part_over();             // one of the call's parts is through and not yet answered
+    void parts_ended();
     void admit();
     void read_rows(double& model_ms, bool& worked);
     bool read_one(Row& r);
-    bool read_ended(model::Status st);   // the call that stood in reading_ is over: its row goes on
+    bool read_ready(Row& r, bool& worked);   // its next chunk stands in reading_
+    bool read_group(bool& worked);           // several rows' chunks in one call (Model::reads_together)
+    void reads_begin();
+    void reads_ended(model::Status st);      // the call over reading_ is over: its rows go on
+    bool read_ended(Reading& c, model::Status st, bool ended);
     bool reads_beside() const { return cfg_.decode_share > 0 && m_.reads_beside(); }
     bool open(Row& r);            // its conversation back, or a new one; false: it waits
-    /// Memory for `r` is short (or it is paused): it holds, or - nothing can help any more - one answer ends.
+    /// Memory for `r` is short (or it is paused): it holds, or - nothing can help any more and
+    /// wait_on_shortfall is off - one answer ends.
     void hold(Row& r, const std::string& what);
     bool resume(Row& r);          // a held row's conversation on the cards again; false: it holds on
     void pause_newest();          // every running row holds: the newest gives its card memory to the others
@@ -263,8 +348,10 @@ private:
     bool open_with_root(Row& r);   // at position 0: a kept root copied in; true: another row reads it now, wait
     bool decoding() const;
     int64_t read_chunk() const;
+    bool lone_read(const Row& r) const;   // r's read is all there is to do
     /// Fills the free lanes: each takes the free decoding chats that waited longest, an even share of all of them.
     bool start_groups();
+    bool start_homes();
     void begin_group(int lane, std::vector<Row*> rows);
     void finish_group(int lane);
     bool decode_turn();   // fills the lanes and finishes the oldest step, with those of any other that has landed
@@ -273,24 +360,48 @@ private:
     int effective_rank(const Pending& p, Clock::time_point now) const;
     void find_state(Row& r);
     void keep_checkpoint(Row& r);
-    bool emit(Row& r, int32_t tok);   // true when the reply ended at this token
+    bool emit(Row& r, int32_t tok, const sample::LogprobRow* lp = nullptr);   // true when the reply ended at this token
     /// Every row's tokens: on the card where it can, else that row's logits are copied and picked here.  False: a copy failed.
     bool pick_rows(std::span<sample::PickRow> rows);
     bool pick_on_host(const sample::PickRow& r, int32_t* out);
+    /// A written token's logprob row (host-logprobs-142): the cell's logits on the host, the penalties over
+    /// `hist` (the cell's window row, null without penalties).  False: the copy failed (the device is gone -
+    /// the caller fails the row, as on a pick failure; a request that asked is never answered without them).
+    bool lp_row_for(const Row& r, const float* logits, const int32_t* hist, int32_t tok, sample::LogprobRow& out);
     bool device_lost();   // after a failed model call: does the head's device still answer a copy?
     void end_lost(const std::string& msg);
+    double idle_due() const;   // the seconds to the next chat's rest (HostConfig::idle_give_s; < 0: none)
+    double rest_after(const conv::Record& rec) const;   // the seconds until this idle chat is due for it
+    bool rest_idle();     // the chats due go to RAM; true: one did
     double save_due();    // the turn saves that are due begin (the session dir); the seconds to the next one (< 0: none)
     // The picture step (host-pictures-141 step 1): one encode at a time on its own thread, so a text
     // answer keeps running beside an encode.  `encode_loop` is that thread; `pic_start` books an admitted
     // picture request's encode; a read whose encode has not landed is skipped, never blocked on, and
     // `pics_ready` ends the loop's wait.
     void encode_loop();
-    void pic_start(Row& r);
+    // One encode through the picture cache (mmproj-reserve-142 step 2): the blob's pictures already kept are
+    // reused, only the rest go to the tower (in one filtered blob), and the merged answer is written to
+    // job->out for pic_build.  False + err: the blob or the tower's answer would not read.  The cache is
+    // this thread's alone (encode_loop is the only caller); the HostLoop destructor frees it (unload).
+    bool encode_cached(const std::shared_ptr<PicJob>& job, std::string& err);
+    bool run_tower(const PicJob& job, const std::string& blob, const std::string& out, std::string& err);
+    void pic_start(Row& r);   // the row's encode is asked for
+    bool pic_turn();          // the encodes, one at a time: a landed one's room back, the next one placed and started
     int64_t first_picture(const Row& r, int64_t pos) const;
     void note_pictures(Row& r, int64_t end);
     bool pic_build(Row& r, int64_t total, std::string& err);
+    bool tower_room();    // once a second: the encoder's room is kept free while it is on a card (QFN's VRAM floor with
+                          // VLEND), and goes back after its idle time; true: it went back
     bool pics_ready() const;
+    /// A row whose encode has not landed yet: it is not running (no card work of its own, no memory
+    /// to give) - the give-way's `runs` count (hold()) does not count it, so a waiting encode cannot
+    /// hold up the stuck clock or the pause of a held row.
+    bool pic_waiting(const Row& r) const { return r.pic && !r.pic_built && !r.pic->done.load(); }
     void pic_drop(Row& r);   // the row's encode's answer file gone (finish / fail / a cancel)
+    // (gl-pictures-141 step 5) R1's order for a picture request's encode, from the facts at the moment it starts
+    // (host_loop.cpp): the free VRAM now; else the K/V park, then the encode; else the CPU.
+    void pic_place(Row& r);
+    void restore_pics(const PicJob& job);
 
     model::Model& m_;
     model::ModelSpec spec_;
@@ -300,6 +411,9 @@ private:
     Events& ev_;
     model::spec::ModelDrafter* drafter_ = nullptr;
     model::vision::Tower* tower_ = nullptr;   // the family's picture encoder (nullptr: no pictures)
+    int tower_lent_ = -1;                     // the card whose cache gave way for it
+    bool tower_busy_ = false;   // it is on a card, or on its way there
+    Clock::time_point tower_seen_{};
     sample::Sampler sampler_;
     DraftWidth widths_{1, 1};
     int vocab_ = 0, max_width_ = 1;
@@ -309,13 +423,9 @@ private:
     std::vector<Row*> read_order_;   // read_rows' scratch
     double read_rate_ = 0;        // prompt tokens a ms, measured (0: not yet)
     double decode_due_ms_ = 0;    // decode time owed since the last read beside it
-    struct Reading {
-        Row* row = nullptr;       // whose call is under way (null: none)
-        int64_t pos = 0, n = 0;
-        model::SeqView view;
-        sample::LogitsWindow logits;
-        model::ReadCtx ctx;
-    } reading_;
+    std::vector<Reading> reading_;   // the read call under way, its rows (empty: none)
+    std::vector<model::Model::ReadPart> parts_;
+    bool reads(const Row* r) const { return std::any_of(reading_.begin(), reading_.end(), [&](const Reading& c) { return c.row == r && !c.over; }); }
     grow_wait::StuckClock stuck_;
     // the logits window (ARCH 3.1: the runtime's, planned for the largest step) and its host copy
     // the last cell is the prompt read's: steps may be under way while a read ends
@@ -328,7 +438,15 @@ private:
     Clock::time_point last_done_{};
     std::vector<float> window_host_;   // one row at a time, sized by the first that needs it
     std::vector<int32_t> hist_;   // penalty_rows' scratch
+    std::vector<float> lp_host_;   // one cell's logits at a time, for the logprob rows (host-logprobs-142)
+    std::vector<sample::LogprobRow> lp_rows_;   // the step's rows' logprob rows, by emitted cell (same)
 
+    // the picture cache (mmproj-reserve-142 step 2): one entry per picture, oldest first, in host RAM
+    // (the encode thread's alone; freed when the loop is destroyed).  A hit is the newest use: it moves to the back.
+    std::deque<std::pair<std::string, Sve1Record>> pic_cache_;
+    uint64_t pic_cache_held_ = 0;   // its rows' bytes
+    std::deque<std::shared_ptr<PicJob>> pic_queue_;   // the encodes asked for, in order (this thread's)
+    std::shared_ptr<PicJob> pic_running_;             // ... and the one the encoder thread has
     // the picture step's encoder thread (started at the first picture request, joined at the loop's end)
     std::thread enc_th_;
     std::mutex enc_mu_;
@@ -337,9 +455,30 @@ private:
     bool enc_quit_ = false;
     uint64_t enc_n_ = 0;          // the answer files' counter (the unique names)
 
+    // the watchdog's view of the loop: finished work, whether some is under way, where the loop is
+    std::atomic<uint64_t> beats_{0};
+    std::atomic<bool> busy_{false};
+    std::atomic<int64_t> allow_until_ms_{0};
+    std::atomic<const char*> at_{"the loop"};
+    std::thread::native_handle_type thread_{};   // the loop's own (run())
+    [[noreturn]] void stalled();
+    std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, or the cancel of the chat being read; prefill pieces see it
     mutable std::mutex mu_;
+    bool lone_call_ = false;          // (with mu_) a read of up to lone_chunk is under way
+    std::atomic<bool> yield_{false};  // a request came while a read was under way (ReadCtx::yield)
+    std::atomic<bool> news_{false};   // in_submit_ holds a request
+    std::vector<int> read_slots_;     // the slots whose read is under way
+    // A read that began while nothing else read or decoded goes on alone: only a prompt with under half its length left goes
+    // before it (#656, serve/qfn_engine.py's _shorter_waiting), others wait for its end.  Its request (0: none).
+    uint64_t lone_seq_ = 0;
+    bool ended_ = false;   // an answer ended since on_ended
+    Clock::time_point t_ended_{};
+    int64_t starved_part_ = 0;   // > 0: starved rows go before others, for this much each (read_rows)
+    bool starved(const Row& r, Clock::time_point now) const { return std::chrono::duration<double>(now - r.t_read).count() >= cfg_.read_starve_s; }
+    static bool goes_before(size_t left, size_t lone) { return left * 2 <= lone; }
     std::condition_variable cv_;
     std::vector<Submit> in_submit_;
+    bool taking_ = false;       // drain() has taken requests that are not in queue_ yet (idle() asks from other threads)
     struct Move {
         int64_t id = 0;
         std::vector<int32_t> tokens;   // out

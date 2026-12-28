@@ -9,8 +9,18 @@
 
 #include <cstdio>
 int main() {
-    std::printf("host_ram_test: skipped (the cgroup reader is Linux-only)\n");
-    return 0;
+    using namespace maya::platform;
+    RamProbePaths nothing;
+    nothing.meminfo = "/nonexistent/meminfo";
+    const HostRamFigure u = host_ram_to_size_from(nothing);
+    bool ok = !u.known && u.bytes == kUnknownHostRam;
+#if defined(__APPLE__)
+    const HostRamFigure m = host_ram_to_size_from();
+    ok = ok && m.known && m.bytes > 0 && m.bytes < saguaro::mem::mac_phys_bytes();
+    std::printf("macOS can give %.2f GiB of %.0f\n", m.bytes / 1073741824.0, saguaro::mem::mac_phys_bytes() / 1073741824.0);
+#endif
+    std::printf("host_ram_test: %s (the cgroup reader is Linux-only)\n", ok ? "passed" : "FAILED");
+    return ok ? 0 : 1;
 }
 
 #else
@@ -204,6 +214,9 @@ int main() {
         check(!host_ram_available_bytes(p), "no MemAvailable: unknown, whatever the cgroup says");
         fs::remove(f.dir / "meminfo");
         check(!host_ram_available_bytes(p), "no meminfo: unknown");
+        check(!host_ram_to_size_from(p).known && host_ram_to_size_from(p).bytes == kUnknownHostRam, "unknown: the careful size");
+        f.meminfo(120 * GiB, 80 * GiB);
+        check(host_ram_to_size_from(p).known && host_ram_to_size_from(p).bytes == 49 * GiB, "known: the figure itself");
     }
 
     std::printf("host_ram_test: %d checks passed\n", checks);

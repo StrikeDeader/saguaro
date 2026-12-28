@@ -206,8 +206,8 @@ class ParityVerdict(unittest.TestCase):
 # ------------------------------------------------------------------------------------------------ needle / kl / g4
 class Needle(unittest.TestCase):
     def test_parse_and_verdict(self):
-        rows = NC.needle_parse("NEEDLE 250000 PASS - vault code recalled\nNEEDLE 1000000 MISS - truncated\n")
-        self.assertEqual(rows, [(250000, True, "vault code recalled"), (1000000, False, "truncated")])
+        rows = NC.needle_parse("NEEDLE 250000 PASS - reference number recalled\nNEEDLE 1000000 MISS - truncated\n")
+        self.assertEqual(rows, [(250000, True, "reference number recalled"), (1000000, False, "truncated")])
         ok, _ = NC.needle_verdict(rows)
         self.assertFalse(ok)
         ok, detail = NC.needle_verdict([(250000, True, "ok"), (1000000, True, "ok")])

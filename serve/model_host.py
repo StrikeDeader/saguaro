@@ -10,7 +10,9 @@ bstop and drains to its bdone before the slot's queue is used again (QE's "STOP 
 
 A config selects it with "engine": "model-host" (or an exe named saguaro-model*); "family", "pack", "devices",
 "numa", "p2p", "layout", "parallel", "max_context", "draft", "chunk", "session_dir", "resident", "keep", "save_delay",
-"kv_window", "prompt_cache_root", "decode_share", "session_keep_free_gb", "mtp_pack" become the host's flags. "copies": several engines
+"kv_window", "prompt_cache_root", "decode_share", "session_keep_free_gb", "mtp_pack" become the host's flags.
+"root_doc" (off by default): a request's named shared-document cut - sampling's `_root_doc`, sent as the
+bgen k=v `root_doc` - is kept as a shared opening (docs/research/SHARED-OPENINGS.md). "copies": several engines
 (serve/host_copies.py; "copies_move" there: off, and not to be turned on yet).
 "tokenizer": "bytes" serves a pack without a tokenizer (the test packs): ByteIdTokenizer below.
 "tokenizer": "gguf" builds it from the pack itself (tokenizer.ggml.* + tokenizer.chat_template): gguf_tokenizer_dir
@@ -25,23 +27,23 @@ import itertools
 import os
 import queue
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
-from serve import logit_bias as bias_api
-from serve.engine_client import EngineClient, EngineGone, _read_frame
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+from config_values import is_model_host, seen_devices, set_flag  # noqa: E402
+from serve import logit_bias as bias_api  # noqa: E402
+from serve import turbo_live  # noqa: E402
+from serve.engine_client import EngineClient, EngineGone, _read_frame  # noqa: E402
+from serve.logprobs import LpToken, logprobs_asked, parse_lp  # noqa: E402
 
-__all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host", "gguf_tokenizer_dir"]
+__all__ = ["ModelHostEngine", "ByteIdTokenizer", "host_args", "is_model_host", "seen_devices", "gguf_tokenizer_dir"]
 
 MAX_SLOTS = 256
 MEMORY_END = ("(The answer was stopped here: no memory for its context to grow for 120 s, and nothing left that could "
               "give some. The conversation is kept - ask it to continue.)")
-
-
-def is_model_host(cfg: dict) -> bool:
-    exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
-    return cfg.get("engine") == "model-host" or exe.startswith("saguaro-model")
 
 
 def host_args(cfg: dict) -> list[str]:
@@ -53,7 +55,9 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--mtp", str(cfg["mtp_pack"])]
     if cfg.get("mmproj"):              # the vision tower's mmproj (absent: the family serves no pictures)
         args += ["--mmproj", str(cfg["mmproj"])]
-    devs = cfg.get("devices")
+    if cfg.get("vision_exe"):          # the vision program's path (gl-pictures-141: Glimmer's tower drives it;
+        args += ["--vision-exe", str(cfg["vision_exe"])]   # absent: a family whose tower is in the host)
+    devs = seen_devices(cfg)
     if devs is not None:
         args += ["--devices", ",".join(str(d) for d in (devs if isinstance(devs, list) else [devs]))]
     numa = cfg.get("numa")             # the cards' NUMA nodes, one per device (absent: the host's probe)
@@ -66,21 +70,31 @@ def host_args(cfg: dict) -> list[str]:
         args += ["--layout", str(cfg["layout"])]
     for key, flag in (("parallel", "--parallel"), ("max_context", "--max-context"), ("draft", "--draft"),
                       ("chunk", "--chunk"), ("cells", "--cells"), ("session_dir", "--session-dir"),
-                      ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay"),
+                      ("resident", "--resident"), ("keep", "--keep"), ("save_delay", "--save-delay"), ("idle_give_s", "--idle-give"),
                       ("kv_window", "--kv-window"), ("prompt_cache_root", "--prompt-cache-root"),
                       ("decode_share", "--decode-share"), ("session_keep_free_gb", "--session-keep-free-gb"),
-                      ("pick", "--pick")):
+                      ("session_gib", "--session-gib"), ("session_old", "--session-old"), ("session_old_days", "--session-old-days"),
+                      ("save_min_tokens", "--save-min-tokens"), ("write_budget_gib", "--write-budget-gib"), ("session_append", "--session-append"),
+                      ("pick", "--pick"), ("kv", "--kv")):
         if cfg.get(key) is not None:
             args += [flag, str(cfg[key])]
     if int(cfg.get("copy_count") or 1) > 1:   # (one of several engines of this model here: serve/host_copies.py)
         args += ["--copies", str(int(cfg["copy_count"]))]
     if cfg.get("draft_fixed"):         # every step verifies all drafts (absent: the width follows acceptance and cost)
         args.append("--draft-fixed")
+    if cfg.get("save_quiet"):
+        args.append("--save-quiet")
+    if cfg.get("exit_save") is False:
+        args.append("--no-exit-save")
+    if cfg.get("root_doc"):            # a request's named shared-document cut is a root (absent: off)
+        args.append("--root-doc")
     return args
 
 
 NEW_FLAGS = {"--root-token": 1, "--prompt-cache-root": 1, "--decode-share": 1, "--session-keep-free-gb": 1, "--pick": 1,
-             "--draft-fixed": 0}       # (flags since 1.4.1 -> how many values)
+             "--kv": 1, "--idle-give": 1, "--session-gib": 1, "--session-old": 1, "--session-old-days": 1,
+             "--save-min-tokens": 1, "--write-budget-gib": 1, "--session-append": 1, "--save-quiet": 0, "--no-exit-save": 0,
+             "--draft-fixed": 0, "--root-doc": 0, "--vision-exe": 1}   # (flags since 1.4.1 -> how many values)
 
 
 def known_args(args: list[str], env=None) -> list[str]:
@@ -201,6 +215,11 @@ class ByteIdTokenizer:
 def _sampling_kv(sampling: dict, stop_ids) -> dict:
     """The request's sampling as the bgen's kv (QE's sampling_keys names); no temperature = greedy."""
     kv = {}
+    n_top = logprobs_asked(sampling)
+    if n_top is not None:
+        # (host-logprobs-142: the request asks - the host writes each token's logprob row (blp) before its
+        #  batch_token; 0..20 as logprobs_of validated, the host clamps to what it reports)
+        kv["logprobs"] = n_top
     t = sampling.get("temperature")
     if isinstance(t, (int, float)) and float(t) > 0.0:
         kv["temperature"] = float(t)
@@ -258,22 +277,27 @@ class ModelHostEngine:
     QUIT_S = 15.0          # the stop's grace for quit, then for SIGTERM (QFN's close: SAGUARO_SHUTDOWN_S, 15 s)
 
     def __init__(self, cfg: dict, stop_ids=(), log_path=None, env=None, died=RuntimeError, overflow=ValueError,
-                 turn_token=None, root_token=None, tls=None, started=None):
+                 turn_token=None, root_token=None, tls=None, started=None, nice=0):
         """`died` / `overflow`: the server's EngineDied / ContextOverflow (serve/server.py passes its own; the request
         path catches them by name, as QFN's driver's deaths are re-cast there - _as_death).  `turn_token`: the
         tokenizer's turn-start id (<|im_start|>): the host keeps a read's reply-start checkpoint before the prompt's
         last one (QFN's held_prefix).  `root_token`: the turn-start id a prompt's shared opening is found by, for a
         family whose template has no <|im_start|>.  `tls`: the per-request state (last, reused, ...) of the engine
         this one is a copy in (serve/host_copies.py).  `started(self)`: called at each start, once the process is
-        there and before its load."""
+        there and before its load.  `nice`: Linux, the host's own nice value."""
         self.args = host_args(cfg)
+        self.nice = nice
         if isinstance(turn_token, int) and turn_token >= 0:
             self.args += ["--turn-token", str(turn_token)]
         if isinstance(root_token, int) and root_token >= 0:
             self.args += ["--root-token", str(root_token)]
         self.args = known_args(self.args, env)
         self.stop_ids = [int(s) for s in stop_ids]
+        self.picture_limits = dict(cfg.get("picture_limits") or {})   # (a family whose pictures the server resizes to a limit)
         self.log_path, self.env = log_path, env
+        # (what the server's card check asks before a start: what this command line keeps on each card)
+        self.spawn = (self.args[0], self.args[1:], None, log_path, env)
+        self.plan_question = [*self.args, "--plan", "--json"]
         self.Died, self.Overflow = died, overflow
         self._tls = tls if tls is not None else threading.local()
         self._sent, self._sent_lock, self._sent_ids = {}, threading.Lock(), itertools.count(1)
@@ -285,7 +309,8 @@ class ModelHostEngine:
         log = open(self.log_path, "ab") if self.log_path else subprocess.DEVNULL
         try:
             self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-                                         env=self.env, bufsize=0)
+                                         env=self.env, bufsize=0,
+                                         **({"preexec_fn": lambda: os.nice(self.nice) and None} if self.nice else {}))
         finally:
             if log is not subprocess.DEVNULL:
                 log.close()                            # (the child holds its own copy)
@@ -338,6 +363,10 @@ class ModelHostEngine:
 
     def exit_code(self):
         return self.proc.poll() if self.proc is not None else None
+
+    def set_context(self, n: int):
+        """The next start's context (restart() runs it): the dashboard's Context size."""
+        self.args = set_flag(self.args, "--max-context", int(n))
 
     def restart(self):
         """The Service's restart of a dead host (ensure_engine): the same command line, a fresh stream."""
@@ -494,9 +523,17 @@ class ModelHostEngine:
         ik = (sampling or {}).get("strata_img_keys")
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k for k in ik):
             fields["sampling"]["img_keys"] = ",".join(ik)
-        if sampling and bias_api.engine_key(sampling.get("logit_bias")):
-            # (the host's sampler takes no bias yet: a ban the client asked for is refused, never dropped - ERR-2)
-            raise ValueError("logit_bias is not supported by the model host yet")
+        rd = (sampling or {}).get("_root_doc")   # (shared-openings-gl-142: the named document cut, if the
+        if isinstance(rd, int) and not isinstance(rd, bool) and rd >= 0:   #  server's resolver named one)
+            fields["sampling"]["root_doc"] = rd
+        for kv in turbo_live.turbo_keys(sampling or {}).split():   # turbo_drop=<n>, turbo_skip=ssd|ram
+            k, _, v = kv.partition("=")
+            fields["sampling"][k] = int(v) if v.isdigit() else v
+        bias = bias_api.engine_key(sampling.get("logit_bias")) if sampling else ""
+        if bias:
+            if self.info.get("logit_bias") != 1:   # (an older host: refused, never dropped - ERR-2)
+                raise ValueError("logit_bias is not supported by this model host: update it (./saguaro.sh --update)")
+            fields["sampling"]["logit_bias"] = bias.partition("=")[2]
         if not self.alive():
             raise self._gone()
         with self._intake:
@@ -528,6 +565,10 @@ class ModelHostEngine:
         done, err, stopped, produced = False, None, False, 0
         t0 = time.time()
         stats = {"prompt": len(ids), "prompt_tokens": len(ids), "mode": placed.get("mode")}
+        # host-logprobs-142: what the request asks for (None: it does not ask - no logprobs key goes, no blp is
+        # expected) and the blp just read, the next batch_token's logprob row
+        n_top = logprobs_asked(sampling)
+        lp_wait = None
 
         def book(f):
             self.last = dict(stats, generated=int(f.get("produced") or produced), finish=f.get("finish"),
@@ -553,11 +594,26 @@ class ModelHostEngine:
                 if item is None:
                     raise self._gone()
                 name, f = item
-                if name == "batch_token":
+                if name == "blp":
+                    lp_wait = f.get("lp")   # (the next token's logprob row: the blp precedes its batch_token)
+                elif name == "batch_token":
                     for t in f.get("tokens") or ():
                         produced += 1
-                        if not stopped:
+                        if stopped:
+                            continue
+                        if n_top is None:
                             yield int(t)
+                            continue
+                        # (host-logprobs-142: an answer that asked comes with every token's entry - the line
+                        #  before this token and of this token; anything else is a stream out of step, and the
+                        #  request is refused with a clear sentence, never answered with a missing entry)
+                        tk = LpToken(int(t))
+                        got = parse_lp(lp_wait.split()) if isinstance(lp_wait, str) else None
+                        if got is None or got[0] != int(t):
+                            raise ValueError("the model host did not write the logprobs of a token it wrote")
+                        tk.lp = (got[1], got[2])
+                        lp_wait = None
+                        yield tk
                 elif name == "brp":                    # the read's progress: the page, the Monitor, the log line
                     new, ms = int(f.get("new_read") or 0), float(f.get("read_ms") or 0.0)
                     rate = new / (ms / 1000.0) if new and ms > 0 else None

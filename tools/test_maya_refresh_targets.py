@@ -27,14 +27,18 @@ class RefreshTargetsTests(unittest.TestCase):
                                          "llama": str(root / "llama"), "targets": ["maya", "maya-ds4"]}))
             built = []
 
+            program = {"maya": "saguaro-glm", "maya-ds4": "saguaro-ds4", "saguaro-ling": "saguaro-ling"}
+
             def fake_steps(conf, build_cmd, env, bat, nvcc=None):
-                built.append(build_cmd[build_cmd.index("--target") + 1])
+                target = build_cmd[build_cmd.index("--target") + 1]
+                built.append(target)
+                (build / program[target]).write_text("engine")     # the per-target verdict needs the binary present
                 return None
 
-            glm = {"exe": str(build / "maya"), "gpu": [0]}
-            ds4 = {"exe": str(build / "maya-ds4"), "gpu": [0]}
+            glm = {"exe": str(build / "saguaro-glm"), "gpu": [0]}
+            ds4 = {"exe": str(build / "saguaro-ds4"), "gpu": [0]}
             source = ["new"]
-            with patch.object(maya, "EXE", build / "maya"), patch.object(maya, "DS4_EXE", build / "maya-ds4"), \
+            with patch.object(maya, "EXE", build / "saguaro-glm"), patch.object(maya, "DS4_EXE", build / "saguaro-ds4"), \
                     patch.object(maya, "MM3_EXE", build / "maya-mm3"), patch.object(maya, "BUILD", build), \
                     patch.object(maya, "STAMP", stamp), patch.object(maya, "say"), patch.object(maya, "ok"), \
                     patch.object(maya.S, "source_hash", side_effect=lambda *_: source[0]), \
@@ -91,13 +95,14 @@ class FailedUpdateBuildTests(unittest.TestCase):
             stamp = build / "MAYA-BUILD.json"
             stamp.write_text(json.dumps({"src": "old", "archs": ["70"], "nvcc": str(Path(d) / "gone" / "nvcc"),
                                          "gpu_ids": [0], "llama": str(Path(d) / "llama"), "targets": ["maya"]}))
-            with patch.object(maya, "EXE", build / "maya"), patch.object(maya, "DS4_EXE", build / "maya-ds4"), \
+            with patch.object(maya, "EXE", build / "saguaro-glm"), patch.object(maya, "DS4_EXE", build / "saguaro-ds4"), \
                     patch.object(maya, "MM3_EXE", build / "maya-mm3"), patch.object(maya, "STAMP", stamp), \
-                    patch.object(maya, "say"), patch.object(maya.S, "source_hash", return_value="new"), \
+                    patch.object(maya, "BUILD", build), patch.object(maya, "say"), \
+                    patch.object(maya.S, "source_hash", return_value="new"), \
                     patch.object(maya, "compile_engine", side_effect=AssertionError("nothing to compile with")), \
                     patch.object(maya, "fail", side_effect=SystemExit(1)) as stop:
                 with self.assertRaises(SystemExit):
-                    maya.refresh_engine({"exe": str(build / "maya"), "gpu": [0]})
+                    maya.refresh_engine({"exe": str(build / "saguaro-glm"), "gpu": [0]})
             self.assertIn("not started", stop.call_args.args[0])
             self.assertIn("--setup --rebuild", stop.call_args.args[1])
 

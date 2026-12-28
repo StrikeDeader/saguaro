@@ -76,7 +76,8 @@ struct Pack {
     Geo g;
     Engram eg;
 
-    bool load(const std::string& pack_dir, std::string& err) {
+    // the pack's text files alone (hy4.txt, tensors.txt), nothing mapped
+    bool read(const std::string& pack_dir, std::string& err) {
         dir = pack_dir;
         std::ifstream gf(dir + "/hy4.txt");
         if (!gf) {
@@ -119,6 +120,11 @@ struct Pack {
                 t[x.name] = std::move(x);
             }
         }
+        return true;
+    }
+
+    bool load(const std::string& pack_dir, std::string& err) {
+        if (!read(pack_dir, err)) return false;
         map.assign(files.size(), nullptr);
         map_bytes.assign(files.size(), 0);
         for (size_t i = 0; i < files.size(); ++i) {
@@ -189,17 +195,32 @@ struct Pack {
         return true;
     }
 
-    bool engram(std::string& err) {
-        std::ifstream f(dir + "/engram.bin", std::ios::binary);
-        if (!f) return true;   // (no Engram layers)
+    static std::string engram_path(const std::string& d) { return d + "/engram.bin"; }
+    // the Engram's sizes, from the open file's start
+    bool engram_sizes(std::ifstream& f, std::string& err) {
         char magic[4];
         int32_t h[7];
         if (!f.read(magic, 4) || std::memcmp(magic, "HYE1", 4) != 0 || !f.read((char*) h, sizeof h)) {
-            err = dir + "/engram.bin: not an Engram hash (HYE1)";
+            err = engram_path(dir) + ": not an Engram hash (HYE1)";
             return false;
         }
         eg.vocab = h[0], eg.modules = h[1], eg.ngram = h[2], eg.heads = h[3], eg.head_dim = h[4], eg.pad = h[5];
         eg.rows = h[6];
+        return true;
+    }
+    bool engram_runs(std::string& err) const {
+        const int cols = eg.cols();
+        if (eg.ngram < 2 || eg.ngram > 8 || cols < 1 || cols > 64 || eg.head_dim % 32) {
+            err = engram_path(dir) + ": an Engram geometry saguaro-hy4 does not run";
+            return false;
+        }
+        return true;
+    }
+
+    bool engram(std::string& err) {
+        std::ifstream f(engram_path(dir), std::ios::binary);
+        if (!f) return true;   // (no Engram layers)
+        if (!engram_sizes(f, err)) return false;
         const int cols = eg.cols();
         eg.token_map.resize((size_t) eg.vocab);
         eg.layers.resize((size_t) eg.modules);
@@ -214,11 +235,7 @@ struct Pack {
             err = dir + "/engram.bin: cut short";
             return false;
         }
-        if (eg.ngram < 2 || eg.ngram > 8 || cols < 1 || cols > 64 || eg.head_dim % 32) {
-            err = dir + "/engram.bin: an Engram geometry saguaro-hy4 does not run";
-            return false;
-        }
-        return true;
+        return engram_runs(err);
     }
 
     bool has(const std::string& k) const { return kv.count(k) != 0; }

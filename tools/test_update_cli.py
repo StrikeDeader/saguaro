@@ -15,6 +15,8 @@ compile: cmake is replaced.
 from __future__ import annotations
 
 import hashlib
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -217,6 +219,40 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         self.assertEqual(built, ["maya"])                                          # (only the differing
         self.assertEqual(inst.exe["glm"].read_text(), "engine-maya-after")         #  record's engine ...)
         self.assertEqual(inst.exe["ds4"].read_text(), "engine-ds4-before")         #  (... is rebuilt)
+
+    def test_a_qwen_config_s_two_programs_are_updated_and_go_back_together(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as t:
+                inst = FakeInstall(Path(t) / "prod", models=())
+                host, qfn = inst.build / f"saguaro-model{inst.ext}", inst.build / "qfn" / f"saguaro-qfn{inst.ext}"
+                qfn.parent.mkdir()
+                host.write_text("host-before")
+                qfn.write_text("qfn-before")
+                (inst.root / "saguaro-q.json").write_text(json.dumps(
+                    {"exe": str(qfn), "family": "qfn", "gpu": [0], "model_name": "Q", "args": []}))
+                inst.write_stamp({"src": "old", "archs": ["75"], "nvcc": str(inst.nvcc), "gpu_ids": [0],
+                                  "llama": str(inst.root / "llama"), "targets": ["saguaro-model", "saguaro-qfn"]})
+                for x in ("saguaro-qfn", "saguaro-model"):
+                    (inst.build / f"{x}.stamp").write_text("{}")
+
+                def steps(conf, build_cmd, env, bat, nvcc=None, clean=None):
+                    self.assertIn("-DSAGUARO_QFN_HOST=ON", conf)
+                    host.write_text("host-after")                # (a failed build can leave one new program)
+                    if fail:
+                        return "compiling"
+                    qfn.parent.mkdir(exist_ok=True)
+                    qfn.write_text("qfn-after")
+                    return None
+
+                with contextlib.ExitStack() as st:
+                    for p in (*inst.patches([]), patch.object(SG, "MODEL_HOST_EXE", host), patch.object(SG, "cmake_steps", steps),
+                              patch.object(SG, "plan_verdict", return_value=(None, "a fake engine")),
+                              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+                        st.enter_context(p)
+                    rc = SG.do_update(inst.args())
+                end = "before" if fail else "after"
+                self.assertEqual((rc, host.read_text(), qfn.read_text()), (int(fail), f"host-{end}", f"qfn-{end}"))
+                self.assertEqual((inst.build / "saguaro-model.stamp").read_text() == "{}", fail)
 
     def test_a_failed_build_keeps_the_previous_engine(self):
         inst = FakeInstall(self.tmp / "prod")
@@ -1370,6 +1406,65 @@ class VisionRefresh(unittest.TestCase):
                                 vmeta={"src": "new", "archs": ["gfx906", "gfx1030"]})
         self.assertEqual(captured, [])
 
+    def test_a_stale_reader_without_its_llama_source_is_not_silent(self):
+        # step 3: a stale reader whose llama.cpp source is gone cannot be built - refresh_vision says so (False),
+        # so --update names the config instead of leaving the next start to build it
+        import contextlib
+        fakeS = SimpleNamespace(source_hash=lambda *_: "new")
+        with contextlib.ExitStack() as stack:
+            for p in (patch.object(SG, "ROOT", self.tmp), patch.object(SG, "BUILD", self.build),
+                      patch.object(SG, "STAMP", self.build / "MAYA-BUILD.json"),
+                      patch.object(SG, "VBUILD", self.tmp / "build-vision"),
+                      patch.object(SG, "VSTAMP", self.tmp / "build-vision" / "MAYA-BUILD.json"),
+                      patch.object(SG, "QFN_VBUILD", self.tmp / "build-vision-qfn"),
+                      patch.object(SG, "QFN_VSTAMP", self.tmp / "build-vision-qfn" / "MAYA-BUILD.json"),
+                      patch.object(SG, "S", fakeS), patch.object(SG, "say"), patch.object(SG, "warn")):
+                stack.enter_context(p)
+            compile_vision = stack.enter_context(patch.object(SG, "compile_vision"))
+            self.build.joinpath("MAYA-BUILD.json").write_text(json.dumps(
+                {"backend": "cuda", "nvcc": "/usr/local/cuda/bin/nvcc", "archs": ["75"],
+                 "llama": str(self.tmp / "missing-llama")}), encoding="utf-8")
+            self.assertFalse(SG.refresh_vision({"exe": str(self.build / "saguaro-glm"), "backend": "cuda",
+                                                "vision": {"exe": str(self.vexe)}}))
+            compile_vision.assert_not_called()
+        # a reader that was never built here is still left alone (the setup builds those)
+        self.vexe.unlink()
+        self.assertTrue(SG.refresh_vision({"exe": str(self.build / "saguaro-glm"), "backend": "cuda",
+                                           "vision": {"exe": str(self.vexe)}}))
+
+    def test_a_glimmer_vision_exe_whose_stamp_is_stale_is_compiled_again(self):
+        """(gl-pictures-141: a Glimmer config names its reader as top-level "vision_exe" + "mmproj", not a
+        "vision" dict - --update's refresh_vision used to see no reader there at all, so a source or arch
+        change left vision-glimmer stale for ever.  The stale stamp is compiled again, with the HIP roots
+        a HIP build asks for.)"""
+        import contextlib
+        from types import SimpleNamespace as NS
+        vexe = self.tmp / "build-vision-glimmer" / "bin" / "vision-glimmer"
+        vexe.parent.mkdir(parents=True)
+        vexe.write_text("reader-before")
+        vstamp = self.tmp / "build-vision-glimmer" / "MAYA-BUILD.json"
+        vstamp.write_text(json.dumps({"src": "old", "archs": ["gfx906"], "backend": "hip"}),
+                          encoding="utf-8")
+        captured = []
+        with contextlib.ExitStack() as stack:
+            for p in (patch.object(SG, "ROOT", self.tmp), patch.object(SG, "BUILD", self.build),
+                      patch.object(SG, "STAMP", self.build / "MAYA-BUILD.json"),
+                      patch.object(SG, "GLIMMER_VBUILD", self.tmp / "build-vision-glimmer"),
+                      patch.object(SG, "GLIMMER_VSTAMP", vstamp),
+                      patch.object(SG, "S", NS(source_hash=lambda *_: "new")),
+                      patch.object(SG, "compile_vision_glimmer",
+                                   side_effect=lambda pc, meta_, llama, src: captured.append(pc) or True),
+                      patch.object(SG, "say"), patch.object(SG, "warn")):
+                stack.enter_context(p)
+            self.build.joinpath("MAYA-BUILD.json").write_text(json.dumps(
+                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx1030"],
+                 "llama": str(self.tmp / "llama")}), encoding="utf-8")
+            self.assertTrue(SG.refresh_vision(
+                {"exe": str(self.build / "saguaro-model"), "backend": "hip",
+                 "mmproj": str(self.tmp / "mm.gguf"), "vision_exe": str(vexe)}))
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["rocm"], str(self.tmp / "rocm"))
+
 
 class VisionReaderFolderMigrates(unittest.TestCase):
     """update-ninja-migrate 1: the readers' build folders are not the engine's - --setup's and --update's engine
@@ -1456,6 +1551,49 @@ class VisionReaderFolderMigrates(unittest.TestCase):
         vbuild, root = self.compile_glm("Visual Studio 17 2022", build_ok=True)
         self.assertEqual((vbuild / "CMakeCache.txt").read_text(), "CMAKE_GENERATOR:INTERNAL=Ninja\n")
         self.assertFalse((root / "build-vision.prev").exists())
+
+    def compile_glimmer(self, generator, build_ok):
+        """compile_vision_glimmer over a build folder named `generator`, cmake_steps faked: the (moved)
+        folder is configured fresh with Ninja when build_ok, else the build stops."""
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        vbuild = root / "build-vision-glimmer"
+        vbuild.mkdir()
+        (vbuild / "CMakeCache.txt").write_text(f"CMAKE_GENERATOR:INTERNAL={generator}\n")
+        (vbuild / "old.o").write_text("stale")
+
+        def fake_steps(conf, build, env, bat_name, **kw):
+            vbuild.mkdir(exist_ok=True)
+            if build_ok:
+                (vbuild / "CMakeCache.txt").write_text("CMAKE_GENERATOR:INTERNAL=Ninja\n")
+                return None
+            return "the compiler died"
+
+        with patch.object(SG, "GLIMMER_VBUILD", vbuild), \
+                patch.object(SG, "GLIMMER_VSTAMP", root / "stamp.json"), \
+                patch.object(SG, "pick_cmake", return_value="/usr/bin/cmake"), \
+                patch.object(SG, "venv_tool", return_value="/usr/bin/ninja"), \
+                patch.object(SG, "mem_gb", return_value=(64.0, 64.0)), \
+                patch.object(SG, "cmake_steps", side_effect=fake_steps), \
+                patch.object(SG, "say"):
+            SG.compile_vision_glimmer({"backend": "cuda", "archs": ["86"], "nvcc": "/usr/bin/nvcc"},
+                                      {}, root / "llama", "src")
+        return vbuild, root
+
+    def test_the_glimmer_reader_migrates_the_same_way(self):
+        # (gl-pictures-141: compile_vision_glimmer is the third reader's build - a folder configured
+        #  with another generator must move aside and build fresh, as the other two do, or every
+        #  --setup --rebuild on such a folder fails and Glimmer stays text-only.)
+        vbuild, root = self.compile_glimmer("Unix Makefiles", build_ok=True)
+        self.assertEqual((vbuild / "CMakeCache.txt").read_text(), "CMAKE_GENERATOR:INTERNAL=Ninja\n")
+        self.assertFalse((root / "build-vision-glimmer.prev").exists())
+
+    def test_a_failed_glimmer_build_puts_the_folder_back(self):
+        vbuild, root = self.compile_glimmer("Unix Makefiles", build_ok=False)
+        self.assertFalse((root / "build-vision-glimmer.prev").exists())
+        self.assertEqual((vbuild / "CMakeCache.txt").read_text(),
+                         "CMAKE_GENERATOR:INTERNAL=Unix Makefiles\n")
+        self.assertEqual((vbuild / "old.o").read_text(), "stale")
 
     def test_a_fail_between_the_move_and_the_ending_puts_the_folder_back(self):
         """NIT-1 (ref/review-nits-setup.md): a fail() SystemExit between the move and the ending - ninja_defs'

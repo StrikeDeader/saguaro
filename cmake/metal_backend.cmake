@@ -179,6 +179,8 @@ if(MAYA_METAL_TESTS)
              COMMAND ${MAYA_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/tools/glm_mtp_fixture.py --big
                      --out ${CMAKE_CURRENT_BINARY_DIR}/glm5-mtp-big.gguf)
     set_tests_properties(metal_mtp_gen metal_mtp_big_gen PROPERTIES FIXTURES_SETUP metal_mtp_gguf)
+    # (each writes a 1.2 GB file from memory: not both at once)
+    set_tests_properties(metal_model_big_gen metal_mtp_big_gen PROPERTIES RESOURCE_LOCK metal_big_files)
     add_test(NAME metal_model_mtp COMMAND metal_model_test mtp ${CMAKE_CURRENT_BINARY_DIR}/glm5-mtp-small.gguf 40)
     add_test(NAME metal_model_big_mtp COMMAND metal_model_test mtp ${CMAKE_CURRENT_BINARY_DIR}/glm5-mtp-big.gguf 48)
     add_test(NAME metal_model_big_mtp_evict COMMAND metal_model_test mtp ${CMAKE_CURRENT_BINARY_DIR}/glm5-mtp-big.gguf 48)

@@ -559,11 +559,20 @@ EXC_TEXT = [
     # strata::ModelFamily) and no maya::core:: twin exists: a strata->maya pass would name namespaces that are
     # not declared anywhere and break the build.  The exception list, not a reword - the way every entry above
     # does it.  Kept, reported by --check.  One-line reason per entry
-    ("models/qfn/qfn_spec.hpp", re.compile(r"strata::")),                # the engine's real strata::core::ModelGeometry / strata::GgufFile / strata::model_family (family_layout.hpp, geometry.hpp, gguf_reader.hpp, model_family.hpp)
-    ("models/qfn/tests/qfn_spec_test.cpp", re.compile(r"strata::")),     # checks the engine's real strata::core::qwen4_35b_a3b / ModelGeometry shapes against the declaration
+    ("models/qfn/", re.compile(r"strata::|STRATA_(?:VERSION|APR|ROUTE_WIN)\b")),   # the whole folder: the engine's own halves (moved word for word), its state, the host's side of it, their tests
+    ("models/nemochonk/moe/moe_cpu_lane.cpp", re.compile(r"strata::|strata_kernels_cpu")),   # QFN's own CPU rows, called by their real names
+    ("models/nemochonk/CMakeLists.txt", re.compile(r"strata_kernels_cpu|strata=strata_nemochonk")),   # (the QFN library those rows come from)
+    ("CMakeLists.txt", re.compile(r"so strata_core's")),   # (QFN's library, in the relief fence test's comment)
+    ("runtime/experts/src/host_mem.cpp", re.compile(r"strata::platform")),   # the engine's NUMA and page calls
+    ("tools/qfn_host_move_proof.py", re.compile(r"strata::")),           # quotes the engine's lines the proof compares
 ]
 # (the header folders' own rename, rename_folders.py: an exception for a header holds at its new place too)
 EXC_TEXT += [("include/saguaro/" + p[len("include/maya/"):], rx) for p, rx in EXC_TEXT if p.startswith("include/maya/")]
+
+
+def exc_at(row: str, rel: str) -> bool:
+    """an EXC_TEXT row is a file's, or a whole folder's when it ends in /"""
+    return row == rel or (row.endswith("/") and rel.startswith(row))
 
 
 def exc_path(rel: str) -> bool:
@@ -576,7 +585,7 @@ def mask_exceptions(text: str, rel: str):
     masking rename_upstream.py and rename_internal_maya.py both wrap their internal-family run with"""
     spans = []
     for exc_rel, rx in EXC_TEXT:
-        if exc_rel == rel:
+        if exc_at(exc_rel, rel):
             spans += [text[m.start():m.end()] for m in rx.finditer(text)]
     for i, s in enumerate(spans):
         text = text.replace(s, f"\x00EXC{i}\x00")

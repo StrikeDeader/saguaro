@@ -12,6 +12,9 @@ engines/qfn/src/core/layer.cpp, pinned here from the source:
   * host_pin_step_pages reads SAGUARO_KV_HOST_PIN_STEP_MIB (default 256, 0 = unbounded) in the pool's logical pages;
   * qsa_host_grow bounds the prefix target and caps the pieces ask, and uses the capped ask throughout;
   * qsa_host_trim bounds the prefix keep and caps the pieces give-back;
+  * ram-after-long-chat-142: the trim's bounded steps repeat until the ask is covered (grow-524k's rule for
+    the grow) - a park's trim used to give back one step and leave the rest to a next trim that never comes
+    for a parked slot, so a finished long chat's K/V stayed pinned (docs/research/RAM-AFTER-LONG-CHAT.md);
   * the arena's off-step pre-registration (qsa_host_arena_ensure) stays UNBOUNDED - it registers the full
     watermark ahead of need (over-registering is its job, and it makes the bounded grow fast via is_backed).
 
@@ -124,6 +127,40 @@ class TheTrimIsBounded(unittest.TestCase):
         self.assertIn("pieces_backed_cells(p) / p.page_size - std::max(step_pages, p.unit)", self.trim)
         self.assertIn("host_unpin_locked(p, pin_pages)", self.trim)
         self.assertIn("host_pieces(p, i, pin_pages)", self.trim)
+
+
+class TheTrimCovers(unittest.TestCase):
+    # ram-after-long-chat-142 (amd-host-trim-fix): a park's trim used to give back ONE bounded step and leave the
+    # rest to "the next trim" that never comes for a parked slot (elastic_idle skips it once the ring is at the
+    # keep and skips host-only slots; every park path fits a state once) - a finished long chat's K/V stayed
+    # pinned and resident (mortar's RX 9070 XT soak: the ledger's K/V fell 3.18 GiB, RssAnon did not fall;
+    # docs/research/RAM-AFTER-LONG-CHAT.md).  The bounded steps now repeat until the ask is covered - the
+    # grow-524k rule for the grow - with the pool lock and the card's quiet dropping between the steps
+    # (hang-2111's inter-step yield), and each finished step beats the watchdog.
+    def test_trim_repeats_its_bounded_steps_until_covered(self):
+        layer = LAYER.read_text(encoding="utf-8")
+        trim = _body(layer, "uint64_t qsa_host_trim(", "uint64_t qsa_host_backed_bytes(")
+        # the full ask's keep (the unbounded answer at entry) is read, and the loop stops at it ...
+        self.assertIn("kv_host_trim_pages(p.backed", trim)
+        # ... the steps repeat (each round re-enters the card's quiet and the pool lock, so decode runs between) ...
+        self.assertIn("for (;;)", trim)
+        # ... and the bounded arithmetic is still called exactly once per step, with the env's step size
+        self.assertEqual(layer.count("kv_host_bounded_trim_pages(p.backed"), 1)
+
+    def test_the_bytes_given_are_summed_step_by_step(self):
+        # (the lock drops between two steps: another pool's growth there must not count against this trim)
+        layer = LAYER.read_text(encoding="utf-8")
+        trim = _body(layer, "uint64_t qsa_host_trim(", "uint64_t qsa_host_backed_bytes(")
+        self.assertIn("gave += before - g_kv_host_bytes.load();", trim)
+        self.assertLess(trim.index("lock_guard"), trim.index("const uint64_t before = g_kv_host_bytes.load();"))
+
+    def test_trim_step_says_rssanon_under_the_debug_switch(self):
+        # the card check's deciding line: RssAnon before and after each trim step, behind SAGUARO_DEBUG_VA
+        layer = LAYER.read_text(encoding="utf-8")
+        trim = _body(layer, "uint64_t qsa_host_trim(", "uint64_t qsa_host_backed_bytes(")
+        self.assertIn("va_debug_on()", trim)
+        self.assertIn("anon_resident_bytes()", trim)
+        self.assertIn("RssAnon", trim)
 
 
 class TheArenaPreRegistrationStaysAhead(unittest.TestCase):

@@ -18,6 +18,11 @@
 //      chunked read feeds the same ring
 //   H. the refusals
 //   I. the declaration and the registration (drafter on / off)
+//   J. the tower by name (gl-pictures-141 step 1): bind() loads the family's vision tower from cfg.mmproj +
+//      cfg.vision_exe; a program or mmproj that is not there refuses the bind by name (nothing is started)
+//   K. the read's splice (gl-pictures-141 step 2): the picture rows replace the pad tokens' embeddings at
+//      their positions - the decode after differs, the wrong width refuses, the uncovered picture is left
+//      alone, a picture straddling two subchunks splices into both
 #include "glimmer/ref/fixture.hpp"
 
 #include "glimmer/glm_mem.hpp"
@@ -29,6 +34,7 @@
 #include "gpu_fake.hpp"
 #endif
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -42,6 +48,7 @@ using namespace glimmer::ref;
 namespace sm = saguaro::model;
 namespace sg = saguaro::model::glimmer;
 namespace ss = saguaro::sample;
+namespace gl = glimmer::loader;   // (gl-pictures-141 step 2: the pack's geometry, for the splice's rows' width)
 
 static int g_fail = 0, g_checks = 0;
 #define CHECK(c, ...)                                                 \
@@ -189,8 +196,9 @@ static std::unique_ptr<sg::GlimmerModel> bound_model(int64_t max_context = 0, bo
 }
 
 static sm::Status read(sg::GlimmerModel& m, const Conv& c, int64_t pos, std::span<const int32_t> chunk,
-                       std::vector<float>* logits) {
+                       std::vector<float>* logits, std::span<const sm::PictureRows> pics = {}) {
     sm::ReadCtx rc;
+    rc.pictures = pics;   // (gl-pictures-141 step 2: the read's picture rows, as the host's picture step sets them)
     ss::LogitsWindow w;
     void* dw = nullptr;
     if (logits) {
@@ -377,6 +385,30 @@ int main(int argc, char** argv) {
             }
             cut /= std::sqrt(ss / (double) lg.size());
             CHECK(cut <= 1e-5, "a 7 + 33 chunked read vs the one-chunk read: %.3g of the RMS", cut);
+            // the host's stop flag: the read ends after a walk, what it read stands, and the rest read later gives the
+            // logits of the uninterrupted read
+            std::atomic<bool> stop{true};
+            m->set_stop_flag(&stop);
+            Conv c3(53, s, CELLS);
+            std::vector<float> lg3;
+            st = read(*m, c3, 0, all, &lg3);
+            CHECK(st.ok && st.stopped && st.done == 16, "a stopped read: ok %d stopped %d done %lld", (int) st.ok,
+                  (int) st.stopped, (long long) st.done);
+            st = read(*m, c3, st.done, all.subspan((size_t) st.done, 10), nullptr);
+            CHECK(st.ok && !st.stopped, "a read of one walk is not cut");
+            stop = false;
+            Conv c4(54, s, CELLS);
+            st = read(*m, c4, 0, all.subspan(0, 16), nullptr);
+            st = read(*m, c4, 16, all.subspan(16), &lg3);
+            CHECK(st.ok && !st.stopped && lg3 == lg, "the rest after a stop at 16 gives the whole read's logits");
+            Conv c5(55, s, CELLS);
+            stop = true;
+            st = read(*m, c5, 0, all, nullptr);
+            stop = false;
+            const int64_t at = st.done;
+            st = read(*m, c5, at, all.subspan((size_t) at), &lg3);
+            CHECK(st.ok && lg3 == lg, "the chat goes on from where the stop left it");
+            m->set_stop_flag(nullptr);
         }
 
         // ---- B. decode, every position
@@ -487,6 +519,9 @@ int main(int argc, char** argv) {
             Conv hv(14, s, CELLS, 24), vv(15, s, CELLS);
             std::vector<float> lh, lv;
             sm::Status st = read(*m, hv, 0, all.subspan(0, 30), nullptr);
+#ifdef GLIMMER_TEST_METAL
+            CHECK(!st.ok, "unified memory has no host tier: a split conversation is refused");
+#else
             CHECK(st.ok, "prefill over the host tier: %s", st.message.c_str());
             st = read(*m, vv, 0, all.subspan(0, 30), nullptr);
             std::vector<float> wh, wv;
@@ -496,6 +531,7 @@ int main(int argc, char** argv) {
             const double r = diff(wh.data(), wv.data(), wh.size()).rel();
             CHECK(r <= 1e-6, "host [0, 24) + vram vs all-vram: rel %.3g", r);
             std::printf("F. host tier split 24: rel %.3g vs all-vram\n", r);
+#endif
         }
         // ---- F2. FFN matrices in host memory, some of them on the card until asked for: the same step before and
         // after a give-way and a take-back
@@ -632,6 +668,114 @@ int main(int argc, char** argv) {
                 CHECK(bad && !bad->bind(sm::Model::BindInput{}).ok, "bind names a missing pack");
             }
         }
+
+        // ---- J. the tower by name (gl-pictures-141 step 1): bind() loads the family's vision tower from
+        // cfg.mmproj + cfg.vision_exe; a program or mmproj that is not there refuses the bind by name.
+        // Nothing is started here (Q9: nothing resident at load - the tower's constructor only checks the
+        // files; the program starts at the first encode, glm_tower.hpp).
+        const std::string prog = "glm_model_test-vision-prog.bin";
+        const std::string mm = "glm_model_test-mmproj.bin";
+        std::remove(prog.c_str());
+        std::remove(mm.c_str());
+        for (const std::string* p : {&prog, &mm}) {
+            std::FILE* f = std::fopen(p->c_str(), "wb");
+            CHECK(f != nullptr, "cannot open %s", p->c_str());
+            if (f) {
+                std::fwrite("x", 1, 1, f);
+                std::fclose(f);
+            }
+        }
+        std::unique_ptr<sg::GlimmerModel> mt;
+        {
+            sm::ModelConfig cfg;
+            cfg.pack = fixture("tiny-glimmer.gguf");
+            cfg.mmproj = mm;
+            cfg.vision_exe = prog;
+            mt = std::make_unique<sg::GlimmerModel>(cfg);
+            const sm::Status st = mt->bind(sm::Model::BindInput{});
+            CHECK(st.ok, "bind with the program and the mmproj: %s", st.message.c_str());
+            CHECK(mt->tower() != nullptr, "the model carries the tower");
+            if (mt->tower()) {
+                CHECK(mt->tower()->peak_bytes() == sg::kVisionLoanEstimate && mt->tower()->peak_bytes() > 0,
+                      "the loan is the family's own figure (%llu)", (unsigned long long) mt->tower()->peak_bytes());
+                CHECK(mt->tower()->tokens_per_picture() == 4096, "the tokens-per-picture rule is the cap (%d)",
+                      mt->tower()->tokens_per_picture());
+            }
+            cfg.vision_exe = "";
+            sg::GlimmerModel np(cfg);
+            const sm::Status snp = np.bind(sm::Model::BindInput{});
+            CHECK(!snp.ok && snp.message.find("vision program") != std::string::npos,
+                  "an mmproj without the program refuses the bind by name: %s", snp.message.c_str());
+            cfg.vision_exe = "glm_model_test-no-such-prog";
+            sg::GlimmerModel nprog(cfg);
+            const sm::Status sn = nprog.bind(sm::Model::BindInput{});
+            CHECK(!sn.ok && sn.message.find("glm_model_test-no-such-prog") != std::string::npos,
+                  "a vision program that is not there refuses the bind by name: %s", sn.message.c_str());
+            cfg.vision_exe = prog;
+            cfg.mmproj = "glm_model_test-no-such-mmproj";
+            sg::GlimmerModel nmm(cfg);
+            const sm::Status smm = nmm.bind(sm::Model::BindInput{});
+            CHECK(!smm.ok && smm.message.find("mmproj") != std::string::npos,
+                  "a mmproj that is not there refuses the bind by name: %s", smm.message.c_str());
+        }
+
+        // ---- K. the read's splice (gl-pictures-141 step 2): the picture rows replace the pad tokens'
+        // embeddings at the picture's positions (the host's picture step's rows land here through
+        // ReadCtx::pictures)
+        if (mt) {
+            const int64_t dim = gl::load_pack(fixture("tiny-glimmer.gguf"), "", "").geo.embd;
+            CHECK(dim > 0, "the tiny pack's embedding width (%ld)", (long) dim);
+            const int T = 8;   // the prompt: 8 tokens, the picture covers positions 2..5
+            const std::vector<int32_t> tok = {1, 2, 3, 4, 5, 6, 7, 8};
+            std::vector<float> rows((size_t) 4 * (size_t) dim, 0.5f);
+            const sm::PictureRows pr{2, 4, (int) dim, rows.data()};
+            std::vector<float> lg1, lg2, lg3;
+            {
+                Conv a(40, s, CELLS), b(41, s, CELLS);
+                std::vector<float> l1, l2;
+                const std::vector<sm::PictureRows> pics{pr};
+                const sm::Status sa = read(*mt, a, 0, tok, &l1, pics);
+                CHECK(sa.ok, "the read with the picture: %s", sa.message.c_str());
+                const sm::Status sb = read(*mt, b, 0, tok, &l2);
+                CHECK(sb.ok, "the read without: %s", sb.message.c_str());
+                CHECK(step(*mt, {&a}, {T}, 1, {tok[0]}, lg1).ok, "the decode after the picture");
+                CHECK(step(*mt, {&b}, {T}, 1, {tok[0]}, lg2).ok, "the decode without");
+                CHECK(lg1 != lg2, "the picture's rows reached the read (the decode differs)");
+            }
+            {   // rows of the wrong width refuse the read by name
+                Conv c(42, s, CELLS);
+                const sm::PictureRows bad{2, 4, (int) dim / 2, rows.data()};
+                const std::vector<sm::PictureRows> pics_bad{bad};
+                std::vector<float> l;
+                const sm::Status st = read(*mt, c, 0, tok, &l, pics_bad);
+                CHECK(!st.ok && st.message.find("wide") != std::string::npos,
+                      "the wrong width refuses the read: %s", st.message.c_str());
+            }
+            {   // a picture the prompt does not cover is left alone: the read is the no-picture read
+                Conv d(43, s, CELLS);
+                const sm::PictureRows past{100, 4, (int) dim, rows.data()};
+                const std::vector<sm::PictureRows> pics_far{past};
+                std::vector<float> l3;
+                const sm::Status st = read(*mt, d, 0, tok, &l3, pics_far);
+                CHECK(st.ok, "the read past the picture: %s", st.message.c_str());
+                CHECK(step(*mt, {&d}, {T}, 1, {tok[0]}, lg3).ok, "the decode");
+                CHECK(lg3 == lg2, "a picture the chunk does not cover leaves the read alone");
+            }
+            {   // a picture straddling two prefill subchunks (kReadSub 16) splices into both
+                const std::vector<int32_t> tok20(20, 3);
+                Conv e(44, s, CELLS), f(45, s, CELLS);
+                const sm::PictureRows pr2{14, 4, (int) dim, rows.data()};
+                const std::vector<sm::PictureRows> pics2{pr2};
+                std::vector<float> l4, l5;
+                const sm::Status se = read(*mt, e, 0, tok20, &l4, pics2);
+                CHECK(se.ok, "the read straddling the subchunks: %s", se.message.c_str());
+                const sm::Status sf = read(*mt, f, 0, tok20, &l5);
+                CHECK(sf.ok, "the read without: %s", sf.message.c_str());
+                CHECK(l4 != l5, "a picture straddling two subchunks splices into both");
+            }
+        }
+        std::remove(prog.c_str());
+        std::remove(mm.c_str());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: exception: %s\n", e.what());
         ++g_fail;

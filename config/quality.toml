@@ -15,10 +15,13 @@
 # measured, and the rows for this server's own card class come first.
 #
 # The keys (config/settings.toml, validated by tools/settings_schema.py):
-#   rounding - p40_expert, sm61_dense_mmq, sm61_dense_mmq_skip, prefill_mmq_skip, drafting, mtp: the
-#     switches whose own docs say the answers can differ ("not token-identical", "the review's KL arms",
-#     docs/USING.md's drafting near-ties).  The plan also named "sm61_pattn_scores" and the TC/dp4a and
-#     draft-threshold paths: no such key is in the schema (searched 12-23) - the closest names
+#   rounding - p40_expert, sm61_dense_mmq, sm61_dense_mmq_skip, sm61_pattn_scores, prefill_mmq_skip,
+#     drafting, mtp: the switches whose own docs say the answers can differ ("not token-identical",
+#     "the review's KL arms", docs/USING.md's drafting near-ties).  sm61_pattn_scores is the key the plan
+#     named before it existed (no such key was in the schema on 12-23); it has its row since the setting
+#     joined config/settings.toml, and no measurement of its own until a measuring tool writes one.
+#     The plan also named the TC/dp4a and draft-threshold paths: no such key is in the schema (searched
+#     12-23) - the closest names
 #     (SAGUARO_PATTN_SM60 and the sm_61 tables) are bit-exact switches outside the schema, and the
 #     draft floor (--spec-min-p) and the spec-pipe gates are outside the schema or exact ("the tokens
 #     are the same", docs/SETTINGS.md), so they have no row here (REPORT-settings-quality-page-1.md).
@@ -50,6 +53,12 @@ key = "sm61_dense_mmq_skip"
 kind = "rounding"
 default = ""
 doc = "Tensor classes that stay on the FP16 route instead of the int8 MMQ - the review's KL arms: leaving a sensitive class out shows whether it is what moves the answers."
+
+[[setting]]
+key = "sm61_pattn_scores"
+kind = "rounding"
+default = "exact"
+doc = "How a Tesla P40 scores the prompt path's sparse attention: exact, or with the query rounded to integers - dp2a (16 bits) or dp4a (8 bits, the faster one with the larger rounding): faster prompt reads, but the scores round, so greedy answers can differ."
 
 [[setting]]
 key = "prefill_mmq_skip"

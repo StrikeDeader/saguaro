@@ -120,8 +120,8 @@ def exception_hits(files: dict) -> list:
     Finding 5: the line numbers are those of the files as they were read (files[rel][2]), not of the planned
     texts - when --check is red the two can differ, and the report points at the file on disk."""
     hits = []
-    for exc_rel, rx in T.EXC_TEXT:
-        if exc_rel in files:
+    for row, rx in T.EXC_TEXT:
+        for exc_rel in [r for r in files if T.exc_at(row, r)] if row.endswith("/") else [row] * (row in files):
             text = files[exc_rel][2]
             for m in rx.finditer(text):
                 line = text[:m.start()].count("\n") + 1

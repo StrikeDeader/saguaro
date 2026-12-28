@@ -1055,7 +1055,7 @@ void moe_back(MoeLayer& L, const float* x, size_t T, float* y) {
 namespace {
 constexpr size_t kReadMinRows = 64;
 struct ReadCard {
-    dev::Buf scratch, in, sum, far;   // the products' scratch; the partner's picks here; this card's sum; the partner's
+    dev::Buf scratch, in, sum, theirs;   // the products' scratch; the partner's picks here; this card's sum; the partner's
     void* ev_in = nullptr;
     void* ev_out = nullptr;
 };
@@ -1109,7 +1109,7 @@ void moe_read_reserve(MoeLayer& L, int far_dev) {
         const int64_t batch = (int64_t) (act_arena(d).b[10].size() / (p.ffn * 4));
         grow(R.scratch, moe::rd::scratch_bytes((int64_t) L.max_T, p.top_k, p.experts, p.latent, p.ffn, batch));
         grow(R.sum, L.max_T * p.latent * 4);
-        if (far_dev >= 0) grow(d == L.dev ? R.far : R.in, d == L.dev ? L.max_T * p.latent * 4 : read_in_bytes(p, L.max_T));
+        if (far_dev >= 0) grow(d == L.dev ? R.theirs : R.in, d == L.dev ? L.max_T * p.latent * 4 : read_in_bytes(p, L.max_T));
         if (!R.ev_in) R.ev_in = dev::event_new(d);
         if (!R.ev_out) R.ev_out = dev::event_new(d);
     }
@@ -1148,9 +1148,9 @@ void moe_read_finish(MoeLayer& L, const float* x, size_t T, float* y, const uint
         dev::peer_async(in + T * lat * 4, far_dev, B.ids, L.dev, T * k * 4);
         dev::peer_async(in + T * (lat + k) * 4, far_dev, B.weights, L.dev, T * k * 4);
         moe::rd::run(f, dev::stream());
-        dev::peer_async(O.far.get(), L.dev, f.sum, far_dev, T * lat * 4);
+        dev::peer_async(O.theirs.get(), L.dev, f.sum, far_dev, T * lat * 4);
         dev::event_record(F.ev_in);
-        far_sum = O.far.as<const float>();
+        far_sum = O.theirs.as<const float>();
     }
     moe::rd::run(own, dev::stream());
     const Mat su{B.sh_up, L.L.t_sh_up, (int64_t) p.dim, (int64_t) p.ffn}, sd{B.sh_down, L.L.t_sh_down, (int64_t) p.ffn, (int64_t) p.dim};

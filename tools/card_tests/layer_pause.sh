@@ -52,9 +52,17 @@
 # session file") - a park resume is accepted as long as its reused figure covers the read up to the cut.
 # PASS: every cut resumed with M > 0, at least one cut landed between layers, the TTFT of a cut's normal
 # request was within FIRST_TOKEN_S, the reads summed to the prompt, and phase L's answer equals phase C's
-# (64 tokens, temperature 0 - an uninterrupted read's answer to the same prompt).  On a mismatch the
-# control is re-run once (PLAN-g4-pin-residency item 3): control != control is the box's residency floor -
-# a NOTE with both answers, exit 0, not the pause's FAIL.  No benchmarks, nothing
+# (64 tokens, temperature 0 - an uninterrupted read's answer to the same prompt).  A differing text alone
+# is no FAIL (PLAN-layer-pause-test-142: rounding-level differences are allowed - the resumed read's chunk
+# grid starts inside the old run's, the experts' residency differs between the two engine starts, the
+# CPU/card expert split is measured from timing): the pair is re-run - at most 2 more rounds, the engine
+# restarting between them, each round's cut positions re-drawn - and tools/card_tests/layer_pause_verdict.py
+# stands the verdict: FAIL if it differs in every round, or an answer is broken (empty, a fragment repeated
+# back to back, M = 0 - the read counts are this script's own checks, which fail earlier); PASS with a NOTE
+# naming the first differing character otherwise.  When the server returns top logprobs, the first
+# differing token's gap judges instead (a near tie, small gap, a NOTE; a large gap a FAIL at once) and the
+# verdict says so - QFN's engine reports none (/health says so, and the script does not ask), so on the cards the rounds
+# carry it.  No benchmarks, nothing
 # destructive.  It waits until the port is free before starting, and on exit kills whatever still holds the
 # port (the server's child engine can outlive the launcher) and deletes the step's own session saves
 # (PLAN-g4-pressure-cleanup - the logs, prompts and JSON stay; --keep-work keeps the saves too).  Needs: curl
@@ -126,6 +134,22 @@ fail() { echo "FAIL: $*" >&2
          cleanup
          echo "--- last of $SERVE_LOG ---"; tail -40 "$SERVE_LOG" 2>/dev/null
          echo "--- last of $ELOG ---"; tail -20 "$ELOG" 2>/dev/null; exit 1; }
+
+detect_slot_reads() {   # the engine's load line says which path it reads prompts on (idempotent: each
+                        # round's fresh engine prints it again; the figures it adjusts keep their values)
+    if grep -qF 'prompts are read into their slots' "$ELOG"; then   # (the engine's load line)
+        SLOT_READS=1
+        [ -n "$REQUIRE_LAYER_SET" ] || REQUIRE_LAYER=0
+        [ -n "$CUTS_SET" ] || CUTS=1
+        if [ -z "$CHUNK_SET" ]; then
+            c=$(grep -oE "prompt chunk auto: [0-9]+ tokens" "$ELOG" | tail -1 | grep -oE "[0-9]+")
+            [ -n "$c" ] && CHUNK=$c
+        fi
+        echo "slot reads (SAGUARO_SLOT_ADMIT): REQUIRE_LAYER=$REQUIRE_LAYER CUTS=$CUTS CHUNK=$CHUNK - a cut stops the read at its next chunk end"
+    else
+        SLOT_READS=0
+    fi
+}
 
 rm -rf "$DIR"; mkdir -p "$DIR" "$DIR/sessions"
 
@@ -217,17 +241,7 @@ print(json.load(urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/v1/model
 PY
 ) || fail "no model id on :$PORT"
 echo "model: $MODEL"
-SLOT_READS=0
-if grep -qF 'prompts are read into their slots' "$ELOG"; then   # (the engine's load line)
-    SLOT_READS=1
-    [ -n "$REQUIRE_LAYER_SET" ] || REQUIRE_LAYER=0
-    [ -n "$CUTS_SET" ] || CUTS=1
-    if [ -z "$CHUNK_SET" ]; then
-        c=$(grep -oE "prompt chunk auto: [0-9]+ tokens" "$ELOG" | tail -1 | grep -oE "[0-9]+")
-        [ -n "$c" ] && CHUNK=$c
-    fi
-    echo "slot reads (SAGUARO_SLOT_ADMIT): REQUIRE_LAYER=$REQUIRE_LAYER CUTS=$CUTS CHUNK=$CHUNK - a cut stops the read at its next chunk end"
-fi
+detect_slot_reads
 
 # ---- prompts: fresh random words, ~4 chars a token -----------------------------------------------------------
 prompt() { "$PYTHON" - "$1" "$2" <<'PY'
@@ -266,16 +280,17 @@ echo "prompt L: $NTOK tokens (asked for $TOKENS)"
 LO=$(( NTOK / 4 ))
 HI=$(( NTOK * 3 / 4 < NTOK - 2 * CHUNK ? NTOK * 3 / 4 : NTOK - 2 * CHUNK ))
 [ "$HI" -gt "$LO" ] || fail "a $NTOK-token prompt leaves no room for a cut inside the read (CHUNK=$CHUNK): raise TOKENS"
-# (bash 3.2 - the Mac's /bin/bash - has no mapfile/readarray: the lines go into the array by index)
-TARGETS=()
-_n=0
-while IFS= read -r _line || [ -n "$_line" ]; do TARGETS[$_n]="$_line"; _n=$((_n + 1)); done < <("$PYTHON" -c 'import random, sys; lo, hi, n = map(int, sys.argv[1:]); print(*sorted(random.randint(lo, hi) for _ in range(n)), sep="\n")' "$LO" "$HI" "$CUTS")
-[ "${#TARGETS[@]}" -eq "$CUTS" ] || fail "could not draw the cut positions"
 
 ask() {   # ask <prompt-file> <tag>: the low request; its answer lands in $DIR/resp_<tag>.json
-    "$PYTHON" - "$1" "$MODEL" "$ANSWER_TOKENS" <<'PY' > "$DIR/body_$2.json"
-import json, sys
+    "$PYTHON" - "$1" "$MODEL" "$ANSWER_TOKENS" "$PORT" <<'PY' > "$DIR/body_$2.json"
+import json, sys, urllib.request
+# logprobs asked where the engine reports them, so the verdict can judge the first differing token by them
+# (PLAN-layer-pause-test-142); asking an engine without them (QFN's) is a 400 - the verdict then goes by the
+# rounds and says so.
+health = json.load(urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[4]}/health", timeout=30))
+n = min(5, int((health.get("capabilities") or {}).get("logprobs") or 0))
 print(json.dumps({"model": sys.argv[2], "priority": "low", "temperature": 0, "max_tokens": int(sys.argv[3]),
+                  **({"logprobs": True, "top_logprobs": n} if n else {}),
                   "messages": [{"role": "user", "content": open(sys.argv[1]).read()}]}))
 PY
     curl -s -o "$DIR/resp_$2.json" -m 3600 -X POST "http://127.0.0.1:$PORT/v1/chat/completions" \
@@ -299,14 +314,25 @@ maxpos() { serve_lines "$1" | tr -d ',' | grep -oE "reading the prompt: [0-9]+ o
 count() { serve_lines "$1" | grep -cF "$2" || true; }
 ecount() { engine_lines "$1" | grep -cF "$2" || true; }
 
-# ---- phase L: the fresh low read, cut at random moments ------------------------------------------------------
-echo "== phase L: a fresh ${NTOK}-token low read, ${CUTS} normal interruptions at random read positions ${TARGETS[*]} =="
-MARK_L=$(bytes_now "$SERVE_LOG")
-MARK_EL=$(bytes_now "$ELOG")
-ask "$DIR/prompt_L.txt" L &
-LOW_PID=$!
-PAUSE_SEEN=0
-TTFT_WORST=0
+# ---- phase L: the fresh low read, cut at random moments - one round of the verdict loop --------------------------
+# (PLAN-layer-pause-test-142: every verdict round re-runs this on a fresh engine with its own re-drawn cut
+# positions; $1 is the round's tag - L, L2, L3 - and the low request's answer lands in $DIR/resp_$1.json)
+phase_L() {
+    TAG=$1
+    detect_slot_reads
+    REUSED_M=
+    PAUSE_SEEN=0
+    # (bash 3.2 - the Mac's /bin/bash - has no mapfile/readarray: the lines go into the array by index;
+    # re-drawn each round - a different cut moment of the read, the same prompt)
+    TARGETS=()
+    _n=0
+    while IFS= read -r _line || [ -n "$_line" ]; do TARGETS[$_n]="$_line"; _n=$((_n + 1)); done < <("$PYTHON" -c 'import random, sys; lo, hi, n = map(int, sys.argv[1:]); print(*sorted(random.randint(lo, hi) for _ in range(n)), sep="\n")' "$LO" "$HI" "$CUTS")
+    [ "${#TARGETS[@]}" -eq "$CUTS" ] || fail "could not draw the cut positions"
+    echo "== phase L (round $ROUND): a fresh ${NTOK}-token low read, ${CUTS} normal interruptions at random read positions ${TARGETS[*]} =="
+    MARK_L=$(bytes_now "$SERVE_LOG")
+    MARK_EL=$(bytes_now "$ELOG")
+    ask "$DIR/prompt_L.txt" "$TAG" &
+    LOW_PID=$!
 for i in $(seq 1 "$CUTS"); do
     target=${TARGETS[$((i - 1))]}     # (inside the read: a quarter of the prompt to two chunks before its end)
     while :; do
@@ -344,16 +370,17 @@ for i in $(seq 1 "$CUTS"); do
         echo "   (this cut landed on a chunk end - the plain stop, no layer pause this time)"
     fi
 done
-wait "$LOW_PID" || fail "the low request failed (see $DIR/resp_L.json): prompt too long for this config?"
-grep -qE 'finish' "$DIR/resp_L.json" 2>/dev/null || fail "the low request did not answer"
+wait "$LOW_PID" || fail "the low request failed (see $DIR/resp_$TAG.json): prompt too long for this config?"
+grep -qE 'finish' "$DIR/resp_$TAG.json" 2>/dev/null || fail "the low request did not answer"
 if grep -qF 'prompts are read into their slots' "$ELOG"; then   # (the engine's load line, before phase L's mark)
     echo "   slot reads: this engine reads --batch prompts into their slots (SAGUARO_SLOT_ADMIT) - a cut stops the read"
     echo "   at its next chunk end and keeps it there; that path has no between-layers pause"
 fi
 if [ "$REQUIRE_LAYER" != 0 ]; then
-    [ "$PAUSE_SEEN" -ge 1 ] || fail "no cut paused the read between layers (${CUTS} random moments all hit chunk ends? raise CUTS; on the slot-read path above there is no layer pause: REQUIRE_LAYER=0 checks the rest)"
+    LAYER_SEEN=$((LAYER_SEEN + PAUSE_SEEN))
+    [ "$LAYER_SEEN" -ge 1 ] || fail "no cut paused the read between layers (${CUTS} random moments all hit chunk ends? raise CUTS; on the slot-read path above there is no layer pause: REQUIRE_LAYER=0 checks the rest)"
 else
-    echo "   (REQUIRE_LAYER=0: the between-layers requirement is off; $PAUSE_SEEN cut(s) paused between layers)"
+    echo "   (REQUIRE_LAYER=0: the between-layers requirement is off; $LAYER_SEEN cut(s) paused between layers)"
 fi
 if [ "$(ecount "$MARK_EL" 'on a thread of its own')" -gt 0 ]; then
     echo "   batch lane: the read ran on its own thread (SAGUARO_PIPED_CONCURRENT) and the cuts paused it"
@@ -434,11 +461,21 @@ echo "   legs' reads sum: $SUM_K vs prompt $LAST_N; last leg: $LAST_R reused + $
 [ $(( LAST_R + LAST_K )) -eq "$LAST_N" ] || fail "the last leg does not end at reused + read = the prompt ($LAST_R + $LAST_K != $LAST_N)"
 echo "   reused per resume: ${REUSED[*]}"
 fi
+# the verdict's M (PLAN-layer-pause-test-142): the slot path's answering read reused figure, else the
+# legacy path's last resume's - the script's own checks above have already failed on 0 reused or a
+# wrong read count; the verdict module re-checks what it is given
+if [ "$SLOT_READS" = 1 ]; then
+    REUSED_M=${ADM:-}
+else
+    REUSED_M=${REUSED[$((${#REUSED[@]}-1))]:-}
+fi
+}
 
 # ---- phase C: the SAME prompt, uninterrupted, on a fresh engine ----------------------------------------------
-# (an uninterrupted read's answer is the check: temperature 0, so the tokens must come out identical. The
-# same server with its caches would just reuse the conversation - so: stop it, empty its session dir, start
-# again.  Nothing else on the box is touched.)
+# (an uninterrupted read's answer is the check: temperature 0, so the tokens come out identical unless a
+# rounding-level near tie parts them - PLAN-layer-pause-test-142.  The same server with its caches would
+# just reuse the conversation - so: stop it, empty its session dir, start again.  Nothing else on the box
+# is touched.)
 fresh_engine() {   # stop the server, empty its session dir and its engine log: the next start is fresh
     kill "$(server_pid)" 2>/dev/null
     for _ in $(seq 1 60); do [ -z "$(port_pids)" ] && break; sleep 1; done
@@ -447,7 +484,7 @@ fresh_engine() {   # stop the server, empty its session dir and its engine log: 
     rm -rf "$DIR/sessions"; mkdir -p "$DIR/sessions"
     : > "$DIR/engine.log"                 # this control's engine lines on their own
 }
-ask_control() {   # $1: the tag (C, or C2 for the residency-floor probe's re-run); the answer in resp_$1.json
+ask_control() {   # $1: the tag (C, C2, C3 - one verdict round each); the answer in resp_$1.json
     MARK_C=$(bytes_now "$SERVE_LOG")
     start_server
     echo "server pid $(server_pid) again (loading ...)"
@@ -456,55 +493,62 @@ ask_control() {   # $1: the tag (C, or C2 for the residency-floor probe's re-run
     grep -qE 'finish' "$DIR/resp_$1.json" 2>/dev/null || fail "the control did not answer"
     [ "$(count "$MARK_C" 'prompt read paused')" -eq 0 ] || fail "the control was cut too (a request leaked from L?)"
 }
-echo "== phase C: the control - the same prompt, no interruption, fresh engine =="
-fresh_engine
-ask_control C
 
-# ---- the verdict ---------------------------------------------------------------------------------------------
-# (PLAN-g4-pin-residency item 3: on a mismatch the control is re-run once - control != control is the
-# box's residency floor, a NOTE with both answers, not the pause's FAIL.)
-"$PYTHON" - "$DIR/resp_L.json" "$DIR/resp_C.json" <<'PY'
-import json, sys
-def ans(f):   # the reasoning too: a thinking model's 64 tokens are all reasoning (content null on both sides)
-    m = json.load(open(f, encoding="utf-8"))["choices"][0]["message"]
-    return (m.get("reasoning_content") or "") + "\x00" + (m.get("content") or "")
-a, b = ans(sys.argv[1]), ans(sys.argv[2])
-if a == b:
-    print(f"answers identical ({len(a)} chars)")
-    sys.exit(0)
-i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
-print(f"answers differ at char {i}:")
-print(f"  cut:  {a[:i+40]!r}")
-print(f"  plain: {b[:i+40]!r}")
-sys.exit(3)
-PY
-cmp_rc=$?
-if [ "$cmp_rc" = 0 ]; then
-    cleanup
-    echo "PASS: P125j - the cut read paused between layers (first token of the normal request in ${TTFT_WORST}s," \
-         "resumes with M > 0, ${SUM_K} read against a ${LAST_N}-token prompt, answer matches the uninterrupted read)"
-    exit 0
-fi
-[ "$cmp_rc" = 3 ] || fail "the verdict comparison could not run (see $SERVE_LOG)"
-echo "== the cut answer differs from the control: re-running the control once (the residency-floor probe) =="
-fresh_engine
-ask_control C2
-"$PYTHON" - "$DIR/resp_C.json" "$DIR/resp_C2.json" <<'PY'
-import json, sys
-def ans(f):   # the control's two runs: the same prompt, temperature 0, a fresh engine each
-    m = json.load(open(f, encoding="utf-8"))["choices"][0]["message"]
-    return (m.get("reasoning_content") or "") + "\x00" + (m.get("content") or "")
-a, b = ans(sys.argv[1]), ans(sys.argv[2])
-if a == b:
-    sys.exit(4)          # the control reproduces itself: the cut's difference is real, not the floor
-i = next((k for k in range(min(len(a), len(b))) if a[k] != b[k]), min(len(a), len(b)))
-print("NOTE: residency floor - the control's own two runs differ (first at char "
-      f"{i}), so the cut's difference from the control is this box's answer floor, not the pause:")
-print(f"  control1: {a!r}")
-print(f"  control2: {b!r}")
-sys.exit(0)
-PY
-floor_rc=$?
+# ---- the rounds and the verdict (PLAN-layer-pause-test-142) ------------------------------------------------------
+# (a differing text alone is no FAIL: the two reads differ at rounding level - the resumed read's chunk grid
+# starts inside the old run's (layer_pause.hpp's Point.chunk note), the experts' residency differs between
+# the two engine starts, the CPU/card expert split is measured from timing - and a near tie can part.  The
+# pair (a fresh cut read and a fresh control) is re-run at most 2 more rounds, inside this one run; the
+# engine restarts between rounds because the cut read and the control each need a session dir the other's
+# saved conversation cannot poison.  The verdict is layer_pause_verdict.py's: FAIL if the pair differs in
+# every round, or an answer is broken (empty, a fragment repeated back to back, M = 0 - the read counts are
+# this script's own checks, which fail earlier); PASS with a NOTE naming the first differing character
+# otherwise; with the server's top logprobs the first differing token's gap judges instead - a near tie a
+# NOTE, a large gap a FAIL at once - and the verdict says so.)
+VERDICT="$ROOT_DIR/tools/card_tests/layer_pause_verdict.py"
+ROUND=1
+TTFT_WORST=0
+LAYER_SEEN=0
+REUSED_ROUNDS=()
+while :; do
+    if [ "$ROUND" = 1 ]; then L_TAG=L; C_TAG=C; else L_TAG="L$ROUND"; C_TAG="C$ROUND"; fi
+    phase_L "$L_TAG"
+    REUSED_ROUNDS[$((ROUND - 1))]=$REUSED_M
+    echo "== phase C (round $ROUND): the control - the same prompt, no interruption, fresh engine =="
+    fresh_engine
+    ask_control "$C_TAG"
+    R_ARGS=
+    [ -n "$REUSED_M" ] && R_ARGS="--reused $REUSED_M"
+    "$PYTHON" "$VERDICT" judge --cut "$DIR/resp_$L_TAG.json" --control "$DIR/resp_$C_TAG.json" $R_ARGS \
+        > "$DIR/verdict_r$ROUND.txt" 2>&1
+    JUDGE_RC=$?
+    cat "$DIR/verdict_r$ROUND.txt"
+    case "$JUDGE_RC" in
+        0|3|4|5|6) ;;
+        *) fail "the verdict could not run (see $DIR/verdict_r$ROUND.txt and $SERVE_LOG)" ;;
+    esac
+    [ "$JUDGE_RC" != 3 ] && break          # identical / near tie / broken / large gap: no more rounds
+    [ "$ROUND" -ge 3 ] && break            # the third round differed too: decide() fails it
+    ROUND=$((ROUND + 1))
+    fresh_engine                           # the next round's cut read needs a fresh engine: the control's
+    start_server                           # conversation saved in its session dir would be reused by the
+    wait_ready "$(server_pid)"             # low read, and the round would test nothing
+done
+
+PAIR_ARGS=()          # (an array, not a string: an --out folder with a space in it must survive)
+_r=1
+while [ "$_r" -le "$ROUND" ]; do
+    if [ "$_r" = 1 ]; then _lt=L; _ct=C; else _lt="L$_r"; _ct="C$_r"; fi
+    _m=${REUSED_ROUNDS[$((_r - 1))]:-}
+    [ -n "$_m" ] && _m=":$_m"
+    PAIR_ARGS+=(--pair "$DIR/resp_$_lt.json:$DIR/resp_$_ct.json$_m")
+    _r=$((_r + 1))
+done
+"$PYTHON" "$VERDICT" decide "${PAIR_ARGS[@]}" > "$DIR/verdict.txt" 2>&1
+VERDICT_RC=$?
+cat "$DIR/verdict.txt"
+[ "$VERDICT_RC" = 0 ] || fail "the verdict above: the cut read's answer and the control's differ for real"
 cleanup
-[ "$floor_rc" = 0 ] || fail "the cut answer differs from the control and the control reproduced (control == control2): the residency-floor probe found no floor - the answers above differ for real"
+echo "PASS: P125j - the cut read paused between layers (first token of the normal request in ${TTFT_WORST}s," \
+     "resumes with M > 0, ${SUM_K} read against a ${LAST_N}-token prompt, the answer matches the uninterrupted read's - the pair ran $ROUND round(s))"
 exit 0

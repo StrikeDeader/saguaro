@@ -8,7 +8,7 @@ The rows (PLAN-nemochonk section 7, "Gates and the load-based parity test"):
            against the same base at 2K / 32K / 120K prompts, bar = 1.5x the same session's base-vs-base floor
            (tools/gate/g2.py's pass rule, called not copied).  Past 128K the reference is verified nowhere
            (llama.cpp to 128K), so the check there is needle retrieval at 250K and 1M (Basalt's method): the
-           step delegates to tools/qwen4/long_ctx_check.py per size, whose planted-vault-code recall IS the
+           step delegates to tools/qwen4/long_ctx_check.py per size, whose planted reference-number recall IS the
            needle.
   g3       the PERF-3 row per candidate layout (mangonel: 4-way and 2-way T4 layer splits; mortar: one card +
            the RAM tier; Paul: the P40 + the RAM tier) - the only speed measure (Ken Q1): 1/2/4 conversations,
@@ -508,7 +508,7 @@ def parity_verdict(rows: list, stalls: list, baseline: list | None = None,
 
 
 def needle_parse(text: str) -> list:
-    """"NEEDLE 250000 PASS - vault code recalled" rows -> [(size, ok, why)] (nc_g2's needles mode).  Pure."""
+    """"NEEDLE 250000 PASS - reference number recalled" rows -> [(size, ok, why)] (nc_g2's needles mode).  Pure."""
     out = []
     for ln in (text or "").splitlines():
         m = NEEDLE_LINE.match(ln.strip())
@@ -525,7 +525,7 @@ def needle_verdict(rows: list) -> tuple:
                       "and 1M, Basalt's method)"
     bad = [(s, why) for s, ok, why in rows if not ok]
     if bad:
-        return False, ("needle(s) not recalled: " + "; ".join(f"{s}: {why or 'the vault code was gone'}"
+        return False, ("needle(s) not recalled: " + "; ".join(f"{s}: {why or 'the reference number was gone'}"
                                                               for s, why in bad))
     return True, (f"every needle recalled ({', '.join(str(s) for s, _, _ in rows)}) - the past-128K check "
                   f"holds where the reference is verified nowhere")
@@ -637,12 +637,14 @@ def run_host(host: str, a, out_dir: Path, ssh=None) -> tuple:
                 print(f"REFUSED {name} ({host}): {refusals[0]}", flush=True)
                 continue
         hold = RG.PAUL_HOLD if host == "paul" else None
+        hold_owned = False
         if hold:
-            ssh(hold[0], f"touch {hold[1]}")
+            rc_h, out_h = ssh(hold[0], RG._hold_take_script(hold[1]))
+            hold_owned = RG._hold_owned(rc_h, out_h)
         try:
             rc, out = ssh(host, c["script"])
         finally:
-            if hold:
+            if hold and hold_owned:
                 ssh(hold[0], f"rm -f {hold[1]}")
         if rc == 0:
             results.append({"name": name, "verdict": "PASS", "detail": "the check passed"})

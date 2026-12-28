@@ -55,30 +55,28 @@ class Gate(unittest.TestCase):
             self.assertEqual(said, [])
 
     def test_amd_quants_offered(self):
-        """AMD is offered the EXL3 quant and the published GGUFs, as NVIDIA is (the EXL3 one marked experimental)."""
+        """AMD and NVIDIA are both offered the MiniMax tree - the EXL3 quant, the published Maya GGUFs and every
+        catalog file - and the recommendation counts the GPUs' memory (mm3_rec_leaf, the flow's own rule, read by
+        tree_rec): 64 + 96 GB on AMD holds Maya-S, 64 + 32 GB on NVIDIA Maya-XS."""
         seen = {}
 
-        def choose(title, intro, rows, default, auto):
+        def choose(title, intro, rows, default, auto, outro=()):
             seen["rows"] = rows
             return default
 
-        for backend, amd in (("hip", True), ("cuda", False)):
+        for backend, want in (("hip", "gguf-s"), ("cuda", "gguf-xs")):
             with patch.object(maya, "mm3_gguf_published", return_value=True), patch.object(maya, "choose", choose), \
                     patch.object(maya, "mem_gb", return_value=(64.0, 60.0)), \
                     patch.object(maya.S, "gpus", return_value=[{"vram_gb": 32.0}]), \
                     patch.object(maya.S, "amd_gpus", return_value=[{"vram_gb": 96.0}]), \
-                    patch.object(maya, "mm3_models", return_value=({"download_gb": 197.0}, {})):
-                maya.choose_mm3_quant(args(backend=backend, mm3_quant=None), {})
-            kind = lambda t: "EXL3" if "EXL3" in t else "Maya-XS" if "Maya-XS" in t else "Maya-S" if "Maya-S" in t else t  # noqa: E731
-            labels = {kind(r[0]): r for r in seen["rows"]}
-            self.assertEqual(sorted(labels), ["EXL3", "Maya-S", "Maya-XS"])
-            self.assertTrue(all(r[0].startswith("MiniMax M3.1") for r in seen["rows"]))   # (the model's name first)
-            self.assertNotIn("experimental", labels["EXL3"][2])
-            self.assertTrue(all("text only" not in r[2] for r in seen["rows"]))
+                    patch.object(maya, "menu_budget_bytes", return_value=1e13):
+                got = maya.choose_mm3_quant(args(backend=backend, mm3_quant=None), {})
             # (the recommendation counts the GPUs' memory: 64 + 96 GB on AMD holds Maya-S, 64 + 32 GB Maya-XS)
-            rec = [r[0] for r in seen["rows"] if r[1] == "recommended"]
-            want = "MiniMax M3.1 · Maya-S (122 GB)" if amd else "MiniMax M3.1 · Maya-XS (93 GB)"
-            self.assertEqual(rec, [want])
+            self.assertEqual(got, want, backend)
+            shown = [r[0] for r in seen["rows"]]
+            self.assertTrue(any("EXL3" in s for s in shown), shown)        # (the EXL3 quant is on the front)
+            self.assertTrue(any(s.startswith("GGUF") for s in shown), shown)   # (the Maya GGUF quant, the rec)
+            self.assertFalse(any("experimental" in str(r) for r in seen["rows"]), seen["rows"])
 
     def test_amd_companions(self):
         """A GGUF's pictures and drafting on AMD: the EXL3 repo's files, as on NVIDIA (no AMD-only text-only stop)."""

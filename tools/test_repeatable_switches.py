@@ -21,6 +21,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "engines" / "qfn" / "src"
+MODEL = ROOT / "models" / "qfn"   # the load half of main() (qfn_engine.cpp)
 EXTS = {'.cpp', '.cu', '.cuh', '.hpp', '.h', '.cc'}
 READ = re.compile(r'\b(?:[A-Za-z_][A-Za-z_0-9]*[Ee]nv[A-Za-z_0-9]*)\(\s*"(SAGUARO_[A-Z0-9_]+)"')
 
@@ -94,6 +95,7 @@ REVIEW: dict[str, str] = {
 # is in neither list fails test_every_switch_read_is_classified; a switch this list still names but the tree no longer
 # reads fails test_neutral_has_nothing_stale (rename or delete it here in the same change).
 NEUTRAL: frozenset[str] = frozenset({
+    "SAGUARO_QFN_HOST", "SAGUARO_QFN_HOST_CONFIG", "SAGUARO_QFN_HOST_EXPERTS", "SAGUARO_QFN_STEP_TRACE", "SAGUARO_QFN_GIVE_WAY",   # (saguaro-model's bind: saguaro-qfn never reads them)
     "SAGUARO_RANK_SHARE",   # (shares the decode step among several answers: --repeatable runs without batch slots)
     # (the nine SAGUARO_*_P40 / P40_* / HC_P40 / QKV_PACKED neutrals left with the reads:
     # settings-1311-env-to-toml converted them to the config's "settings" block - the P40 family's
@@ -280,7 +282,6 @@ NEUTRAL: frozenset[str] = frozenset({
     "SAGUARO_HIP_ADAPT_KERNEL_COPY",
     "SAGUARO_HIP_COPY_STAMP",
     "SAGUARO_HIP_PROMPT_F16",
-       "SAGUARO_HIP_QUEUE_PRIME",
     "SAGUARO_HIP_ROUTER_FAST",
     "SAGUARO_HIP_ROUTER_OLD",
        "SAGUARO_HIP_VMM",
@@ -288,6 +289,7 @@ NEUTRAL: frozenset[str] = frozenset({
     "SAGUARO_HIP_WMMA_MIN_CAP",
        "SAGUARO_HIP_WMMA_MIN_Q",
     "SAGUARO_HOST_CORE",
+    "SAGUARO_HOST_EXPERT_PAGES",
     "SAGUARO_HOST_GROW_RESERVE_MIB",
        "SAGUARO_IDX_FP16",
     "SAGUARO_IDX_FP16_CHECK",
@@ -338,7 +340,6 @@ NEUTRAL: frozenset[str] = frozenset({
        "SAGUARO_KV_MAIN_OFF",
     "SAGUARO_KV_PREFETCH",
     "SAGUARO_KV_PREFIX_KEEP",
-       "SAGUARO_KV_RELIEF_GRACE_MS",
     "SAGUARO_KV_RESIDENT_ELASTIC",
     "SAGUARO_KV_RESIDENT_ELASTIC_MAX",
     "SAGUARO_KV_RESIDENT_ELASTIC_STEP",
@@ -779,7 +780,7 @@ NEUTRAL: frozenset[str] = frozenset({
 def switch_reads() -> dict[str, str]:
     """Every SAGUARO_* switch engines/qfn/src reads, to the first file that reads it."""
     first: dict[str, str] = {}
-    for path in sorted(SRC.rglob("*")):
+    for path in sorted([*SRC.rglob("*"), *MODEL.glob("*")]):
         if path.suffix not in EXTS or not path.is_file():
             continue
         text = path.read_text(encoding="utf-8", errors="replace")

@@ -28,6 +28,7 @@
 #include "saguaro/kernels/native_mmvq.hpp"
 #include "saguaro/kernels/iq_kernels.hpp"
 
+#include "saguaro/core/glm_pack_index.hpp"
 #include "saguaro/core/glm_split_devices.hpp"
 #include "saguaro/core/device.hpp"   // apply_stack_limit (SAGUARO_CUDA_STACK_BYTES)
 #include "saguaro/core/kv_relief.hpp"
@@ -66,45 +67,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
-
-// the GGUF shards a pack serves from, in order: native_experts.txt's header names shard 1 (they sit NEXT TO the pack;
-// the siblings follow its -NNNNN-of-MMMMM pattern)
-static bool pack_shard_names(const std::string& pack_dir, std::vector<std::string>& shard_names, std::string& err) {
-    shard_names.clear();
-    std::ifstream ne(pack_dir + "/native_experts.txt");
-    if (!ne) {
-        err = "pack: cannot open " + pack_dir + "/native_experts.txt";
-        return false;
-    }
-    std::string line;
-    while (std::getline(ne, line)) {
-        if (line.rfind("#", 0) == 0 && line.find("absolute offsets in ") != std::string::npos) {
-            const std::string key = "absolute offsets in ";
-            const size_t a = line.find(key) + key.size();
-            const size_t b = line.find(',', a);
-            shard_names.push_back(line.substr(a, b == std::string::npos ? line.size() : b - a));
-        }
-    }
-    if (shard_names.empty()) {
-        err = "pack: native_experts.txt names no source shards";
-        return false;
-    }
-    // the header names only shard 1; the siblings follow the -NNNNN-of-MMMMM pattern
-    const std::string first = shard_names[0];
-    const size_t of = first.find("-of-");
-    if (of != std::string::npos) {
-        const size_t sdash = first.rfind("-", of - 1);   // the dash that starts this shard's number
-        const std::string stem = first.substr(0, sdash);
-        const int total = std::atoi(first.c_str() + of + 4);
-        shard_names.clear();
-        for (int i = 1; i <= total; ++i) {
-            char buf[512];
-            std::snprintf(buf, sizeof(buf), "%s-%05d-of-%05d.gguf", stem.c_str(), i, total);
-            shard_names.push_back(buf);
-        }
-    }
-    return true;
-}
 
 // tools/exl3_pack.py's exl3.txt (an EXL3 pack; absent for a GGUF pack): the safetensors files, the EXL3 matrices
 // (index rows of kind x) and every routed expert's nine pieces.  false + empty err: no such file.  Each matrix's and
@@ -253,18 +215,7 @@ static bool exl3_table(const std::string& pack_dir, Exl3Table& t, std::string& e
 // token_embd on the host (the embedding row is dequantized there from the shard mapping)
 static uint64_t pack_row_vram(const std::string& name, const std::string& kind, const maya::TensorInfo* t, bool fast,
                               std::string* how = nullptr) {
-    if (fast && name == "token_embd.weight") return 0;
-    if (fast && kind == "4" && t->elements() >= 65536) {
-        if (how) *how = " bf16";
-        return ((uint64_t) t->elements() * 2 + 255u) & ~(uint64_t) 255u;
-    }
-    if (kind != "0" || name == "attn_k_b.weight" || name == "attn_v_b.weight") {
-        if (how) *how = " f32";
-        return ((uint64_t) t->elements() * 4 + 255u) & ~(uint64_t) 255u;
-    }
-    if (how) *how = " q" + std::to_string((int) t->type);
-    return (maya::kernels::native_mmvq_weight_bytes(t->type, (int) t->shape[0], (int) t->shape[1]) + 255u) &
-           ~(uint64_t) 255u;
+    return maya::core::glm_pack_row_vram(name, kind, t, fast, maya::kernels::native_mmvq_weight_bytes, how);
 }
 
 // the NextN draft block's dense tensors (blk.<n_layers>.*) as load_mtp keeps them: natively served, BF16, F32
@@ -626,6 +577,7 @@ bool Glm5Geometry::from_gguf(const maya::GgufFile& g, Glm5Geometry& out, std::st
 
 Glm5Model::~Glm5Model() {
     ckpt_join();
+    host_free();
     if (split_next_) split_next_.reset();   // the tail half first (its service thread, its device)
     cudaSetDevice(dev_);   // every free below belongs to this half's device
     if (!seq_.empty()) {   // SAGUARO_GLM_SEQS: sequence 0 goes back to the members (freed below), the others here
@@ -852,7 +804,7 @@ void Glm5Model::reset() {
     // waits on it - the next conversation's prompt read the previous one's state, and the memset landed in the middle
     // of it (#133: a conversation taken back from a slot answered the other one's question, then looped).
     if (fast_ != nullptr) {
-        cudaMemsetAsync(state_, 0, state_bytes_, fast_->cs);
+        if (state_ != nullptr) cudaMemsetAsync(state_, 0, state_bytes_, fast_->cs);
         if (pool_x_ != nullptr)
             cudaMemsetAsync(pool_x_, 0, (size_t) pool_xbytes_, fast_->cs);   // (the bound sequence's pool rows too)
         kv_stream_reset_maps();   // (the zeroed slots hold no block now - on the same stream)
@@ -1288,6 +1240,7 @@ bool Glm5Model::forward(const std::vector<int32_t>& tokens, std::vector<float>& 
         err = "glm5_model: the sequence exceeds max_ctx";
         return false;
     }
+    if (!host_ready(pos_ + (int64_t) tokens.size(), err)) return false;
     if (fast_ != nullptr) return forward_fast(tokens, logits_out, err);
     // more than one token at a time + a split = the teacher-forced pipeline (SAGUARO_GLM_PIPE=0
     // forces the serial per-token path, for A/B and as a fallback)
@@ -1595,6 +1548,11 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
             p->defer_lane_ = true;
             p->dflash_path_ = dflash_path_;   // the drafter: the part with the head loads it, every part sizes for it
             p->profile_path_ = profile_path_;   // every part reads the same profile
+            p->host_state_ = host_state_;
+            p->host_pool_ = host_pool_;
+            p->host_full_ = host_full_;
+            p->host_rows_ = host_rows_;
+            p->host_ram_ = host_ram_;
             p->head_half_ = i == helper;
             th.emplace_back([&, i, l0, l1, p] {
                 ok[(size_t) i] = p->load_pack(pack_dir, max_ctx, errs[(size_t) i], devs[(size_t) i], l0, l1);
@@ -1641,6 +1599,11 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
         m->split_devs_ = devs;
         m->dflash_path_ = dflash_path_;
         m->profile_path_ = profile_path_;   // every part reads the same profile
+        m->host_state_ = host_state_;
+        m->host_pool_ = host_pool_;
+        m->host_full_ = host_full_;
+        m->host_rows_ = host_rows_;
+        m->host_ram_ = host_ram_;
         m->head_half_ = i == helper;
         if (!m->load_pack(pack_dir, max_ctx, err, devs[(size_t) i], l0, l1)) {
             if (prev != nullptr) prev->split_next_.reset();
@@ -1727,22 +1690,7 @@ static std::vector<int> glm_auto_bounds(const std::string& pack_dir, int n_layer
         cap.push_back(std::max(1.0e9, (double) fr - 2.0e9));   // less what a part needs besides its layers' weights
     }
     cudaSetDevice(cur);
-    const int n = (int) devs.size();
-    std::vector<double> cum((size_t) n_layers + 1, 0.0);
-    for (int l = 0; l < n_layers; ++l) cum[(size_t) l + 1] = cum[(size_t) l] + cost[(size_t) l];
-    const double cap_sum = std::accumulate(cap.begin(), cap.end(), 0.0);
-    std::vector<int> bounds;
-    double cap_before = 0;
-    for (int i = 0; i + 1 < n; ++i) {
-        cap_before += cap[(size_t) i];
-        const double target = cum[(size_t) n_layers] * cap_before / cap_sum;
-        const int lo = bounds.empty() ? 1 : bounds.back() + 1, hi = n_layers - (n - 1 - i);
-        int best = lo;
-        for (int l = lo; l <= hi; ++l)
-            if (std::fabs(cum[(size_t) l] - target) < std::fabs(cum[(size_t) best] - target)) best = l;
-        bounds.push_back(best);
-    }
-    return bounds;
+    return maya::core::glm_proportional_bounds(cost, cap);
 }
 
 // the host's RAM read speed with every CPU reading at once (bytes/s), each thread's slice first touched by that
@@ -3957,8 +3905,16 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // regions out as the resident ring (its ring_rows), the context's latent rows live in the host copy's granules,
     // and the ring is backed slot by slot as the resolve claims it - kv_ctl_ring keeps every map's clock under
     // what is mapped.  A refusal names why and the static state loads, streaming and all, as it did before.
-    const bool el_stream = el_want && kv_cells > 0 && el_create(max_ctx, ec, el_err, true, kv_cells);
-    if (el_stream || (el_want && kv_cells == 0 && el_create(max_ctx, ec, el_err))) {
+    const bool el_stream = !host_state_ && el_want && kv_cells > 0 && el_create(max_ctx, ec, el_err, true, kv_cells);
+    if (host_state_) {
+        if (!fast_mode_ || kv_cells > 0) {
+            err = "glm host: SAGUARO_GLM_SLOW and SAGUARO_GLM_KV_RESIDENT are not served on the model host";
+            return false;
+        }
+        state_bytes_ = 0;
+        std::fprintf(stderr, "glm host: CUDA%d the conversations' state is the host's (%lld tokens each at most)\n", dev_,
+                     (long long) max_ctx);
+    } else if (el_stream || (el_want && kv_cells == 0 && el_create(max_ctx, ec, el_err))) {
         kda_S_ = ec.kda_S;
         kda_conv_ = ec.kda_conv;
         dsa_lat_ = ec.dsa_lat;
@@ -4022,7 +3978,19 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         }
         if (kv_cells > 0 && !kv_stream_setup(kv_cells, err)) return false;
     }
-    if (fast_mode_ && !seq_alloc_arenas(err)) return false;   // SAGUARO_GLM_SEQS: before the expert pool takes the rest
+    // before the expert pool takes the rest: SAGUARO_GLM_SEQS' sequences, or the host's batched steps' activations
+    if (fast_mode_ && !host_state_ && !seq_alloc_arenas(err)) return false;
+    if (host_state_ && (size_t) part_ < host_ram_.size()) ram_budget_ = (int64_t) host_ram_[(size_t) part_];
+    // a pool that cannot shrink starts at what it may keep: the rest stays free for the conversations (host_give)
+    if (const size_t i = (size_t) part_; host_state_ && i < host_full_.size() && i < host_pool_.size() &&
+                                         host_full_[i] < host_pool_[i] && !el_pool_possible()) {
+        host_spare_ = host_pool_[i] - host_full_[i];
+        host_pool_[i] = host_full_[i];
+        std::fprintf(stderr, "glm host: CUDA%d the expert pool cannot shrink on this card (no virtual memory, or "
+                             "SAGUARO_GLM_ELASTIC_POOL=0): %.2f GB of it stay free for the conversations from the start\n",
+                     dev_, (double) host_spare_ / 1073741824.0);
+    }
+    if (host_state_ && host_rows_ > 1 && !rows_alloc(err)) return false;
 
     const int64_t ff_max = std::max<long long>({g_.n_ff_dense, (int64_t) g_.n_ff_exp * g_.n_shared});
     int64_t s = 0;

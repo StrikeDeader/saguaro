@@ -498,13 +498,16 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
     return None
 
 
+def is_model_host(cfg: dict) -> bool:
+    """A config of the model host (saguaro-model): its files, context and parallel are top-level keys, no "args"."""
+    exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return cfg.get("engine") == "model-host" or exe.startswith("saguaro-model")
+
+
 def host_family(cfg: dict) -> str:
     """The family a model-host config serves ("engine": "model-host" or an exe named saguaro-model*): its
     "family" key, "" when it names none (the host reads the pack's architecture) or for any other engine."""
-    exe = Path(str(cfg.get("exe", ""))).name.lower()
-    if cfg.get("engine") != "model-host" and not exe.startswith("saguaro-model"):
-        return ""
-    return str(cfg.get("family") or "")
+    return str(cfg.get("family") or "") if is_model_host(cfg) else ""
 
 
 def family_of(cfg: dict) -> str:
@@ -531,8 +534,8 @@ def family_of(cfg: dict) -> str:
         return "glimmer"
     if inst.get("family") == "mistral5" or exe.startswith(("maya-mistral5", "saguaro-mistral5")):   # (NemoChonk)
         return "mistral5"
-    if host_family(cfg) == "glimmer":                  # (Muse Glimmer on the model host: the config's "family")
-        return "glimmer"
+    if host_family(cfg) in ("glimmer", "nemochonk"):   # (the model host's own "family", no installer record)
+        return {"glimmer": "glimmer", "nemochonk": "mistral5"}[host_family(cfg)]
     if inst.get("family") in ("qfn", "qwen"):          # ("qwen": every config of the old path reads as QFN)
         return "qfn"
     args = cfg.get("args") or []

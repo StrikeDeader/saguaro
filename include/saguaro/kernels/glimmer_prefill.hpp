@@ -71,7 +71,22 @@ MAYA_HD inline int64_t glm_prefill_klo(int64_t p, int64_t window) {
 ///   base      the chunk's first absolute position (the queries sit at view positions [base, base + chunk))
 ///   window    the local layers' sliding window (> 0: a query at p sees keys [p - window + 1, p]); 0 for
 ///             the global layers (causal only: a query at p sees keys [0, p])
+// Backend choice (kernel-names-143): as glimmer_attn.hpp - the CPU backend's
+// entry point lives in maya::kernels::cpu and is forwarded from here only
+// when the translation unit links the CPU library alone.
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+namespace cpu {
+#endif
 void glimmer_attn_prefill(const GlmKvView* views, const float* q, float* out, const GlmPrefillShapes& shapes,
                           GlmKvFmt fmt, int64_t base, int64_t window, void* stream);
+#if defined(MAYA_KERNELS_CPU_IMPL) && !defined(MAYA_KERNELS_GPU_IMPL)
+}  // namespace cpu
+
+inline void glimmer_attn_prefill(const GlmKvView* views, const float* q, float* out,
+                                 const GlmPrefillShapes& shapes, GlmKvFmt fmt, int64_t base, int64_t window,
+                                 void* stream) {
+    cpu::glimmer_attn_prefill(views, q, out, shapes, fmt, base, window, stream);
+}
+#endif
 
 }  // namespace maya::kernels

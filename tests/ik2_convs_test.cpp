@@ -293,7 +293,8 @@ int main() {
         tbl.parked.push_back(big({220, 221, 222}, 3));
         const auto wd = tbl.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(5));
         assert(!lines.has("not saved"));   // (no save refused: room made each time)
-        assert(lines.has("removed to stay under the folder's cap"));   // (the eviction says so)
+        assert(lines.has("size cap"));   // (the eviction says so, naming the size limit)
+        assert(lines.has("GB at most"));   // (with the cap's value)
         int files = 0;
         uint64_t bytes = 0;
         for (const auto& de : fs::directory_iterator(d8))
@@ -325,13 +326,52 @@ int main() {
         tbl.parked.push_back(big({220, 221, 222}, 3));
         const auto wd = tbl.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(5));
         assert(!lines.has("not saved"));   // (no save refused: room made each time)
-        assert(lines.has("removed to stay under the folder's cap"));   // (the eviction says so)
+        assert(lines.has("size cap"));   // (the eviction says so, naming the size limit)
+        assert(lines.has("GB at most"));   // (with the cap's value)
         int files = 0;
         uint64_t bytes = 0;
         for (const auto& de : fs::directory_iterator(d8))
             if (de.path().extension() == ".ik2c") ++files, bytes += (uint64_t) fs::file_size(de.path());
         assert(files == 1 && bytes <= o.slot_cap);   // (the newest stands; the older were removed to make room)
         assert(wd.first >= 1);
+    }
+
+    // 9b. a write that lands between the plan and the look at its .tmp: the plan counted the .tmp as unremovable, the
+    //    look finds it gone.  The size seam forces that order - the plan's measure of the .tmp returns only once the
+    //    file has its final name - and the second conversation must still be saved
+    {
+        const fs::path d9 = dir / "cap-landed";
+        fs::create_directories(d9);
+        Lines lines;
+        ConvOpts o = opts_for(d9.string());
+        o.keep_free = 0;
+        o.slot_cap = (uint64_t) 96 << 20;   // (one 64 MB file fits, two do not)
+        int looks = 0, held = 0;            // (the serve thread's only)
+        o.stat_bytes = [&](const std::string& f) {
+            std::error_code ec;
+            const auto n = fs::file_size(f, ec);
+            const uint64_t size = ec ? (uint64_t) 0 : (uint64_t) n;
+            if (!ec && fs::path(f).extension() == ".tmp" && ++looks == 2)   // (1: in_flight_rest; 2: the folder's use)
+                held += within(20.0, [&] { return !fs::exists(f); });
+            return size;
+        };
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        auto big = [](std::vector<int> h, uint64_t used) {
+            Conv cv = make_conv(std::move(h), used);
+            cv.payload->fk.assign(1, std::vector<uint8_t>((size_t) 32 << 20, 1));
+            cv.payload->fv.assign(1, std::vector<uint8_t>((size_t) 32 << 20, 2));
+            return cv;
+        };
+        Conv second = big({310, 311, 312}, 2);   // (made before the first write starts: 64 MB take as long as the write)
+        tbl.parked.push_back(big({300, 301, 302}, 1));
+        tbl.trim_parked();
+        const std::string first = ik2::convs::conv_path(o.dir, {300, 301, 302});
+        assert(within(20.0, [&] { return fs::exists(first + ".tmp") || fs::exists(first); }));
+        tbl.parked.push_back(std::move(second));
+        tbl.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(30));
+        std::printf("ik2_convs_test: a write landed under the plan: %s\n", held ? "yes" : "no (it was done before)");
+        assert(!lines.has("not saved"));
+        assert(fs::exists(ik2::convs::conv_path(o.dir, {310, 311, 312})));
     }
 
     // 10. kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): evict_for - the RAM a growing
@@ -527,6 +567,27 @@ int main() {
             assert(!fs::exists(path2));
         }
         assert(fs::exists(path2));
+    }
+
+    // 11. the age limit at the start scan: an 8-day-old file goes, named with the limit and its age
+    {
+        const fs::path d11 = dir / "age";
+        fs::create_directories(d11);
+        ConvOpts o = opts_for(d11.string());
+        o.days = 7.0;
+        Conv cv = make_conv({300, 301, 302}, 1);
+        std::atomic<bool> none{false};
+        assert(ik2::convs::write_conv_file(o, cv.hist, cv.sig, *cv.payload, "", none));
+        const std::string path = ik2::convs::conv_path(o.dir, cv.hist);
+        assert(fs::exists(path));
+        std::error_code ec;
+        fs::last_write_time(path, fs::file_time_type::clock::now() - std::chrono::hours(24 * 8), ec);
+        assert(!ec);
+        Lines lines;
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        tbl.load_folder();
+        assert(!fs::exists(path) && tbl.parked.empty());
+        assert(lines.has("older than the age limit") && lines.has("7.0 days at most") && lines.has("days since last use"));
     }
 
     fs::remove_all(dir);

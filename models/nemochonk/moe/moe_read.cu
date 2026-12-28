@@ -147,12 +147,12 @@ __global__ void __launch_bounds__(256) acc_kernel(const float* y, const float* w
     }
 }
 
-__global__ void __launch_bounds__(256) merge_norm_kernel(float* sum, const float* far, const float* w, float* y,
+__global__ void __launch_bounds__(256) merge_norm_kernel(float* sum, const float* theirs, const float* w, float* y,
                                                          int lat, float eps) {
     __shared__ double part[8];
     __shared__ float inv;
     float* s = sum + (size_t) blockIdx.x * lat;
-    const float* f = far ? far + (size_t) blockIdx.x * lat : nullptr;
+    const float* f = theirs ? theirs + (size_t) blockIdx.x * lat : nullptr;
     double a = 0.0;
     for (int c = threadIdx.x; c < lat; c += 256) {
         if (f) s[c] += f[c];
@@ -324,9 +324,9 @@ void run(const Part& p, void* stream) {
     ck("run");
 }
 
-void merge_norm(float* sum, const float* far, const float* w, float* y, int64_t T, int64_t lat, float eps, void* stream) {
+void merge_norm(float* sum, const float* theirs, const float* w, float* y, int64_t T, int64_t lat, float eps, void* stream) {
     if (T <= 0) return;
-    merge_norm_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(sum, far, w, y, (int) lat, eps);
+    merge_norm_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(sum, theirs, w, y, (int) lat, eps);
     ck("merge_norm");
 }
 

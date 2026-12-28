@@ -10,6 +10,10 @@ release-ready check (--release, and the table's release-ready line) requires an 
 included - passed on every host: a beta is refused.
 
     python tools/release_gate.py <host> <ref> [--dry-run]        # the gate's steps on one host, over ssh
+    python tools/release_gate.py <host> <ref> --only soak        # only the named steps (gate order kept, the
+                                                                 # run recorded partial - passes of the same
+                                                                 # commit from several runs add up)
+    python tools/release_gate.py <host> <ref> --skip-steps page  # the gate without the named steps
     python tools/release_gate.py <host> <ref> --away "reason"    # record the host AWAY, run nothing
     python tools/release_gate.py --table [ref]                   # the recorded PASS / FAIL / AWAY table
     python tools/release_gate.py --release <rc-tag>              # the release commands - ONLY for an rc whose
@@ -23,6 +27,9 @@ Windows 11 VM on mortar - the Windows source builds' host, no GPU passthrough ye
 
 Each host, in order (each step's exit code is its verdict; a FAIL stops the host's run):
   update        the stock install/update: clone when missing, fetch, checkout <ref>, ./saguaro.sh --yes --no-start
+  stock-start   a FRESH ./saguaro.sh --config <install config> --port <gate port> (never an already-up server,
+                never serve/server.py directly), waited for on /health, one chat, stopped; on a host with a
+                second card, also a copy of the config with "gpu": [1] started on card 1
   build-log     the build/setup logs carry no stop ([X]) or error line
   report        ./saguaro.sh --report writes saguaro-report.txt
   prod-configs  tools/check_production_configs.py --install the production install (1.4 P6 item 10's gate
@@ -64,8 +71,12 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 server at its own slot count, prompts of mixed length and long conversations reused, then the
                 engine's "host RAM ledger" lines of that run judged.  FAIL when "other" passes 4 GiB above its value
                 after warm-up, or grows over 2 MB an answer over the last half (robust fit), or the lines are
-                missing, or the engine restarted.  Warm-up is told from growth by the known pools: it ends when the
-                named holders are full, never by "other" itself, and is capped (that tool's docstring).  The Mac
+                missing, or the engine restarted.  Over 300 answers the +-0.5 GiB swing of "other" fails that
+                2 MB rule 11.9% of the time on a level run (PLAN-ram-gate-noise-142): when only the slope rule
+                failed and the level holds, and the slope is not over 10 MB an answer - a real leak fails at once -
+                the step goes on to 1000 answers on the same server and that verdict counts.  Warm-up is told from
+                growth by the known pools: it ends when the named holders are full, never by "other" itself, and is
+                capped (that tool's docstring).  The Mac
                 and the win host have no /proc, so their engines print no ledger line: NOT-RUN, recorded as that
   load          (--load only, for the engines that changed) tools/parity_load.py --steady-s <n>
   soak          (rc tags by default; --soak forces it on any ref, --no-soak skips it; --soak-min N, 15-30,
@@ -171,8 +182,11 @@ Then, before any host - and so before any card step - is touched, the gate runs 
 the same checkout (PLAN-old-compiler-gate item 2): the tree built with the old PC's own toolchain - Ubuntu
 22.04's GCC 11, CUDA 12.0, sm_61 - in a docker container (1.4.0-rc1 did not compile there, and nothing noticed
 before the install on a PC with GCC 13).  A failed target refuses the deployment here; where docker does not
-exist the step is NOT-RUN (a plain line, the gate proceeds - the check needs a box with docker).  --dry-run
-never reaches it either.
+exist the step is NOT-RUN (a plain line, the gate proceeds - the check needs a box with docker).  Before the
+step builds or compiles it checks the room of the disks it really uses - docker's data folder for its ~11.4 GB
+image, the checkout's filesystem for the container's build folders - and skips (SKIPPED, never a PASS, with
+the figures) when either is short (gate-disk-full-142 item 1); --skip-old-compiler leaves the step out the
+same way.  --dry-run never reaches it either.
 
 The beta install is set up once with the stock commands (its model, its own port, beside production); the gate
 updates its code and runs the checks.  The served-smoke and restart-saves steps run the install's own run config
@@ -199,6 +213,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "tools") not in sys.path:
     sys.path.insert(0, str(ROOT / "tools"))
+import config_values as CV       # noqa: E402
 import ram_growth                # noqa: E402  (the ram-growth step's limits)
 
 REPO_URL = "https://github.com/ksanislo/saguaro.git"
@@ -237,6 +252,7 @@ HOSTS = {
     "mangonel": {"desc": "4x Tesla T4, CUDA 13, AVX1, llama-swap",
                  "note": "mangonel 4x T4 (CUDA 13)", "said": "mangonel",
                  "arch": ("sm_75",),
+                 "cards": 4,   # (the gate's stock-start step also runs one config on the second card)
                  "aliases": ("mangonel",)},
     "mortar": {"desc": "RX 9070 XT (HIP)",
                "note": "mortar RX 9070 XT (HIP)", "said": "mortar",
@@ -257,8 +273,8 @@ HOSTS = {
 
 # The steps that load the model (the plan gate-prod-stop): around them the gate claims the cards, stops
 # production and ALWAYS restores it.  The Mac runs its own gate locally: never wrapped.
-MODEL_STEPS = ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth", "load",
-               "soak")   # monitor/page/ram-growth/soak start the server when none is up
+MODEL_STEPS = ("stock-start", "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx",
+               "ram-growth", "load", "soak")   # monitor/page/ram-growth/soak start the server when none is up
 # The soak step's minutes (the plan gate-soak-betas: every RC that looks ready to go gets a 15-30 minute load
 # test): --soak-min N, allowed 15-30, default 20.  The step runs for rc tags by default; --soak forces it on
 # any ref (a beta's run), --no-soak skips it (a beta run, or a quick rc re-check - which then makes the rc
@@ -306,6 +322,19 @@ MORTAR_METRICS = "http://127.0.0.1:8080/metrics"                            # (t
 # on mangonel (the plan: /tmp/paul.hold on mangonel), so the gate touches and removes it over ssh to mangonel
 # around each of those steps (run_host).  mangonel's own hold (/tmp/mangonel.hold) is inside its step's script.
 PAUL_HOLD = ("mangonel", "/tmp/paul.hold")
+
+
+def _hold_take_script(path: str) -> str:
+    """Take a .hold over ssh (Paul's hold, run_host's): touch it only when this run creates it, saying
+    "created" / "preexisting" so the caller removes it only when it created it - a hold another run
+    already had (its agents still held) must survive this run's end."""
+    return (f"if [ -e {path} ]; then echo preexisting; "
+            f"else touch {path} && echo created; fi")
+
+
+def _hold_owned(rc: int, out: str) -> bool:
+    """Whether a _hold_take_script call created the hold (its "created" line, exit 0)."""
+    return rc == 0 and "created" in (out or "").splitlines()
 
 # ------------------------------------------------- the step temp dirs and the session folder (plan gate-tool-fixes-1311 item 1)
 #
@@ -373,6 +402,23 @@ def room_for_saves(free_kib: int, save_mib: int, keep_free_gb: int) -> tuple:
     free figure with df, this is the arithmetic pinned)."""
     need_kib = (save_mib + keep_free_gb * 1024) * 1024
     return free_kib >= need_kib, free_kib, need_kib
+
+
+def disk_full_message(path: str, free_mib: int, need_mib: int | None = None) -> str:
+    """The one wording for a full disk, with the path (gates-small-141 point 3): a saving step on a full
+    disk says this - never "the cards are held" (a card_hold failure) or "does not build on an old PC"
+    (an old-compiler failure).  The generated blocks inline the same wording with $GATE_SAVE_DIR / the
+    df figure (shell, not this helper); this pins the shape the tests check."""
+    msg = f"disk full at {path}: {free_mib} MiB free"
+    if need_mib is not None:
+        msg += f" ({need_mib} MiB needed)"
+    return msg
+
+
+def disk_full_in(text: str) -> bool:
+    """A no-space failure in tool output (the daemon's / a write's wording), as opposed to a real failure."""
+    low = (text or "").lower()
+    return "no space left" in low or "enospc" in low or "disk full" in low
 
 
 # ------------------------------------------------- stopping the host's agents before the unload (plan gate-tool-fixes-1311 item 2)
@@ -502,20 +548,21 @@ def derive_longctx_config(cfg_path, log_path, out_path):
     load's, with a different config; and a config with no "log" key reads no warning at all - the step
     NOTEs that and runs the config as given."""
     cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-    try:
-        parallel = int(cfg.get("parallel") or 1)
-    except (TypeError, ValueError):
-        parallel = 1
+    host, parallel = CV.is_model_host(cfg), CV.parallel_of(cfg)
+    args = ["--max-context", str(CV.context_of(cfg, 0))] if host else list(cfg.get("args") or [])
     text = ""
     if log_path:
         try:
             text = Path(log_path).read_text(encoding="utf-8", errors="replace")
         except OSError:
             text = ""
-    d = derive_overalloc(list(cfg.get("args") or []), max(1, parallel), overalloc_advice(text))
+    d = derive_overalloc(args, parallel, overalloc_advice(text))
     if d is None:
         return None
-    cfg["args"] = d["args"]
+    if host:                                             # (the model host's context is a key of its own)
+        CV.set_context(cfg, d["ctx"])
+    else:
+        cfg["args"] = d["args"]
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
@@ -523,6 +570,72 @@ def derive_longctx_config(cfg_path, log_path, out_path):
 
 
 # ------------------------------------------------------------------------------------------------ the steps
+_BASE_LINUX_STEPS = ("update", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
+                     "restart-saves", "long-answer", "long-ctx", "ram-growth", "soak")
+_BASE_WIN_STEPS = ("update", "check", "setup", "build-log", "probe", "update-running", "served-smoke",
+                   "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth", "soak")
+
+
+def _parse_step_names(value, flag: str) -> list | None:
+    """A --only / --skip-steps comma list, in input order with duplicates dropped; None when the flag was
+    not given, ValueError when it names nothing."""
+    if value is None:
+        return None
+    names = []
+    for part in str(value).split(","):
+        name = part.strip()
+        if name and name not in names:
+            names.append(name)
+    if not names:
+        raise ValueError(f"{flag} names no steps")
+    return names
+
+
+def _step_selection(a) -> tuple:
+    """(only, skip) from a's --only / --skip-steps (None / [] when not given)."""
+    return (_parse_step_names(getattr(a, "only", None), "--only"),
+            _parse_step_names(getattr(a, "skip_steps", None), "--skip-steps") or [])
+
+
+def _apply_step_selection(steps: list, only, skip: list, universe: tuple) -> list:
+    """`steps` narrowed by --only (gate order kept, not input order) and then --skip-steps.  A name outside
+    the host's possible steps (base + load + soak) is refused, as is a selection leaving no step."""
+    if only is not None:
+        unknown = [n for n in only if n not in universe]
+        if unknown:
+            raise ValueError(f"--only names steps this host does not have: {', '.join(unknown)}")
+    unknown = [n for n in skip if n not in universe]
+    if unknown:
+        raise ValueError(f"--skip-steps names steps this host does not have: {', '.join(unknown)}")
+    out = [s for s in steps if only is None or s[0] in only]
+    if skip:
+        out = [s for s in out if s[0] not in skip]
+    if not out:
+        raise ValueError("--only / --skip-steps leave no step to run")
+    return out
+
+
+def _is_partial_run(a) -> bool:
+    """A run narrowed by --only or --skip-steps ran fewer steps than a full gate: recorded partial, so it
+    never makes a version release-ready by itself (latest_by_host merges several partial runs)."""
+    try:
+        only, skip = _step_selection(a)
+    except ValueError:
+        return True
+    return bool(only) or bool(skip)
+
+
+def _full_step_set(host: str, ref: str, group: list) -> set:
+    """The steps a complete gate on `host` for `ref` carries, for the partial merge: the base steps (soak
+    only for an rc), plus load when any run in the group wanted it."""
+    base = set(_BASE_WIN_STEPS if host == "win" else _BASE_LINUX_STEPS)
+    if tag_kind(ref) != "rc":
+        base.discard("soak")
+    if any("load" in (r.get("steps") or {}) for r in group):
+        base.add("load")
+    return base
+
+
 def steps_for(host: str, ref: str, a) -> list:
     """(name, shell script) per step, in the order the gate runs them - the pure command generation the tests pin.
     Every script stays inside the beta install (a.beta) and on the gate's own ports: production and its ports are
@@ -533,8 +646,10 @@ def steps_for(host: str, ref: str, a) -> list:
     ssh); the others are bash."""
     if host == "win":
         return steps_for_win(ref, a)
+    only, skip = _step_selection(a)
     beta = shlex.quote(a.beta)
     steps = [("update", _step_update(ref, beta)),
+             ("stock-start", _step_stock_start(beta, a, host)),
              ("build-log", _step_build_log(beta)),
              ("report", _step_report(beta)),
              ("prod-configs", _step_prod_configs(beta, a, host)),
@@ -545,10 +660,13 @@ def steps_for(host: str, ref: str, a) -> list:
              ("long-answer", _step_long_answer(beta, a)),
              ("long-ctx", _step_long_ctx(beta, a)),
              ("ram-growth", _step_ram_growth(beta, a))]
-    if a.load:
+    # --only names a conditional step to run alone (--only soak on a commit, --only load): naming it
+    # brings it in even when its default rule would leave it out; --no-soak still vetoes a named soak.
+    if a.load or (only and "load" in only):
         steps.append(("load", _step_load(beta, a)))
-    if soak_wanted(ref, a):
+    if soak_wanted(ref, a) or (only and "soak" in only and not getattr(a, "no_soak", False)):
         steps.append(("soak", _step_soak(beta, a)))
+    steps = _apply_step_selection(steps, only, skip, _BASE_LINUX_STEPS + ("load",))
     # (plan gate-tool-fixes item 1: the first model step also carries the leftover scan - the previous
     #  gate's /tmp/qwen4-*/ /tmp/longctx-* dirs it no longer needs are listed and their sessions/ removed)
     first = next((i for i, (n, _) in enumerate(steps) if n in MODEL_STEPS), None)
@@ -618,18 +736,19 @@ def _prod_wrap(host: str, ref: str, a, name: str = "", scan: bool = False) -> st
     own AWAY), production is back and the claim is gone.  The first model step's block also scans /tmp for a
     previous gate's leftover session saves (scan, plan gate-tool-fixes item 1 - it frees room before the check
     below reads it), and a saving step (STEP_SAVE_MIB) checks the session folder's filesystem has room before
-    anything loads."""
+    anything loads - BEFORE the card hold, so a full disk is named "disk full at <path>" by that check and
+    never reaches _card_hold_block's "the cards are held" failure (gates-small-141 point 3)."""
     beta = shlex.quote(a.beta)
     return (_claim_block(ref)
             + _restore_block(host)
             + (_tmp_leftover_block() if scan else "")
+            + (_save_room_block(name, beta) if name in STEP_SAVE_MIB else "")
             + _hold_block(host, a)
             + _card_hold_block(host, a, name)
             + _stop_block(host, a)
             + (_paul_recheck(beta) if host == "paul" else "")
             + _cards_wait_block(host, beta)
-            + _vram_block(host)
-            + (_save_room_block(name, beta) if name in STEP_SAVE_MIB else ""))
+            + _vram_block(host))
 
 
 def _claim_block(ref: str) -> str:
@@ -687,13 +806,19 @@ def _restore_block(host: str) -> str:
     Paul: nothing to do, llama-swap reloads the pinned Qwen4 on demand), the hold out, the claim out."""
     if host == "mangonel":
         return ("gate_restore() {\n"
-                "  rm -f /tmp/mangonel.hold\n"
+                # (PLAN-gate-only-142: only a hold this run created is removed - a pre-existing one
+                #  belongs to another run's agents, still held)
+                '  if [ "${GATE_HOLD_OWNED:-}" = 1 ]; then\n'
+                "    rm -f /tmp/mangonel.hold\n"
+                "  fi\n"
                 + _card_hold_release()
                 + _claim_release() + "}\n"
                 "trap gate_restore EXIT\n")
     if host == "mortar":
         return ("gate_restore() {\n"
-                "  rm -f /tmp/mortar.hold\n"
+                '  if [ "${GATE_HOLD_OWNED:-}" = 1 ]; then\n'
+                "    rm -f /tmp/mortar.hold\n"
+                "  fi\n"
                 + _card_hold_release() +
                 '  if [ "$GATE_WAS_ACTIVE" = 1 ]; then\n'
                 '    sudo -n systemctl start saguaro 2>/dev/null || echo "NOTE: the saguaro service was not started again"\n'
@@ -722,7 +847,15 @@ def _hold_block(host: str, a) -> str:
     return (f"# hold the host's agents while the cards are the gate's, and stop them (plan\n"
             f"# gate-tool-fixes item 2: 12-17 mangonel - the hold file stopped no one; the agents'\n"
             f"# retried requests reloaded the model through llama-swap 2 min after the unload)\n"
-            f"touch /tmp/{host}.hold\n"
+            f"# PLAN-gate-only-142: a hold already there belongs to another run - touch it, but only a\n"
+            f"# hold this run created is removed by the trap (GATE_HOLD_OWNED)\n"
+            f"if [ -e /tmp/{host}.hold ]; then\n"
+            f"  echo \"NOTE: /tmp/{host}.hold already existed - leaving it in place when this step ends\"\n"
+            f"  GATE_HOLD_OWNED=\n"
+            f"else\n"
+            f"  touch /tmp/{host}.hold\n"
+            f"  GATE_HOLD_OWNED=1\n"
+            f"fi\n"
             f"GATE_BETA={beta}\n"
             f"GATE_PY={beta}/.venv/bin/python\n"
             "gate_agent_pids() {\n"
@@ -828,9 +961,9 @@ def _save_room_block(name: str, beta: str = "/tmp") -> str:
             'case "$GATE_FREE_KB" in \'\'|*[!0-9]*) GATE_FREE_KB=0;; esac\n'
             f"GATE_NEED_KB=$(( ({save} + GATE_KEEP_FREE_GB * 1024) * 1024 ))\n"
             "if [ \"$GATE_FREE_KB\" -lt \"$GATE_NEED_KB\" ]; then\n"
-            "  echo \"FAIL: the session folder's filesystem ($GATE_SAVE_DIR) has $GATE_FREE_KB KiB free; the "
+            "  echo \"FAIL: disk full at $GATE_SAVE_DIR: $((GATE_FREE_KB / 1024)) MiB free; the "
             f"{name} step needs {save} MiB for its largest save plus the engine's keep-free reserve "
-            "($GATE_NEED_KB KiB) - the session saves would be refused\"\n"
+            "($((GATE_NEED_KB / 1024)) MiB) - the session saves would be refused\"\n"
             "  exit 1\n"
             "fi\n")
 
@@ -852,7 +985,7 @@ def save_room_precheck(save_mib: int, beta: str, what: str) -> str:
             'case "$GATE_FREE_KB" in \'\'|*[!0-9]*) GATE_FREE_KB=0;; esac\n'
             f"GATE_NEED_KB=$(( ({save_mib} + {SAVE_CHECK_MARGIN_GB} * 1024) * 1024 ))\n"
             "if [ \"$GATE_FREE_KB\" -lt \"$GATE_NEED_KB\" ]; then\n"
-            "  echo \"REFUSED: the filesystem holding $GATE_SAVE_DIR has $((GATE_FREE_KB / 1024)) MiB free; the "
+            "  echo \"REFUSED: disk full at $GATE_SAVE_DIR: $((GATE_FREE_KB / 1024)) MiB free; the "
             f"{what} check's step expects {save_mib} MiB of session saves plus the plan's {SAVE_CHECK_MARGIN_GB} "
             "GiB margin ($((GATE_NEED_KB / 1024)) MiB) - the session saves would refuse mid-run on a full disk "
             "(the 12-22 shape: 'auto session cap 0 MiB').  Fix: free space on that filesystem (a step's own "
@@ -1314,6 +1447,107 @@ cd "$BETA" || exit 1
 rc=$?
 {_server_down()}exit $rc
 """
+
+
+def host_has_second_card(host: str) -> bool:
+    """The host carries a second discrete card (HOSTS' card count): the stock-start step then also starts one
+    config on card 1, as a user with two cards does - the 12-26 start stamp bug hid behind card-0-only runs."""
+    return int(HOSTS.get(host, {}).get("cards") or 0) >= 2
+
+
+def _step_stock_start(beta: str, a, host: str) -> str:
+    """The start as a user does it: a FRESH ./saguaro.sh --config "$CFG" --port <gate port> (never a server that
+    was already up, never serve/server.py directly - 1.4.1 shipped with a start that failed through saguaro.sh
+    while server.py worked), waited for on /health, one chat, stopped.  On a host with a second card the picked
+    config is started first, as picked, and then a copy with "gpu": [1] is started on card 1 as well - two full
+    start/chat/stop cycles, the first never replaced by the second.  The start is in its own process group
+    (setsid, or the install python's os.setsid on macOS) so the stop takes the server too.  $PORT is set before
+    the first start, so _port_free() in a timeout branch can expand it."""
+    waits = max(1, a.start_timeout // 2)
+    start = f"""if command -v setsid >/dev/null 2>&1; then
+    setsid nohup ./saguaro.sh --config "$CFG" --port {a.port} > saguaro-gate-stock.log 2>&1 &
+  else
+    "$BETA/.venv/bin/python" -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' nohup ./saguaro.sh --config "$CFG" --port {a.port} > saguaro-gate-stock.log 2>&1 &
+  fi
+  started=$!
+  up=''
+  for _ in $(seq 1 {waits}); do
+    if curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:{a.port}/health" 2>/dev/null; then up=1; break; fi
+    if ! kill -0 "$started" 2>/dev/null; then
+      echo "the stock start ended; saguaro-gate-stock.log:"
+      tail -5 saguaro-gate-stock.log
+      exit 1
+    fi
+    sleep 2
+  done
+  if [ -z "$up" ]; then
+    echo "the stock start did not come up in {a.start_timeout} s; saguaro-gate-stock.log:"
+    tail -5 saguaro-gate-stock.log
+    kill -- -"$started" 2>/dev/null; sleep 5; kill -9 -- -"$started" 2>/dev/null
+{_port_free()}
+    exit 1
+  fi
+"""
+    chat = f"""\"$BETA/.venv/bin/python\" - \"$PORT\" <<'PY' || rc=1
+import json, sys, urllib.request
+req = urllib.request.Request(
+    f"http://127.0.0.1:{{sys.argv[1]}}/v1/chat/completions",
+    data=json.dumps({{"model": "stock-start", "messages": [{{"role": "user", "content": "ping"}}],
+                      "max_tokens": 4, "stream": False}}).encode(),
+    headers={{"Content-Type": "application/json"}})
+with urllib.request.urlopen(req, timeout=300) as resp:
+    assert resp.status == 200 and json.load(resp)["choices"], "no choices in the stock start's first chat"
+PY
+"""
+    stop = f"""kill -- -"$started" 2>/dev/null
+sleep 5
+kill -9 -- -"$started" 2>/dev/null
+{_port_free()}"""
+    def cycle(echo: str) -> str:
+        return echo + "\n" + start + chat + stop
+
+    script = (f"BETA={beta}\ncd \"$BETA\" || exit 1\n{_config_pick(a)}"
+              f"PORT={a.port}\nrc=0\n"
+              + cycle(f"echo \"the stock start: ./saguaro.sh --config $CFG --port {a.port} (fresh, not an already-up server)\""))
+    if host_has_second_card(host):
+        script += (f"""mkdir -p var/gate-work
+"$BETA/.venv/bin/python" -c 'import json,sys; c=json.load(open(sys.argv[1])); c["gpu"]=[1]; json.dump(c, open("var/gate-work/stock-start-second-card.json","w"), indent=1)' "$CFG" || exit 1
+CFG=$BETA/var/gate-work/stock-start-second-card.json
+"""
+                   + cycle('echo "the stock start on the second card (gpu [1]): ./saguaro.sh --config $CFG --port '
+                           f'{a.port} (fresh, not an already-up server)"'))
+    return script + "exit $rc\n"
+
+
+def _step_stock_start_win(beta: str, a) -> str:
+    """The win host's stock start: saguaro.py --config --port (its stock start) on the gate's port, waited for on
+    /health, one chat, stopped - SKIPs without a card, as the other model steps do."""
+    waits = max(1, a.start_timeout // 2)
+    return (f"$BETA = {_psq(beta)}\nSet-Location $BETA\n"
+            + _win_gpu_gate("stock-start") + _win_config_pick(a)
+            + f"""$PORT = {a.port}
+$started = Start-Process -FilePath (Join-Path $BETA ".venv\\Scripts\\python.exe") -WorkingDirectory $BETA -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $BETA "saguaro-gate-stock.log") -RedirectStandardError (Join-Path $BETA "saguaro-gate-stock.err.log") -ArgumentList ('saguaro.py --config "' + $CFG + '" --port ' + $PORT)
+$up = $false
+for ($i = 0; $i -lt {waits}; $i++) {{
+  curl.exe -fsS -o NUL --max-time 5 "http://127.0.0.1:$PORT/health" 2>$null | Out-Null
+  if ($LASTEXITCODE -eq 0) {{ $up = $true; break }}
+  if (-not (Get-Process -Id $started.Id -ErrorAction SilentlyContinue)) {{
+    Write-Output "the stock start ended; saguaro-gate-stock.err.log:"
+    Get-Content (Join-Path $BETA "saguaro-gate-stock.err.log") -Tail 5 -ErrorAction SilentlyContinue
+    exit 1
+  }}
+  Start-Sleep -Seconds 2
+}}
+if (-not $up) {{
+  Write-Output "the stock start did not come up in {a.start_timeout} s"
+  Stop-Process -Id $started.Id -Force -ErrorAction SilentlyContinue
+  exit 1
+}}
+& ".venv\\Scripts\\python.exe" -c 'import json,sys,urllib.request; req=urllib.request.Request("http://127.0.0.1:"+sys.argv[1]+"/v1/chat/completions", data=json.dumps({{"model":"stock-start","messages":[{{"role":"user","content":"ping"}}],"max_tokens":4,"stream":False}}).encode(), headers={{"Content-Type":"application/json"}}); r=urllib.request.urlopen(req, timeout=300); assert r.status==200 and json.load(r)["choices"]' $PORT
+$rc = $LASTEXITCODE
+Stop-Process -Id $started.Id -Force -ErrorAction SilentlyContinue
+exit $rc
+""")
 
 
 def _step_served_smoke(beta: str, a) -> str:
@@ -2066,8 +2300,10 @@ def _win_server_down() -> str:
 
 def steps_for_win(ref: str, a) -> list:
     """The win host's steps, in the order the gate runs them (the docstring's list)."""
+    only, skip = _step_selection(a)
     beta = a.beta.rstrip("\\").rstrip("/") or "\\"
     steps = [("update", _step_update_win(ref, beta)),
+             ("stock-start", _step_stock_start_win(beta, a)),
              ("check", _step_check_win(beta)),
              ("setup", _step_setup_win(beta, a)),
              ("build-log", _step_build_log_win(beta)),
@@ -2080,11 +2316,11 @@ def steps_for_win(ref: str, a) -> list:
              ("long-answer", _step_long_answer_win(beta, a)),
              ("long-ctx", _step_long_ctx_win(beta, a)),
              ("ram-growth", _step_ram_growth_win())]
-    if a.load:
+    if a.load or (only and "load" in only):
         steps.append(("load", _step_load_win(beta, a)))
-    if soak_wanted(ref, a):
+    if soak_wanted(ref, a) or (only and "soak" in only and not getattr(a, "no_soak", False)):
         steps.append(("soak", _step_soak_win(beta, a)))
-    return steps
+    return _apply_step_selection(steps, only, skip, _BASE_WIN_STEPS + ("load",))
 
 
 def _step_update_win(ref: str, beta: str) -> str:
@@ -2497,14 +2733,35 @@ def load_rows(path: Path) -> list:
 
 
 def latest_by_host(rows: list, ref: str | None = None) -> dict:
-    """(ref, host) -> the newest recorded row (a host run twice: the last run is the table's row)."""
-    out = {}
+    """(ref, host) -> the newest recorded row for the table, with the step passes of the same commit's
+    earlier runs added in (a host run twice: the last run is the row, but a --only soak run does not
+    erase the full run before it, nor a --only update run the --only soak run before it).  Newer runs
+    overwrite the steps they re-ran; the merged row is partial only when no non-partial PASS run exists
+    and the accumulated steps still do not cover a full gate (_full_step_set) - so a run with --only
+    never makes a version release-ready by itself, and several partial passes add up to one."""
+    groups = {}
     for r in rows:
         if ref is not None and r.get("ref") != ref:
             continue
-        key = (r.get("ref"), r.get("host"))
-        if key not in out or str(r.get("ts", "")) >= str(out[key].get("ts", "")):
-            out[key] = r
+        groups.setdefault((r.get("ref"), r.get("host")), []).append(r)
+    out = {}
+    for key, group in groups.items():
+        ordered = sorted(group, key=lambda r: str(r.get("ts", "")))
+        steps = {}
+        for r in ordered:
+            steps.update(r.get("steps") or {})
+        merged = dict(ordered[-1])
+        merged["steps"] = steps
+        if ordered[-1].get("verdict") == "PASS":
+            full_pass = any(r.get("verdict") == "PASS" and not r.get("partial") for r in ordered)
+            if full_pass and not any(v == "FAIL" for v in steps.values()):
+                merged["partial"] = False
+            else:
+                merged["partial"] = (not _full_step_set(key[1], key[0], ordered).issubset(steps)
+                                     or any(v == "FAIL" for v in steps.values()))
+        else:
+            merged["partial"] = bool(ordered[-1].get("partial"))
+        out[key] = merged
     return out
 
 
@@ -2535,6 +2792,8 @@ def table_text(ref: str | None, rows: list) -> str:
             elif row.get("verdict") == "PASS":
                 verdicts[host] = "PASS"
                 why = " ".join(k if v != "NOT-RUN" else f"{k}(NOT-RUN)" for k, v in (row.get("steps") or {}).items())
+                if row.get("partial"):
+                    why += " [partial]"
             elif row.get("verdict") == "AWAY":
                 verdicts[host] = "AWAY"
                 why = row.get("reason") or "(no reason recorded)"
@@ -2584,6 +2843,12 @@ def release_ready_line(ref: str, latest: dict, verdict: str) -> str:
     if kind == "beta":
         return ("  release-ready: no - a beta is an early test build, not a release candidate; cut an rc from it "
                 "and run the full gate on the rc")
+    partial = [h for h in HOSTS if (row := latest.get((ref, h))) is not None and row.get("verdict") == "PASS"
+               and (row.get("partial") or any(v == "FAIL" for v in (row.get("steps") or {}).values()))]
+    if verdict == "PASS" and partial:
+        return ("  release-ready: no - partial runs only on: " + ", ".join(partial)
+                + " - a run with --only / --skip-steps is partial and never makes a version release-ready by "
+                  "itself; the passes of the same commit add up, so run the steps it still lacks")
     gaps, ram = soak_gaps(ref, latest), ram_gaps(ref, latest)
     if verdict == "PASS" and not gaps and ram:
         return "  release-ready: no - the ram-growth step did not run on: " + ", ".join(ram)
@@ -2631,6 +2896,14 @@ def release_plan(ref: str, latest: dict) -> tuple:
     if bad:
         return False, [f"refused: the rc {ref} has no passing gate table:", *bad,
                        "run the gate on every host (or record an AWAY with its reason: --away), then ask again."]
+    partial = [h for h in HOSTS if (row := latest.get((ref, h))) is not None and row.get("verdict") == "PASS"
+               and (row.get("partial") or any(v == "FAIL" for v in (row.get("steps") or {}).values()))]
+    if partial:
+        return False, [f"refused: the rc {ref} has no passing gate table - partial runs only on: "
+                        + ", ".join(partial),
+                        "a run with --only / --skip-steps is recorded partial and never makes a version "
+                        "release-ready by itself; the passes of the same commit add up, so run the steps it "
+                        "still lacks (e.g. --only with the missing steps, or a full gate on the hosts)."]
     gaps = soak_gaps(ref, latest)
     if gaps:
         return False, [f"refused: the rc {ref} has no passing gate table - the soak step did not pass on: "
@@ -2719,31 +2992,34 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
     unless --keep-work kept them, the host is unreachable (no ssh to clean it), or a step FAILED - a failed run
     keeps its scratch so the failed step's logs survive for debugging.  Returns the exit code."""
     steps = steps_for(host, ref, a)
+    partial = _is_partial_run(a)
     results, failed, tail = {}, None, ""
     away, unreachable = 0, False
     for name, script in steps:
         print(f"--- {name} ({host}: {ref}) ---", flush=True)
         hold = PAUL_HOLD if (host == "paul" and name in MODEL_STEPS) else None
+        hold_owned = False
         if hold:
-            rc_h, out_h = ssh_run(hold[0], f"touch {hold[1]}")
-            if rc_h != 0:
+            rc_h, out_h = ssh_run(hold[0], _hold_take_script(hold[1]))
+            hold_owned = _hold_owned(rc_h, out_h)
+            if not hold_owned and "preexisting" not in (out_h or "").splitlines():
                 print(f"NOTE: could not hold the agents ({hold[1]} on {hold[0]}): {out_h.strip()}")
         try:
             rc, out = ssh_run(host, script)
         finally:
-            if hold:
+            if hold and hold_owned:
                 ssh_run(hold[0], f"rm -f {hold[1]}")
         if rc == AWAY_RC:
             why = out.strip().splitlines()[-1] if out.strip() else "the step refused to run here"
             record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "AWAY", "kind": tag_kind(ref),
-                          "reason": why, "steps": results})
+                          "reason": why, "steps": results, "partial": partial})
             print(f"AWAY {host}: {why}")
             away = 2
             break
         if rc == 255:
             why = out.strip().splitlines()[-1] if out.strip() else "ssh could not reach the host"
             record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "AWAY", "kind": tag_kind(ref),
-                          "reason": f"unreachable: {why}", "steps": results})
+                          "reason": f"unreachable: {why}", "steps": results, "partial": partial})
             print(f"AWAY {host}: unreachable ({why})")
             away, unreachable = 2, True
             break
@@ -2781,12 +3057,12 @@ def run_host(host: str, ref: str, a, path: Path) -> int:
         lines = tail.strip().splitlines()
         record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "FAIL", "kind": tag_kind(ref),
                       "reason": failed + (f": {lines[-1]}" if lines else ""),
-                      "steps": results})
+                      "steps": results, "partial": partial})
         return 1
     if away:
         return away
     record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "PASS", "kind": tag_kind(ref),
-                  "reason": "", "steps": results})
+                  "reason": "", "steps": results, "partial": partial})
     print(f"PASS {host}: the gate's steps all passed")
     return 0
 
@@ -2832,6 +3108,14 @@ def main(argv=None) -> int:
     ap.add_argument("--no-soak", action="store_true",
                     help="skip the soak step (a beta's run, or an rc's quick re-check: the run is then "
                          "release-unready - --release requires the soak step's PASS in every host's row)")
+    ap.add_argument("--only", default=None, metavar="A,B",
+                    help="run only these steps (comma list, checked against the host's steps, gate order kept; "
+                         "naming soak or load brings that step in even for a non-rc ref; the run is recorded "
+                         "partial and never makes a version release-ready by itself - passes of the same commit "
+                         "from several runs add up)")
+    ap.add_argument("--skip-steps", default=None, metavar="A,B",
+                    help="skip these steps (comma list, checked against the host's steps); the run is recorded "
+                         "partial")
     ap.add_argument("--soak-min", type=int, default=SOAK_MIN_DEFAULT,
                     help=f"the soak's minutes ({SOAK_MIN_LOW}-{SOAK_MIN_HIGH}, default {SOAK_MIN_DEFAULT})")
     ap.add_argument("--saves-items", default="disk", help="the restart-saves step's items (saves_check.py)")
@@ -2866,6 +3150,10 @@ def main(argv=None) -> int:
                     help="keep the gate's own scratch dirs on the host (var/gate-work/, scratch/gate-out/, "
                          "scratch/gate-soak/) and the steps' work folders after the run, for debugging "
                          "(default: removed after the run - the plan tools-tmp-cleanup)")
+    ap.add_argument("--skip-old-compiler", action="store_true",
+                    help="leave the old-compiler pre-check out (the local docker build of the tree with "
+                          "Ubuntu 22.04's GCC 11 / CUDA 12.0 / sm_61): shown as SKIPPED, never a PASS; the "
+                          "check also skips itself when docker's data folder has under 20 GB free")
     ap.add_argument("--jsonl", default=None, help=f"the gate's record (default {GATE_JSONL})")
     a = ap.parse_args(argv)
 
@@ -2912,9 +3200,14 @@ def main(argv=None) -> int:
                       "reason": a.away, "steps": {}})
         print(f"AWAY {a.host}: {a.away} (recorded)")
         return 0
-    steps = steps_for(a.host, a.ref, a)
+    try:
+        steps = steps_for(a.host, a.ref, a)
+    except ValueError as e:
+        ap.error(str(e))
     if a.dry_run:
         print(f"the gate on {a.host} ({HOSTS[a.host]['desc']}): {a.ref}")
+        if _is_partial_run(a):
+            print("partial run (--only / --skip-steps): recorded partial, never release-ready by itself")
         print(f"beta install: {a.beta} - the gate never writes into the production install, nor uses its ports")
         if a.host != "mac":
             print("around the model steps (served-smoke, monitor, page, restart-saves, long-answer, long-ctx, "
@@ -2959,26 +3252,46 @@ def main(argv=None) -> int:
               f"deploys {a.ref}")
         return 2
     # the old-compiler pre-check (PLAN-old-compiler-gate item 2, the module docstring): the same box, before any
-    # host - and so before any card step - is touched.  (NOT-RUN, exit 0 - where docker does not exist.)
-    if old_compiler_precheck() != 0:
+    # host - and so before any card step - is touched.  (NOT-RUN / SKIPPED, exit 0 - where docker does not
+    # exist or the data folder is short of 20 GB; --skip-old-compiler leaves it out the same way.)
+    if old_compiler_precheck(skip=getattr(a, "skip_old_compiler", False)) != 0:
         return 2
     return run_host(a.host, a.ref, a, path)
 
 
-def old_compiler_precheck(run=None) -> int:
+def old_compiler_precheck(run=None, skip=False) -> int:
     """The old-compiler step (PLAN-old-compiler-gate item 2): tools/old_compiler_check.py on this checkout,
     before any host - and so before any card step - is touched.  A tree that does not build on an old PC's own
     toolchain (Ubuntu 22.04's GCC 11, CUDA 12.0, sm_61 - the box 1.4.0-rc1's install broke on, with nothing
     noticing before the install) is not deployed to find that out on the host.  The check's own verdict is the
     step's: 0 pass, 1 a target failed (the gate refuses - 2), 3 no docker (NOT-RUN: a plain line, the gate
-    proceeds - the check needs a box with docker).  `run` is the command runner (tools/test_release_gate.py
-    fakes it); the check's own output streams to the gate's."""
+    proceeds - the check needs a box with docker), 4 SKIPPED (a disk the step needs - docker's data folder
+    for its ~11.4 GB image, the checkout's filesystem for its build folders - is short of its room, or
+    --skip-old-compiler: shown as SKIPPED, never a PASS, the gate proceeds),
+    5 disk full (the check ran out of disk space - the image build failed with no space left, or the
+    container's own compile did: named as "disk full at <path>", not as a build failure on an old PC).
+    `run` is the command runner (tools/test_release_gate.py fakes it); the check's own output
+    streams to the gate's."""
+    if skip:
+        print("SKIPPED: --skip-old-compiler - the old-compiler check was left out of this run; nothing was "
+              "built (not a PASS)")
+        return 0
     run = run or subprocess.run
     print("--- old compiler (local: tools/old_compiler_check.py on this checkout) ---", flush=True)
     rc = run([sys.executable, str(ROOT / "tools" / "old_compiler_check.py")]).returncode
     if rc == 3:
         print("NOT-RUN: no docker on this box - the old-compiler check could not run; the gate proceeds")
         return 0
+    if rc == 4:
+        print("SKIPPED: the old-compiler check was skipped (see above: a disk the step needs - docker's data "
+              "folder for its image, the checkout's filesystem for its build folders - is short of its room, "
+              "or the check was left out); the gate proceeds - not a PASS")
+        return 0
+    if rc == 5:
+        print("disk full: the old-compiler check ran out of disk space (see above: no space left on "
+              "docker's data folder or on the checkout's filesystem for its build folders) - free space "
+              "and re-run; this is not a build failure on an old PC")
+        return 2
     if rc != 0:
         print(f"refused: the old-compiler check failed on this checkout - the tree does not build on an old "
               f"PC's toolchain (Ubuntu 22.04's GCC 11 / CUDA 12.0 / sm_61; 1.4.0-rc1 did not compile there and "

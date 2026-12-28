@@ -23,6 +23,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import config_values as CV  # noqa: E402
 
 CHATS, TOKENS = 4, 32768        # a group's floor: what a copy must hold at once in its cards' memory
 
@@ -100,9 +102,8 @@ def main() -> int:
     a = ap.parse_args()
     cfg = json.loads(a.config.read_text(encoding="utf-8"))
     import saguaro
-    gpus = cfg.get("gpu")
-    gpus = [int(g) for g in (gpus if isinstance(gpus, list) else [gpus])] if gpus is not None else []
-    cards = [int(d) for d in cfg.get("devices") or range(max(1, len(gpus)))]
+    gpus = CV.gpu_list(cfg)
+    cards = CV.seen_devices(cfg) or list(range(max(1, len(gpus))))      # (as the engine numbers them)
     real = {d: gpus[d] if max(cards) < len(gpus) else d for d in cards}
     env = dict(os.environ)
     if gpus:

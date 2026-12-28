@@ -204,7 +204,7 @@ class MacWiredLimit(unittest.TestCase):
     def test_a_real_small_limit_still_warns_and_refuses(self):
         """(the other half of the same bug: only "not set" passes - a limit that is really there and really under the
         need is still said, and still stops a dedicated start.)"""
-        self.assertEqual(self.v(wired=1)["status"], "warn")            # (shared: 1 MB, under the 8 GB)
+        self.assertEqual(self.v(wired=1)["status"], "warn")            # (shared: 1 MB, under the 8 GiB)
         self.assertEqual(self.v(wired=1, mode="dedicated")["status"], "refuse")
         self.assertIn("1 MB", self.v(wired=1)["lines"][0])
 
@@ -212,7 +212,7 @@ class MacWiredLimit(unittest.TestCase):
         r = self.v(wired=16384)
         self.assertEqual(r["status"], "ok")
         self.assertIn("16384 MB", r["lines"][0])
-        self.assertIn("8 GB", r["lines"][0])
+        self.assertIn("8 GiB", r["lines"][0])      # (the need is GiB - the line names its unit, PLAN-glimmer-mac-fixes-143 step 3)
 
     def test_exactly_the_need_is_ok(self):
         self.assertEqual(self.v(wired=8192)["status"], "ok")
@@ -341,6 +341,21 @@ class Wiring(unittest.TestCase):
             self.SG.os_prep_check(self.ns(ram_budget_gib=None), {})
         ok.assert_called_once_with("the reading")
         warn.assert_not_called()
+
+    def test_a_mac_judges_the_models_real_need(self):
+        # (PLAN-glimmer-mac-fixes-143 step 3: the setup's line said "needs 8 GB wired ... iogpu.wired_limit_mb=8192"
+        #  for Glimmer, which needs about 18 - on a Mac the verdict judges the model's real need: the plan's
+        #  figures at the largest context this Mac's working set offers (32 GB: 0.85 of it, the measured 256K).
+        #  Another family keeps the floor - its own figure is not this branch's to guess)
+        with mock.patch.object(OP, "os_prep_status", return_value=("ok", [])) as status, \
+             mock.patch.object(self.SG.sys, "platform", "darwin"), \
+             mock.patch.object(self.SG, "mem_gb", return_value=(32.0, 0.0)):
+            self.SG.os_prep_check(self.ns(ram_budget_gib=None), {}, "glimmer")
+            self.assertAlmostEqual(status.call_args.kwargs["need_gib"], 17.5, places=1)
+            self.SG.os_prep_check(self.ns(ram_budget_gib=None), {}, "ik2")
+            self.assertEqual(status.call_args.kwargs["need_gib"], self.SG.OS_PREP_NEED_GIB)
+            self.SG.os_prep_check(self.ns(ram_budget_gib=None), {})
+            self.assertEqual(status.call_args.kwargs["need_gib"], self.SG.OS_PREP_NEED_GIB)
 
 
 if __name__ == "__main__":

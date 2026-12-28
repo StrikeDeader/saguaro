@@ -171,6 +171,41 @@ int main() {
         check(sd.pending_bytes() == 0, "nothing pending after a flush");
         check(sd.write_rate() == 0.0, "no rate from a few small writes");
 
+        {   // the root: a new chat of the same agent shares A's first 300 tokens only - found as written and as read back
+            const fs::path dr = dir / "root";
+            fs::create_directories(dr);
+            auto with_root = conv(a2v, 2);
+            auto root = with_root.checkpoints.front();
+            root.ids.assign(a2v.begin(), a2v.begin() + 300);
+            root.imgs.clear();
+            root.root = true;
+            with_root.checkpoints.insert(with_root.checkpoints.begin(), root);
+            for (size_t k = 0; k < with_root.stage_images.size(); ++k) {
+                auto part = with_root.stage_images[k].checkpoints.front();
+                part.ids = root.ids; part.imgs.clear(); part.root = true;
+                with_root.stage_images[k].checkpoints.insert(with_root.stage_images[k].checkpoints.begin(), part);
+            }
+            auto fresh = std::vector<int32_t>(a2v.begin(), a2v.begin() + 300);
+            for (int32_t t : tokens(70000, 200)) fresh.push_back(t);
+            auto close = std::vector<int32_t>(a2v.begin(), a2v.begin() + 299);
+            for (int32_t t : tokens(70000, 200)) close.push_back(t);
+            {
+                SessionDir s2(opts(dr, id));
+                s2.open();
+                s2.write(std::make_shared<SavedConversation>(with_root));
+                s2.flush();
+                check(s2.best_tokens(fresh, {}, false) == 300, "the root is found in a file as written");
+            }
+            SessionDir s3(opts(dr, id));
+            s3.open();
+            check(s3.best_tokens(fresh, {}, false) == 300, "and in one the folder opened");
+            check(s3.best_tokens(close, {}, false) == 0, "a prompt that leaves before it takes nothing");
+            check(s3.best_tokens(fresh, {{100, 5}}, false) == 0, "nor one with a picture there");
+            int64_t rt = 0;
+            const auto r = s3.fetch(fresh, {}, false, 0, rt);
+            check(r && rt == 300, "fetch: the new chat reads on from the root");
+        }
+
         auto prompt = a2v; prompt.push_back(77);
         int64_t t = 0;
         auto got = sd.fetch(prompt, {}, false, 0, t);
@@ -259,12 +294,15 @@ int main() {
                 (pk.live.ids[0] == 110000 || pk.live.ids[0] == 120000)) fs::remove(e.path());
         }
     }
-    // caps: the oldest file goes
+    // caps: the oldest file goes - and the line names the file-count limit, not the size cap
     {
+        std::vector<std::string> said;
+        std::mutex said_mu;
         SessionDir::Options o = opts(dir, id);
         o.max_files = 2;
         std::string events;
         o.event = [&](const std::string& e) { events += e + "\n"; };
+        o.log = [&](const std::string& m) { std::lock_guard<std::mutex> g(said_mu); said.push_back(m); };
         SessionDir sd(o);
         sd.open();
         sd.write(std::make_shared<SavedConversation>(conv(tokens(90000, 1000), 5)));
@@ -272,6 +310,13 @@ int main() {
         check(sd.files() == 2 && session_files(dir) == 2, "max_files drops the least recently used");
         check(events.find("sess_why=count") != std::string::npos && events.find("sess_why=lru") == std::string::npos,
               "and says it was the number of files, not their size");
+        {
+            std::lock_guard<std::mutex> g(said_mu);
+            bool named = false;
+            for (const std::string& m : said)
+                named |= m.find("file limit (1 removed: 2 files at most, 3 found: the 1 oldest go)") != std::string::npos;
+            check(named, "max_files: the drop line names the file-count limit with its value and the present count");
+        }
         int64_t t = 0;
         auto pb = b; pb.push_back(1);
         check(!sd.fetch(pb, {}, false, 0, t), "the dropped one was B: written after A, but A was RESUMED since");
@@ -597,11 +642,22 @@ int main() {
             if (newest.empty() || fs::last_write_time(e.path()) > fs::last_write_time(newest)) newest = e.path();
         fs::last_write_time(newest, fs::file_time_type::clock::now() - std::chrono::hours(24 * 8));
         const size_t n = session_files(dir);
+        std::vector<std::string> said;
+        std::mutex said_mu;
         SessionDir::Options aged = opts(dir, id);
         aged.max_age = std::chrono::hours(24 * 7);
+        aged.log = [&](const std::string& m) { std::lock_guard<std::mutex> g(said_mu); said.push_back(m); };
         SessionDir sd2(aged);
         sd2.open();
         check(session_files(dir) == n - 1 && !fs::exists(newest), "max_age: an 8-day-old file is deleted, the rest kept");
+        {
+            std::lock_guard<std::mutex> g(said_mu);
+            bool named = false;
+            for (const std::string& m : said)
+                named |= m.find("age limit (7.0 days at most, 8.") != std::string::npos &&
+                         m.find("days since last use") != std::string::npos;
+            check(named, "max_age: the drop line names the age limit with its value and the file's age");
+        }
     }
     // the server's notes: an event per write / read / deletion (with its reason) and the folder's state as JSON
     {
@@ -1062,6 +1118,7 @@ int main() {
             check(sd.cap_bytes() == four + four / 8 && folder_bytes(d7) <= sd.cap_bytes() && sd.files() == 4,
                   "floor: a full disk shrinks the cap; the least recently used goes for the new file");
             check(heard("(under --session-dir-gib)"), "floor: the moved cap is said");
+            check(heard("size cap (") && heard("GB at most"), "floor: the size drop names the size cap with its value");
         }
         {   // the 16 GB reserve: the disk has 2 GB free beside the folder - the saves give way to it
             SessionDir::Options keep = fo;

@@ -66,11 +66,12 @@ bool CudaStep::window_run(void* /*w*/, int T, const int32_t* tokens, int64_t pos
     bind_.ver->set_head_sampling(head);
     return bind_.ver->run(T, tokens, pos0, bind_.pool, bind_.pool_user, out, err);
 }
-bool CudaStep::window_commit(void* /*w*/, int /*n_keep*/, std::string& err) {
-    // SEAT: the window's commit (the Metal window's n_keep fold) has no Verifier counterpart - the CUDA path's
-    // windows commit through their own graph tails (verify.cpp's commit paths, compiled inline on CUDA).
-    err = kSeat;
-    return false;
+bool CudaStep::window_commit(void* /*w*/, int n_keep, std::string& err) {
+    if (bind_.ver == nullptr) {
+        err = kSeat;
+        return false;
+    }
+    return bind_.ver->commit(n_keep, err);
 }
 bool CudaStep::window_copy_logits(void* /*w*/, int t, float* host) {
     return bind_.ver != nullptr && bind_.ver->copy_logits(t, host);

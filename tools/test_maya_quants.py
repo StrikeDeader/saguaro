@@ -321,13 +321,18 @@ class OldConfigs(unittest.TestCase):
             return default
         with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]):
             self.assertEqual(maya.choose_model(args(), self.root, glm["installer"]), ("download", "Maya-S24"))
-        self.assertTrue(any(r.startswith("GLM-5.3 · Maya-S24: download") for r in rows), rows)
-        self.assertFalse(any(r.startswith("Maya-") for r in rows), rows)       # (never a bare tier)
+        # (the tree (D-068) is the model question: the config before's file is the default - its maker's branch is
+        #  the front's default and, inside it, the file - as the flow's menu kept the setup before's file)
+        self.assertIn("Maya (6 files)", rows)
+        self.assertIn("Maya-S24", rows)
         ds4 = maya.read_json(self.root / "maya-ds4.json")
         rows.clear()
         with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]):
             self.assertEqual(maya.choose_ds4_quant(args(), ds4), "maya-xs")
-        self.assertTrue(any(r.startswith("DeepSeek V4.1 · Maya-XS") for r in rows), rows)
+        # (the tree (D-068) is the model question here too: the config before's file - Maya-XS - is the default
+        #  inside its maker's branch, as the flow's menu kept the setup before's file)
+        self.assertIn("Maya (3 files)", rows)
+        self.assertTrue(any(r.startswith("Maya-XS") for r in rows), rows)
 
     def test_the_screens_card(self):
         """The setup's screen shows what runs model first (server_command's "label"); without one as before."""
@@ -426,10 +431,11 @@ class MiniMaxFiles(unittest.TestCase):
             rows.extend(o[0] for o in opts)
             return default
         with patch.object(maya, "choose", pick), patch.object(maya, "mm3_gguf_published", return_value=True), \
-                patch.object(maya, "mem_gb", return_value=(128, 120)), patch.object(maya.S, "gpus", return_value=[]):
+                patch.object(maya, "mem_gb", return_value=(128, 120)), patch.object(maya.S, "gpus", return_value=[]), \
+                patch.object(maya, "menu_budget_bytes", return_value=1e13):
             self.assertEqual(maya.choose_mm3_quant(args(), {}), "gguf-xs")   # (the one a 128 GB PC holds)
-        self.assertIn("MiniMax M3.1 · Maya-XS (93 GB)", rows)
-        self.assertIn("MiniMax M3.1 · Maya-S (122 GB)", rows)
+        self.assertTrue(any(s.startswith("GGUF XS") for s in rows), rows)   # (the rec - a Maya GGUF quant - on the front)
+        self.assertTrue(any("EXL3" in s for s in rows), rows)               # (the EXL3 quant is on the front too)
 
 
 class DeepSeekContext(unittest.TestCase):

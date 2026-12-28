@@ -47,7 +47,7 @@ import sys
 from pathlib import Path
 
 # the trees the Windows build compiles for these two models (PLAN-rc2-windows-nc-gl step 2), their tests/ with them
-ROOTS = ("models/nemochonk", "models/glimmer", "runtime", "app")
+ROOTS = ("models/nemochonk", "models/glimmer", "models/ling", "runtime", "app")
 EXTS = {".h", ".hpp", ".cpp", ".cu", ".cuh", ".inc"}
 
 # the headers MSVC's CRT does not have (the docstring's list; linux/ and mach/ are families, the rest exact)

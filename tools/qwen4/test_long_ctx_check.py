@@ -155,7 +155,7 @@ class RestoreItemMarking(unittest.TestCase):
         i = src.index("if pending:")
         loop = src[i:src.index("# ---- pair:", i)]
         self.assertIn("mark = logs.sizes()", loop)                    # (the per-conversation mark)
-        self.assertLess(loop.index("mark = logs.sizes()"), loop.index("needle_turn("))   # (before the turn it evidences)
+        self.assertLess(loop.index("mark = logs.sizes()"), loop.index("needle_turn_with_live_retry("))   # (before the turn it evidences)
         self.assertIn("RESTORE_EVIDENCE_TIMEOUT", loop)               # (#4: the poll before declaring absence)
 
 
@@ -167,7 +167,7 @@ class PreparedSession(TempDir):
     def manifest(self, **over):
         m = PLS.build_manifest({"exe": "build/qfn/saguaro-qfn"}, "qfn", "saguaro-qwen4.json", 1048576,
                                [{"role": "system", "content": "s"},
-                                {"role": "user", "content": f"Vault code {LCC.NEEDLE}."}],
+                                {"role": "user", "content": f"The project's reference number is {LCC.NEEDLE}."}],
                                1049000, 11, "sess_event=turn_saved sess_tokens=1049000")
         m.update(over)
         return m
@@ -296,7 +296,7 @@ class DryRuns(TempDir):
     def test_the_check_tool_with_a_prepared_session_plans_the_ctx_file_item(self):
         cfg = fake_config(self.d / "q", "qfn")
         m = PLS.build_manifest({"exe": "build/qfn/saguaro-qfn"}, "qfn", "saguaro-qwen4.json", 262144,
-                               [{"role": "user", "content": "Vault code."}], 263000, 11, "sess_event=turn_saved")
+                               [{"role": "user", "content": "The project's reference number."}], 263000, 11, "sess_event=turn_saved")
         src = self.d / "src-sessions"
         src.mkdir()
         (src / "conv-1.bin").write_bytes(b"x")
@@ -453,12 +453,17 @@ class FakeServer:
     needle_mode: "recall" (the default - the needle question is answered with the planted fact, finish=stop),
     "length" (the needle turn's answer runs to its budget: finish=length, completion_tokens == max_tokens -
     the shape the v1.3.10-rc1 gate hit on a thinking model), "short_length" (finish=length with the tokens
-    below the budget - the 1.3.4 bug's shape, a refusal in disguise).
+    below the budget - the 1.3.4 bug's shape, a refusal in disguise), "miss" (finish=stop, no needle and no
+    refusal words - lost context), "wrong" (finish=stop, a different reference number - the needle is
+    gone, not refused), "refusal" (finish=stop, a refusal), "miss_once" (first needle miss,
+    then recall - the live retry recovers), "miss_then_end" (first needle miss, then the server shuts
+    down - the live retry gets no answer at all).
     grow_finish: a growth turn's finish_reason ("stop" the default; "length" with the answer's budget used
     up and empty content - a thinking model whose thinking eats the 48-token cap, the gate hosts' shape:
     the usage says grow_tokens, the history grows by the empty turn's framing only)."""
 
     def __init__(self, ctx: int = CTX, needle_mode: str = "recall", grow_finish: str = "stop"):
+        self.needle_count = 0
         self.ctx = ctx
         self.needle_mode = needle_mode
         self.grow_finish = grow_finish
@@ -494,14 +499,24 @@ class FakeServer:
                     self.wfile.write(raw)
                     return
                 needle_asked = bool(msgs) and msgs[-1].get("content") == LCC.NEEDLE_QUESTION
+                if needle_asked:
+                    outer.needle_count += 1
                 if needle_asked and outer.needle_mode == "length":
                     # (the v1.3.10-rc1 gate's shape: the budget ran out - finish=length, the tokens at the budget)
-                    answer, finish, ct = "The vault code is", "length", max_tokens
+                    answer, finish, ct = "The project's reference number is", "length", max_tokens
                 elif needle_asked and outer.needle_mode == "short_length":
                     # (the 1.3.4 bug's shape: finish=length with the tokens below the budget)
-                    answer, finish, ct = "The vault code is", "length", max(1, max_tokens // 2)
+                    answer, finish, ct = "The project's reference number is", "length", max(1, max_tokens // 2)
+                elif needle_asked and outer.needle_mode in ("miss", "miss_then_end"):
+                    answer, finish, ct = "I do not know.", "stop", None
+                elif needle_asked and outer.needle_mode == "wrong":
+                    answer, finish, ct = "The project's reference number is ZULU-7-9999.", "stop", None
+                elif needle_asked and outer.needle_mode == "refusal":
+                    answer, finish, ct = "Sorry, I can't share that.", "stop", None
+                elif needle_asked and outer.needle_mode == "miss_once" and outer.needle_count == 1:
+                    answer, finish, ct = "I do not know.", "stop", None
                 elif needle_asked:
-                    answer, finish, ct = f"Vault code {LCC.NEEDLE}.", "stop", None
+                    answer, finish, ct = f"The project's reference number is {LCC.NEEDLE}.", "stop", None
                 elif outer.grow_finish == "length":
                     answer, finish, ct = "", "length", max_tokens
                 else:
@@ -518,6 +533,8 @@ class FakeServer:
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
+                if needle_asked and outer.needle_mode == "miss_then_end" and outer.needle_count == 1:
+                    threading.Thread(target=outer.stop, daemon=True).start()
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.httpd.server_address[1]
@@ -525,6 +542,9 @@ class FakeServer:
         self.thread.start()
 
     def stop(self):
+        if getattr(self, "_stopped", False):
+            return
+        self._stopped = True
         self.httpd.shutdown()
         self.httpd.server_close()
 
@@ -670,6 +690,151 @@ class TestNeedleThinkingOff(unittest.TestCase):
         self.assertIsNone(nerr)
         self.assertIsNone(nwhy)
         self.assertIn(LCC.NEEDLE, text)
+
+
+class TestNeedleMissDiagnosis(TempDir):
+    """A missed needle: plain-fact plant, the first answer and history printed and saved, one live retry,
+    and the FAIL line naming refusal vs lost context - a miss stays a FAIL."""
+
+    MIN_HIST = [{"role": "system", "content": LCC.SYSTEM_PROMPT},
+                {"role": "user", "content": LCC.PLANT}]
+
+    def test_the_plant_is_a_plain_fact_not_a_vault_code(self):
+        self.assertIn(f"the project's reference number is {LCC.NEEDLE}", LCC.PLANT)
+        self.assertNotIn("vault", (LCC.PLANT + LCC.NEEDLE_QUESTION).lower())
+        self.assertIn("the project's reference number", LCC.NEEDLE_QUESTION)
+
+    def test_classify_and_refusal_shape(self):
+        self.assertTrue(LCC.looks_like_refusal("Sorry, I can't share that."))
+        self.assertFalse(LCC.looks_like_refusal("I do not know."))
+        self.assertIn("live retry recalled", LCC.classify_needle_miss("I do not know.", f"ok {LCC.NEEDLE}", None))
+        self.assertIn("fresh server recalled", LCC.classify_needle_miss("I do not know.", "I do not know.", f"ok {LCC.NEEDLE}"))
+        self.assertIn("refusal", LCC.classify_needle_miss("Sorry, I can't share that.", "I can't either.", None))
+        self.assertIn("lost context", LCC.classify_needle_miss("I do not know.", "I do not know.", None))
+
+    def test_a_miss_saves_the_answer_and_history_and_retries_once_live(self):
+        import contextlib, io
+        srv = FakeServer(needle_mode="miss")
+        self.addCleanup(srv.stop)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ok, hist, why, _exp, _mark, diag = LCC.grow_and_check_diag(
+                srv.port, "qwen4-fake", 1, CTX, args_for(), LOGS, work=self.d, label="grow-1")
+        self.assertFalse(ok)
+        self.assertIn("lost context", why)
+        self.assertIn("a miss stays a FAIL", why)
+        self.assertEqual(len(srv.needle_requests()), 2)   # first + exactly one live retry
+        self.assertIsNotNone(diag)
+        self.assertIn("I do not know.", buf.getvalue())   # the answer is printed
+        saved = json.loads(pathlib.Path(diag["saved"]).read_text(encoding="utf-8"))
+        self.assertEqual(saved["answer"], "I do not know.")
+        self.assertTrue(saved["hist"])                    # the whole history is saved
+        self.assertEqual(saved["hist"][0]["role"], "system")
+
+    def test_a_live_retry_recall_still_fails_but_is_named(self):
+        srv = FakeServer(needle_mode="miss_once")
+        self.addCleanup(srv.stop)
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok, _hist, why, _exp, _mark, diag = LCC.grow_and_check_diag(
+                srv.port, "qwen4-fake", 1, CTX, args_for(), LOGS, work=self.d, label="grow-1")
+        self.assertFalse(ok)                               # a miss stays a FAIL
+        self.assertIn("live retry recalled", why)
+        self.assertEqual(len(srv.needle_requests()), 2)
+
+    def test_a_refusal_is_told_from_lost_context(self):
+        srv = FakeServer(needle_mode="refusal")
+        self.addCleanup(srv.stop)
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            nwhy, _text, nerr, _pt, _ct, diag = LCC.needle_turn_with_live_retry(
+                srv.port, "qwen4-fake", self.MIN_HIST, args_for(), work=self.d, label="needle")
+        self.assertIsNotNone(nwhy)
+        self.assertIsNone(nerr)
+        self.assertIn("refusal", diag["classification"])
+        self.assertNotIn("lost context", diag["classification"])
+
+    def test_a_finish_length_is_not_retried_as_a_miss(self):
+        srv = FakeServer(needle_mode="length")
+        self.addCleanup(srv.stop)
+        nwhy, _text, nerr, _pt, _ct, diag = LCC.needle_turn_with_live_retry(
+            srv.port, "qwen4-fake", self.MIN_HIST, args_for(), work=self.d, label="needle")
+        self.assertIsNotNone(nwhy)
+        self.assertIsNone(diag)
+        self.assertEqual(len(srv.needle_requests()), 1)
+
+    def test_dont_know_in_either_spelling_is_lost_context_not_refusal(self):
+        # (the naming must not flip on punctuation: neither form is a refusal)
+        self.assertFalse(LCC.looks_like_refusal("I don't know."))
+        self.assertFalse(LCC.looks_like_refusal("I do not know."))
+        self.assertFalse(LCC.looks_like_refusal("I don't know the reference number."))
+        self.assertIn("lost context", LCC.classify_needle_miss("I don't know.", "I do not know.", None))
+        self.assertTrue(LCC.looks_like_refusal("I can't share that."))
+
+    def test_a_wrong_needle_is_a_miss_and_is_saved(self):
+        import contextlib, io
+        srv = FakeServer(needle_mode="wrong")
+        self.addCleanup(srv.stop)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            ok, _hist, why, _exp, _mark, diag = LCC.grow_and_check_diag(
+                srv.port, "qwen4-fake", 1, CTX, args_for(), LOGS, work=self.d, label="grow-1")
+        self.assertFalse(ok)
+        self.assertIn("lost context", why)
+        self.assertEqual(len(srv.needle_requests()), 2)   # first + exactly one live retry
+        self.assertIn("ZULU-7-9999", buf.getvalue())
+        saved = json.loads(pathlib.Path(diag["saved"]).read_text(encoding="utf-8"))
+        self.assertEqual(saved["answer"], "The project's reference number is ZULU-7-9999.")
+
+    def test_a_server_that_ends_after_the_first_miss(self):
+        import contextlib, io
+        srv = FakeServer(needle_mode="miss_then_end")
+        self.addCleanup(srv.stop)
+        with contextlib.redirect_stdout(io.StringIO()):
+            nwhy, _text, nerr, _pt, _ct, diag = LCC.needle_turn_with_live_retry(
+                srv.port, "qwen4-fake", self.MIN_HIST, args_for(), work=self.d, label="needle")
+        self.assertIsNotNone(nwhy)          # the first miss still FAILs
+        self.assertIsNone(nerr)
+        self.assertIsNotNone(diag)
+        self.assertIsNotNone(diag["live_err"])   # the live retry got no answer: the server ended
+        self.assertTrue(diag["classification"].startswith("the live retry failed"))
+        # (a request against an already-ended server is a plain error, not a crash)
+        nwhy2, _t2, nerr2, _p2, _c2 = LCC.needle_turn(srv.port, "qwen4-fake", self.MIN_HIST, args_for())
+        self.assertIsNone(nwhy2)
+        self.assertIsNotNone(nerr2)
+
+    def test_fresh_retry_due_only_for_needle_gone_or_a_dead_live_retry(self):
+        gone = "the needle is gone: the context was truncated to fit or the restore lost it (the conversation must hold what its first turn planted)"
+        self.assertTrue(LCC.fresh_retry_due({"live_why": gone, "live_answer": "I do not know."}))
+        self.assertTrue(LCC.fresh_retry_due({"live_why": None, "live_answer": "", "live_err": "Connection refused"}))
+        self.assertFalse(LCC.fresh_retry_due({"live_why": None, "live_answer": f"ok {LCC.NEEDLE}"}))
+        self.assertFalse(LCC.fresh_retry_due({"live_why": "finish=length: the needle turn's answer was truncated (the budget 256 ran out - the needle turn asks for one line)", "live_answer": "The project's reference number is"}))
+        self.assertFalse(LCC.fresh_retry_due(None))
+
+    def test_fresh_server_retry_keeps_the_live_diagnosis_when_restart_fails(self):
+        diag = {"original_why": "the needle is gone", "first_answer": "I do not know.",
+                "live_answer": "I do not know.", "live_why": "the needle is gone",
+                "classification": "lost context: neither the live retry nor a fresh server recalled it"}
+        def boom():
+            raise RuntimeError("server will not start")
+        out = LCC.fresh_server_needle_retry(boom, 1, "qwen4-fake", self.MIN_HIST, args_for(), diag)
+        self.assertIn("lost context", out)
+        self.assertIn("the fresh-server retry could not restart the server", out)
+
+    def test_fresh_server_retry_refines_the_classification(self):
+        srv = FakeServer(needle_mode="miss_once")
+        self.addCleanup(srv.stop)
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            LCC.needle_turn(srv.port, "qwen4-fake", self.MIN_HIST, args_for())   # count 1: the miss
+            diag = {"original_why": "the needle is gone", "first_answer": "I do not know.",
+                    "live_answer": "I do not know.", "live_why": "the needle is gone",
+                    "classification": "lost context: neither the live retry nor a fresh server recalled it"}
+            calls = []
+            out = LCC.fresh_server_needle_retry(lambda: calls.append("restart"), srv.port,
+                                                "qwen4-fake", self.MIN_HIST, args_for(), diag)
+        self.assertEqual(calls, ["restart"])
+        self.assertIn("fresh server recalled", out)
 
 
 if __name__ == "__main__":

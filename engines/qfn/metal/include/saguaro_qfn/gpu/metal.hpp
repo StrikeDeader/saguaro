@@ -35,9 +35,14 @@ struct Grid {
 Error dispatch(Stream s, MTL::ComputePipelineState* p, const void* args, size_t arg_bytes, Grid threadgroups, Grid threads,
                size_t threadgroup_bytes = 0);
 
+/// For launches whose size grows with the conversation: closes the stream's command buffer, whose work was `units` of the
+/// launcher's own measure (0: not told), and how many units one buffer should hold, learned from those that ended.
+Error submit(Stream s, double units = 0);
+double units_per_buffer(Stream s);
+
 /// Counters for tests and the dispatch-cost budget.
 struct Stats {
-    uint64_t dispatches = 0, command_buffers = 0, blits = 0, host_syncs = 0;
+    uint64_t dispatches = 0, command_buffers = 0, blits = 0, host_syncs = 0, pauses = 0;
 };
 Stats stats();
 /// For tests: the next command buffer counts as failed; with `silent` it does not signal its event either.

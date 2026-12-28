@@ -12,15 +12,17 @@
 // does the same, so the two backends agree; the f32 accumulation is over one head's hd values, not the row).
 // There is no K/V store and no causality here - the tower reads one picture at a time and nothing of it is kept.
 //
-// Single-threaded on purpose.  This is the correctness reference and the fallback, not the production path: the
-// tower's speed is the card's (pixtral.cu) or the external vision process's (D-012), and a parallel CPU path would
-// be a second arithmetic to keep in step for no gate.  The plan's N1.6 row is the tower and its preprocessing; the
-// CPU lane's tiering is N0.8's and does not reach the vision pass.
+// Multi-threaded over independent rows (host-encode-stop-142 step 3): matmul rows, norm/rope rows, attention
+// (head, query) jobs and elementwise ranges are split across `threads` (0 = the host's lane count,
+// hardware_concurrency() / 2, as nc_model.cpp's lane_threads).  Each output element keeps the single accumulation
+// order above, so the answer is bit-identical for any thread count.
 #include "nemochonk/vision/pixtral.hpp"
 
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace nemochonk::vision {
@@ -40,11 +42,39 @@ inline float wval(const Mat& m, int64_t row, int64_t col) {
     return wf[col];
 }
 
+/// Run fn over contiguous [0, n) chunks on up to `threads` threads; inline when there is nothing to split.
+void parallel_for(int64_t n, int threads, const std::function<void(int64_t, int64_t)>& fn) {
+    if (n <= 0 || threads <= 1 || n < threads) {
+        if (n > 0) fn(0, n);
+        return;
+    }
+    const int64_t chunk = (n + threads - 1) / threads;
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(threads - 1));
+    for (int t = 1; t < threads; ++t) {
+        const int64_t lo = t * chunk;
+        if (lo >= n) break;
+        const int64_t hi = std::min(n, lo + chunk);
+        pool.emplace_back([&, lo, hi] { fn(lo, hi); });
+    }
+    fn(0, std::min(n, chunk));
+    for (auto& th : pool) th.join();
+}
+
+/// The encode's thread count: 0 (or less) is the host's lane count - half the cores, as nc_model.cpp's
+/// lane_threads - so the encode shares the machine with the experts' lanes instead of taking all of it.
+int resolve_threads(int threads) {
+    if (threads > 0) return threads;
+    const unsigned hw = std::thread::hardware_concurrency();
+    return static_cast<int>(std::max(1u, hw / 2));
+}
+
 /// y (T, N) = x (T, K) @ W^T + bias, W stored as N rows of K.  The dot is accumulated in double.
-void matmul(const Mat& m, const float* x, int64_t T, float* y, const float* bias) {
+void matmul(const Mat& m, const float* x, int64_t T, float* y, const float* bias, int threads) {
     const int64_t K = m.in;
     const int64_t N = m.out;
-    for (int64_t t = 0; t < T; ++t) {
+    parallel_for(T, threads, [&](int64_t t0, int64_t t1) {
+    for (int64_t t = t0; t < t1; ++t) {
         const float* xt = x + static_cast<size_t>(t) * static_cast<size_t>(K);
         float* yt = y + static_cast<size_t>(t) * static_cast<size_t>(N);
         for (int64_t o = 0; o < N; ++o) {
@@ -69,6 +99,7 @@ void matmul(const Mat& m, const float* x, int64_t T, float* y, const float* bias
             yt[o] = v;
         }
     }
+    });
 }
 
 }  // namespace
@@ -159,7 +190,12 @@ int64_t Tower::rows_of(int width, int height) const {
     return (static_cast<int64_t>(th) / geo_.factor()) * (static_cast<int64_t>(tw) / geo_.factor());
 }
 
-bool Tower::encode(const uint8_t* rgb, int width, int height, Answer& out, std::string& err) const {
+bool Tower::encode(const uint8_t* rgb, int width, int height, Answer& out, std::string& err,
+                   const std::atomic<bool>* abandon, int threads) const {
+    if (abandon && abandon->load()) {
+        err = "pixtral: encode abandoned";
+        return false;
+    }
     if (!rgb || width <= 0 || height <= 0) {
         err = "pixtral: no picture";
         return false;
@@ -183,10 +219,16 @@ bool Tower::encode(const uint8_t* rgb, int width, int height, Answer& out, std::
     }
     std::vector<float> chw(static_cast<size_t>(3) * static_cast<size_t>(h) * static_cast<size_t>(w), 0.0f);
     normalize_chw(rgb_f32.data(), w, h, geo_.mean, geo_.stdv, chw.data());
-    return encode_chw(chw.data(), w, h, out, err);
+    return encode_chw(chw.data(), w, h, out, err, abandon, threads);
 }
 
-bool Tower::encode_chw(const float* chw, int width, int height, Answer& out, std::string& err) const {
+bool Tower::encode_chw(const float* chw, int width, int height, Answer& out, std::string& err,
+                       const std::atomic<bool>* abandon, int threads_in) const {
+    const int threads = resolve_threads(threads_in);
+    if (abandon && abandon->load()) {
+        err = "pixtral: encode abandoned";
+        return false;
+    }
     if (!loaded()) {
         err = "pixtral: the tower has no weights";
         return false;
@@ -218,11 +260,13 @@ bool Tower::encode_chw(const float* chw, int width, int height, Answer& out, std
 
     std::vector<float> x(static_cast<size_t>(N) * static_cast<size_t>(D), 0.0f);
     std::vector<float> h(static_cast<size_t>(N) * static_cast<size_t>(D), 0.0f);
-    matmul(w_.patch_conv, patches.data(), N, h.data(), nullptr);
-    for (int64_t r = 0; r < N; ++r) {
-        rms_norm_row(h.data() + static_cast<size_t>(r) * static_cast<size_t>(D), w_.ln_pre.data(),
-                     x.data() + static_cast<size_t>(r) * static_cast<size_t>(D), D, geo_.eps);
-    }
+    matmul(w_.patch_conv, patches.data(), N, h.data(), nullptr, threads);
+    parallel_for(N, threads, [&](int64_t r0, int64_t r1) {
+        for (int64_t r = r0; r < r1; ++r) {
+            rms_norm_row(h.data() + static_cast<size_t>(r) * static_cast<size_t>(D), w_.ln_pre.data(),
+                         x.data() + static_cast<size_t>(r) * static_cast<size_t>(D), D, geo_.eps);
+        }
+    });
 
     // 2. the rotary table for this picture's patch grid
     std::vector<float> rope_cos, rope_sin;
@@ -237,75 +281,93 @@ bool Tower::encode_chw(const float* chw, int width, int height, Answer& out, std
     std::vector<float> gate(static_cast<size_t>(N) * static_cast<size_t>(F), 0.0f);
     std::vector<float> up(static_cast<size_t>(N) * static_cast<size_t>(F), 0.0f);
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
-    std::vector<float> scores(static_cast<size_t>(N), 0.0f);
 
     for (int il = 0; il < geo_.n_layer; ++il) {
+        if (abandon && abandon->load()) {   // per block: a stop ends the encode within one block
+            err = "pixtral: encode abandoned";
+            return false;
+        }
         const Layer& l = w_.layers[static_cast<size_t>(il)];
-        for (int64_t r = 0; r < N; ++r) {
-            rms_norm_row(x.data() + static_cast<size_t>(r) * static_cast<size_t>(D), l.attn_norm.data(),
-                         h.data() + static_cast<size_t>(r) * static_cast<size_t>(D), D, geo_.eps);
-        }
-        matmul(l.wq, h.data(), N, q.data(), nullptr);
-        matmul(l.wk, h.data(), N, k.data(), nullptr);
-        matmul(l.wv, h.data(), N, v.data(), nullptr);
-        for (int64_t p = 0; p < N; ++p) {
-            const float* cs = rope_cos.data() + static_cast<size_t>(p) * static_cast<size_t>(hd / 2);
-            const float* sn = rope_sin.data() + static_cast<size_t>(p) * static_cast<size_t>(hd / 2);
-            apply_rope2d(q.data() + static_cast<size_t>(p) * static_cast<size_t>(D), cs, sn, H, hd);
-            apply_rope2d(k.data() + static_cast<size_t>(p) * static_cast<size_t>(D), cs, sn, H, hd);
-        }
+        parallel_for(N, threads, [&](int64_t r0, int64_t r1) {
+            for (int64_t r = r0; r < r1; ++r) {
+                rms_norm_row(x.data() + static_cast<size_t>(r) * static_cast<size_t>(D), l.attn_norm.data(),
+                             h.data() + static_cast<size_t>(r) * static_cast<size_t>(D), D, geo_.eps);
+            }
+        });
+        matmul(l.wq, h.data(), N, q.data(), nullptr, threads);
+        matmul(l.wk, h.data(), N, k.data(), nullptr, threads);
+        matmul(l.wv, h.data(), N, v.data(), nullptr, threads);
+        parallel_for(N, threads, [&](int64_t p0, int64_t p1) {
+            for (int64_t p = p0; p < p1; ++p) {
+                const float* cs = rope_cos.data() + static_cast<size_t>(p) * static_cast<size_t>(hd / 2);
+                const float* sn = rope_sin.data() + static_cast<size_t>(p) * static_cast<size_t>(hd / 2);
+                apply_rope2d(q.data() + static_cast<size_t>(p) * static_cast<size_t>(D), cs, sn, H, hd);
+                apply_rope2d(k.data() + static_cast<size_t>(p) * static_cast<size_t>(D), cs, sn, H, hd);
+            }
+        });
 
-        // full bidirectional attention over the picture's own patches, one (head, query) a job
-        for (int64_t hi = 0; hi < H; ++hi) {
-            for (int64_t qi = 0; qi < N; ++qi) {
+        // full bidirectional attention over the picture's own patches, one (head, query) a job; the
+        // jobs split across threads, each keeping its own scores scratch (same dot/softmax order as one thread)
+        parallel_for(H * N, threads, [&](int64_t j0, int64_t j1) {
+            std::vector<float> sc(static_cast<size_t>(N));
+            for (int64_t j = j0; j < j1; ++j) {
+                const int64_t hi = j / N, qi = j % N;
                 const float* qv = q.data() + static_cast<size_t>(qi) * static_cast<size_t>(D) + hi * hd;
                 float mx = -std::numeric_limits<float>::infinity();
                 for (int64_t ki = 0; ki < N; ++ki) {
                     const float* kv = k.data() + static_cast<size_t>(ki) * static_cast<size_t>(D) + hi * hd;
                     float dot = 0.0f;
                     for (int64_t d = 0; d < hd; ++d) dot += qv[d] * kv[d];
-                    const float sc = dot * attn_scale;
-                    scores[static_cast<size_t>(ki)] = sc;
-                    if (sc > mx) mx = sc;
+                    const float s = dot * attn_scale;
+                    sc[static_cast<size_t>(ki)] = s;
+                    if (s > mx) mx = s;
                 }
                 double sum = 0.0;
                 for (int64_t ki = 0; ki < N; ++ki) {
-                    const float e = std::exp(scores[static_cast<size_t>(ki)] - mx);
-                    scores[static_cast<size_t>(ki)] = e;
+                    const float e = std::exp(sc[static_cast<size_t>(ki)] - mx);
+                    sc[static_cast<size_t>(ki)] = e;
                     sum += static_cast<double>(e);
                 }
                 const float inv = sum > 0.0 ? static_cast<float>(1.0 / sum) : 0.0f;
                 float* ov = attn.data() + static_cast<size_t>(qi) * static_cast<size_t>(D) + hi * hd;
                 for (int64_t d = 0; d < hd; ++d) ov[d] = 0.0f;
                 for (int64_t ki = 0; ki < N; ++ki) {
-                    const float p = scores[static_cast<size_t>(ki)] * inv;
+                    const float p = sc[static_cast<size_t>(ki)] * inv;
                     const float* vv = v.data() + static_cast<size_t>(ki) * static_cast<size_t>(D) + hi * hd;
                     for (int64_t d = 0; d < hd; ++d) ov[d] += p * vv[d];
                 }
             }
-        }
+        });
 
-        matmul(l.wo, attn.data(), N, proj.data(), nullptr);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += proj[i];
+        matmul(l.wo, attn.data(), N, proj.data(), nullptr, threads);
+        parallel_for(static_cast<int64_t>(x.size()), threads,
+                     [&](int64_t i0, int64_t i1) { for (int64_t i = i0; i < i1; ++i) x[static_cast<size_t>(i)] += proj[static_cast<size_t>(i)]; });
 
-        for (int64_t r = 0; r < N; ++r) {
-            rms_norm_row(x.data() + static_cast<size_t>(r) * static_cast<size_t>(D), l.ffn_norm.data(),
-                         h.data() + static_cast<size_t>(r) * static_cast<size_t>(D), D, geo_.eps);
-        }
-        matmul(l.w1, h.data(), N, gate.data(), nullptr);
-        matmul(l.w3, h.data(), N, up.data(), nullptr);
-        for (size_t i = 0; i < gate.size(); ++i) gate[i] = silu(gate[i]) * up[i];
-        matmul(l.w2, gate.data(), N, proj.data(), nullptr);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += proj[i];
+        parallel_for(N, threads, [&](int64_t r0, int64_t r1) {
+            for (int64_t r = r0; r < r1; ++r) {
+                rms_norm_row(x.data() + static_cast<size_t>(r) * static_cast<size_t>(D), l.ffn_norm.data(),
+                             h.data() + static_cast<size_t>(r) * static_cast<size_t>(D), D, geo_.eps);
+            }
+        });
+        matmul(l.w1, h.data(), N, gate.data(), nullptr, threads);
+        matmul(l.w3, h.data(), N, up.data(), nullptr, threads);
+        parallel_for(static_cast<int64_t>(gate.size()), threads, [&](int64_t i0, int64_t i1) {
+            for (int64_t i = i0; i < i1; ++i) gate[static_cast<size_t>(i)] = silu(gate[static_cast<size_t>(i)]) * up[static_cast<size_t>(i)];
+        });
+        matmul(l.w2, gate.data(), N, proj.data(), nullptr, threads);
+        parallel_for(static_cast<int64_t>(x.size()), threads,
+                     [&](int64_t i0, int64_t i1) { for (int64_t i = i0; i < i1; ++i) x[static_cast<size_t>(i)] += proj[static_cast<size_t>(i)]; });
     }
 
     // 4. the pre-mm-projector norm, then the merger, then the adapter
     if (!w_.pre_proj.empty()) {
         std::vector<float> nrm(static_cast<size_t>(N) * static_cast<size_t>(D), 0.0f);
-        for (int64_t r = 0; r < N; ++r) {
-            rms_norm_row(x.data() + static_cast<size_t>(r) * static_cast<size_t>(D), w_.pre_proj.data(),
-                         nrm.data() + static_cast<size_t>(r) * static_cast<size_t>(D), D, geo_.eps);
-        }
+        parallel_for(N, threads, [&](int64_t r0, int64_t r1) {
+            for (int64_t r = r0; r < r1; ++r) {
+                rms_norm_row(x.data() + static_cast<size_t>(r) * static_cast<size_t>(D), w_.pre_proj.data(),
+                             nrm.data() + static_cast<size_t>(r) * static_cast<size_t>(D), D, geo_.eps);
+            }
+        });
         x.swap(nrm);
     }
 
@@ -322,14 +384,16 @@ bool Tower::encode_chw(const float* chw, int width, int height, Answer& out, std
         merged.assign(static_cast<size_t>(N_m) * static_cast<size_t>(D) * static_cast<size_t>(merge * merge), 0.0f);
         merge_unfold(x.data(), ph, pw, D, merge, merged.data());
         feat.assign(static_cast<size_t>(N_m) * static_cast<size_t>(D), 0.0f);
-        matmul(w_.merger, merged.data(), N_m, feat.data(), nullptr);
+        matmul(w_.merger, merged.data(), N_m, feat.data(), nullptr, threads);
         adapter_in = feat.data();
     }
 
     std::vector<float> mid(static_cast<size_t>(N_m) * static_cast<size_t>(geo_.n_out), 0.0f);
     matmul(w_.adapter_in, adapter_in, N_m, mid.data(),
-           w_.adapter_b_in.empty() ? nullptr : w_.adapter_b_in.data());
-    for (size_t i = 0; i < mid.size(); ++i) mid[i] = gelu_sel(mid[i], geo_.gelu_tanh);
+           w_.adapter_b_in.empty() ? nullptr : w_.adapter_b_in.data(), threads);
+    parallel_for(static_cast<int64_t>(mid.size()), threads, [&](int64_t i0, int64_t i1) {
+        for (int64_t i = i0; i < i1; ++i) mid[static_cast<size_t>(i)] = gelu_sel(mid[static_cast<size_t>(i)], geo_.gelu_tanh);
+    });
     out.width = width;
     out.height = height;
     out.nx = static_cast<int>(nx);
@@ -337,7 +401,7 @@ bool Tower::encode_chw(const float* chw, int width, int height, Answer& out, std
     out.n_out = geo_.n_out;
     out.embd.assign(static_cast<size_t>(N_m) * static_cast<size_t>(geo_.n_out), 0.0f);
     matmul(w_.adapter_out, mid.data(), N_m, out.embd.data(),
-           w_.adapter_b_out.empty() ? nullptr : w_.adapter_b_out.data());
+           w_.adapter_b_out.empty() ? nullptr : w_.adapter_b_out.data(), threads);
     return true;
 }
 

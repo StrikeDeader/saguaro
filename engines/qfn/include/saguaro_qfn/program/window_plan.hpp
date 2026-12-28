@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace strata::program::window_plan {
@@ -72,18 +73,24 @@ inline int64_t launch_end_cell(int64_t pos, int max_t) { return pos + max_t + 1;
 /// (mtp.cpp's stage_round and chain_launch ask this very figure).
 inline int64_t drafter_end_cell(int64_t pos, int max_t) { return pos + max_t + 2; }
 
-/// The end cell a host-grow ASK uses for a row at `pos`: launch_end_cell, capped at the conversation's own
-/// limit - the state's max_cells, which session_init sizes to --max-context (generate.cpp's every call passes
-/// o.max_context).  host-small-141 point 3: the pump sizes a slot's need from slot_need below, CAPPED at
-/// max_context, so the slot is backed only to the limit; an UNCAPPED launch_end_cell ask at the very end of
-/// the context runs past that (a row's widest window reaches max_t past it), and verify.cpp's qsa_host_grow
-/// is refused by the arena's bound ("host copy is not backed") - which the pump holds the slot on to its
-/// 120 s memory end instead of the verdict's `length` (CTX-2).  The drafter's ask is capped the same way
-/// (mtp.cpp's host_backed_grow: min(end_cell, max_cells), "nothing is written past the K/V's end").  The cap
-/// binds only at the very end of the context: a row whose launch_end_cell is already <= max_context asks on
-/// unchanged, so it never lowers a legitimate ask.
+/// The one cap every host-grow ASK uses: `min(end_cell, max_cells)`, the conversation's own limit - the
+/// state's max_cells, which session_init sizes to --max-context (generate.cpp's every call passes
+/// o.max_context), not a pool or slot figure.  qfn-ask-cap-142 (B6, B7): both asks go through this - the
+/// verifier's (verify.cpp's host_grow_rows / host_grow_solo) and the drafter's (mtp.cpp's host_backed_grow).
+/// The pump sizes a slot's need from slot_need below, CAPPED at the limit, so the slot is backed only to the
+/// limit; an UNCAPPED ask at the very end of the context runs past that (a row's widest window reaches max_t
+/// past it), and qsa_host_grow is refused by the arena's bound ("host copy is not backed") - which the pump
+/// holds the slot on to its 120 s memory end instead of the verdict's `length` (CTX-2).  The cap binds only
+/// at the very end of the context: an ask already <= max_cells goes on unchanged, so it never lowers a
+/// legitimate ask.  Pure: no GPU, no environment read.
+inline int64_t cap_host_grow_ask(int64_t end_cell, int64_t max_cells) {
+    return std::min(end_cell, max_cells);
+}
+
+/// The end cell a host-grow ASK uses for a row at `pos`: launch_end_cell, capped by cap_host_grow_ask at the
+/// conversation's own limit (the state's max_cells; see there).
 inline int64_t host_grow_end_cell(int64_t pos, int max_t, int64_t max_context) {
-    return std::min(launch_end_cell(pos, max_t), max_context);
+    return cap_host_grow_ask(launch_end_cell(pos, max_t), max_context);
 }
 
 /// The cells a slot must have backed before its next window: what the verifier and then the drafter may ask from its
@@ -108,7 +115,7 @@ public:
 
     /// Brought up to `ids` and `next`.  `request` names the answer: within one the text only grows; a new one keeps the
     /// index when it continues the text it was made from.
-    void follow(const std::vector<int32_t>& ids, int32_t next, int64_t request) {
+    void follow(std::span<const int32_t> ids, int32_t next, int64_t request) {
         const std::vector<int32_t>& h = drafter_.history();
         const bool grows = request == request_ ? h.size() <= ids.size() + 1
                                                : h.size() <= ids.size() && std::equal(h.begin(), h.end(), ids.begin());
@@ -320,6 +327,13 @@ inline int accepted(int n_rows, const int32_t* pick, const int32_t* tok, const b
     while (k < n_rows && pick[k - 1] == tok[k] && !eos[k - 1] && produced + k + 1 <= max_new && p + k + 2 <= max_context)
         ++k;
     return k;
+}
+
+/// A draft round with `n` drafts landed has all the windows after it can take: `after` past the first draft below `sure`,
+/// or past `most` when they all clear it.  Asked as each draft lands, so that first one is `after` places back.
+template <class Prob>
+inline bool round_ends(int n, int after, int most, float sure, Prob&& prob) {
+    return after > 0 && n > after && (n - after > most || prob(n - 1 - after) < sure);
 }
 
 }  // namespace strata::program::window_plan

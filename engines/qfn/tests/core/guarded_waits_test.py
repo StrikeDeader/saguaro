@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-CALL = re.compile(r"\bcuda(DeviceSynchronize|Free|FreeHost|HostUnregister)\s*\(")
+CALL = re.compile(r"\bcuda(DeviceSynchronize|Free|FreeHost|HostUnregister|GraphExecDestroy)\s*\(")
 # tools and the paths a serving engine does not have beside its windows
 OUTSIDE = re.compile(r"(_bench|_parity|_main|_test)\.cpp$|/(dflash2|dmtp|remote_experts|native_dense|native_head|weights|graph)\.cpp$")
 bad = []

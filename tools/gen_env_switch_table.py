@@ -20,7 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "serve" / "env_switches.py"
-TREES = ("src", "engines")
+TREES = ("src", "engines", "models/qfn", "runtime/mem")   # (models/qfn, runtime/mem: what left generate.cpp)
 EXT = {".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hpp", ".inc", ".mm"}
 # saguaro_env("X") reads SAGUARO_X; getenv("SAGUARO_X") reads that name (std::getenv matches too)
 READS = (re.compile(r'\bsaguaro_env\s*\(\s*"([A-Za-z0-9_]+)"'),

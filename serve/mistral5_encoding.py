@@ -271,6 +271,37 @@ def render(messages, tools=None, add_generation_prompt: bool = False,
 
 
 # ---------------------------------------------------------------- the streaming answer parser
+def _offered_names(tools) -> list:
+    """The offered tool names: a namespace member's name is its namespace's dot its own, as the Glimmer
+    port's _schema_map reads them; a flat function is its own name."""
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        if t.get("type") == "namespace":
+            ns = str(t.get("name", ""))
+            for m in t.get("tools") or []:
+                mfn = (m.get("function") or m) if isinstance(m, dict) else m
+                if isinstance(mfn, dict) and mfn.get("name") is not None:
+                    out.append(ns + "." + str(mfn.get("name")))
+        else:
+            fn = t.get("function") or t
+            if isinstance(fn, dict) and fn.get("name") is not None:
+                out.append(str(fn.get("name")))
+    return out
+
+
+def _resolve_name(name: str, offered: list) -> str:
+    """As serve/glimmer_encoding.py's: a name that is not offered as written resolves only when the part
+    after its last dot is exactly one offered tool's leaf; a dotless name, an unknown leaf, or a leaf two
+    offered tools share goes through unchanged - never guess between two tools."""
+    if name in offered or "." not in name:
+        return name
+    leaf = name.rpartition(".")[2]
+    matches = [k for k in offered if k.rpartition(".")[2] == leaf]
+    return matches[0] if len(matches) == 1 else name
+
+
 class Mistral5Rewriter:
     """NemoChonk's output rewritten, as it streams, into what OutputParser reads (the DeepSeek / MiniMax /
     Inkling / Glimmer path: GLM's tool-call form with JSON values).  The model reasons inside [THINK] ...
@@ -287,10 +318,11 @@ class Mistral5Rewriter:
     out as the answer's as it is consumed (the announced call closed with what streamed); a call that is open
     at the end is left open for OutputParser.finish, which ends it the way it ends any model's."""
 
-    def __init__(self):
+    def __init__(self, tools: list | None = None):
         self.buf = ""
         self.mode = "text"          # text | name | args | ws
         self.open = True            # the parser starts in its reasoning state (NemoChonk always thinks)
+        self.offered = _offered_names(tools)
         self.name = ""
         self.announced = False      # <tool_call>NAME has gone out: the call is being streamed
         self.ast = "none"           # the arguments' scan: brace -> akey -> acolon -> aval -> astr -> ...
@@ -362,7 +394,7 @@ class Mistral5Rewriter:
                         if not name:
                             out += self._break_call(CALLS)      # ([TOOL_CALLS][ARGS]: no name - the marker is text's)
                         else:
-                            self.name, self.mode, self.ast = name, "args", "brace"
+                            self.name, self.mode, self.ast = _resolve_name(name, self.offered), "args", "brace"
                         continue
                     out += self._break_call(CALLS + self.buf[:i])
                     self.buf = self.buf[i:]                     # (the mark: re-read in the text state)

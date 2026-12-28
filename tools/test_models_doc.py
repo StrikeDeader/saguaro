@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""tools/test_models_doc.py - docs/MODELS.md lists what the setup really offers (the R5 audit, 1.2.5).
+"""tools/test_models_doc.py - each model's page in docs/models/ lists what the setup really offers (the R5 audit, 1.2.5).
 
-The setup's model and quant questions are the user's list; docs/MODELS.md is the page they read before picking one.
+The setup's model and quant questions are the user's list; the model pages are the pages they read before picking
+one, and docs/MODELS.md only points at them.
 Two checks, both read out of saguaro.py so the page cannot drift from it:
 
   * every model, and every quant or file set of it that the setup's question offers, is named on the page (the
@@ -24,18 +25,24 @@ import saguaro as maya  # noqa: E402
 import maya_quants as Q  # noqa: E402
 from families import ling as LINGF  # noqa: E402
 
+PAGES = {n: (ROOT / "docs" / "models" / n).read_text(encoding="utf-8") for n in (
+    "glm-5.3-flash.md", "deepseek-v4.1-flash.md", "minimax-m3.1-flash.md", "hy4-flash.md",
+    "ling-3.2-air.md", "inkling-2-mini.md", "qwen3.8-flash-next.md", "qwen4-35b-a3b.md",
+    "ernie-5.5-flash.md", "nemochonk.md", "glimmer.md")}
 DOC = (ROOT / "docs" / "MODELS.md").read_text(encoding="utf-8")
 FLAT = " ".join(DOC.split())                       # (a page's line wraps are not part of a sentence)
-SECTION = re.compile(r"^## (.+)$", re.M)
+
+
+PAGES_BY_HEADING = {}
 
 
 def section(heading):
-    """The page's text of one '## ' section, up to the next one."""
-    parts = SECTION.split(DOC)
-    for i in range(1, len(parts), 2):
-        if parts[i].strip() == heading:
-            return " ".join(parts[i + 1].split())
-    raise AssertionError(f"docs/MODELS.md has no '## {heading}' section")
+    """The text of one model's page, by its '## ' heading in docs/MODELS.md (commas dropped, so the context
+    menu matches whether the page writes 32768 or 32,768)."""
+    try:
+        return " ".join(PAGES[PAGES_BY_HEADING[heading]].split()).replace(",", "")
+    except KeyError:
+        raise AssertionError(f"docs/MODELS.md has no '## {heading}' section pointing at a model page")
 
 
 def glm_name(key):
@@ -52,7 +59,7 @@ def ds4_keys():
         list(maya.DS4_MORE_LISTED)
 
 
-# each offered quant, as docs/MODELS.md names it; a key with no name here fails the test, so a quant added to the
+# each offered quant, as its model page names it; a key with no name here fails the test, so a quant added to the
 # setup's question has to be written onto the page too (the audit's own mapping, page line by page line)
 DOC_NAMES = {
     ("deepseek", "maya-s"): "Maya-S", ("deepseek", "maya-xs"): "Maya-XS",
@@ -99,7 +106,7 @@ OFFERED = {
 }
 DOC_NAMES.update({("qwen4", f"{m}-{q}"): e["quants"][q]["type"] for m, e in maya.Q4F.models().items()
                   for q in e["quants"]})
-MODEL_NAMES = {"glm": "GLM-5.3", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1", "qfn": "Qwen3.8-Flash-Next",
+MODEL_NAMES = {"glm": "GLM-5.3", "deepseek": "DeepSeek-V4.1", "minimax": "MiniMax M3.1", "qfn": "Qwen3.8-Flash-Next",
                "hy4": "Hy4-Flash", "ik2": "Inkling 2 Mini", "ling": "Ling-3.2-air",
                "ernie": "ERNIE-5.5-Flash-Preview", "qwen4": "Qwen4-35B-A3B",
                "nemochonk": "NemoChonk", "glimmer": "Muse Glimmer 1.5 30B"}
@@ -107,21 +114,32 @@ HEADINGS = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "min
             "qfn": "Qwen3.8-Flash-Next (saguaro-qfn)", "hy4": "Hy4-Flash", "ik2": "Inkling 2 Mini",
             "ling": "Ling-3.2-air", "ernie": "ERNIE-5.5-Flash", "qwen4": "Qwen4 (saguaro-qfn)",
             "nemochonk": "NemoChonk", "glimmer": "Muse Glimmer 1.5 30B"}
+PAGE_FILES = {"glm": "glm-5.3-flash.md", "deepseek": "deepseek-v4.1-flash.md", "minimax": "minimax-m3.1-flash.md",
+              "qfn": "qwen3.8-flash-next.md", "hy4": "hy4-flash.md", "ik2": "inkling-2-mini.md",
+              "ling": "ling-3.2-air.md", "ernie": "ernie-5.5-flash.md", "qwen4": "qwen4-35b-a3b.md",
+              "nemochonk": "nemochonk.md", "glimmer": "glimmer.md"}
+PAGES_BY_HEADING.update({HEADINGS[f]: PAGE_FILES[f] for f in HEADINGS})
 CONTEXTS = {"glm": maya.CONTEXTS, "deepseek": maya.DS4_CONTEXTS, "minimax": maya.MM3_CONTEXTS,
             "qfn": maya.QFN_CONTEXTS, "hy4": maya.HY4F.CONTEXTS, "ik2": maya.IK2F.CONTEXTS,
             "ling": LINGF.CONTEXTS, "ernie": maya.ERNIE_CONTEXTS, "qwen4": maya.Q4F.catalog()["contexts"],
             "nemochonk": maya.NEMOCHONK_CONTEXTS, "glimmer": maya.GLIMMER_CONTEXTS}
-MENU = re.compile(r"its context menu: (\d+) to (\d+) tokens", re.I)
+MENU = re.compile(r"the menu runs from (\d+) to (\d+) tokens", re.I)
 
 
 class ModelsDoc(unittest.TestCase):
+    def test_models_md_points_at_every_page(self):
+        for family, heading in HEADINGS.items():
+            self.assertIn(f"## {heading}", DOC, f"docs/MODELS.md has no '## {heading}' section")
+            self.assertIn(f"](models/{PAGE_FILES[family]})", DOC,
+                          f"docs/MODELS.md does not link {family} to its page")
+
     def test_every_model_is_on_the_page(self):
         for family, name in MODEL_NAMES.items():
             self.assertIn(name, section(HEADINGS[family]),
                           f"{family} ({name}) is not named under its own '## ' heading")
             self.assertIn(family, maya.FAMILIES, f"{family} is not a model of the setup")
         self.assertEqual(len(MODEL_NAMES), len(maya.FAMILIES),
-                         "the setup gained or lost a model family: docs/MODELS.md and this test both need it")
+                         "the setup gained or lost a model family: the model pages and this test both need it")
 
     def test_every_offered_quant_is_on_the_page(self):
         for family, keys in OFFERED.items():
@@ -129,9 +147,9 @@ class ModelsDoc(unittest.TestCase):
             for fam, key in keys:
                 name = glm_name(key) if family == "glm" else DOC_NAMES.get((fam, key))
                 self.assertIsNotNone(name, f"the setup offers {Q.shown(fam, key)} but this test has no page name "
-                                           "for it: name it here and on docs/MODELS.md")
+                                           "for it: name it here and on the model page")
                 self.assertIn(name, text, f"the setup offers {Q.shown(fam, key)}; the '{HEADINGS[family]}' section "
-                                          "of docs/MODELS.md does not name it")
+                                          "of the model page does not name it")
 
     def test_no_undocumented_quant_slipped_into_a_question(self):
         """The lists this test reads are the setup's own: a quant that left MODELS_BY_HAND (or gained a place in a
@@ -149,11 +167,11 @@ class ModelsDoc(unittest.TestCase):
         for family, ctx in CONTEXTS.items():
             text = section(HEADINGS[family])
             hits = MENU.findall(text)
-            self.assertEqual(len(hits), 1, f"{HEADINGS[family]}: state its context menu once as "
+            self.assertEqual(len(hits), 1, f"{HEADINGS[family]} page: state its context menu once as "
                                            "'Its context menu: N to M tokens'")
             lo, hi = int(hits[0][0]), int(hits[0][1])
             self.assertEqual((lo, hi), (min(ctx), max(ctx)),
-                             f"{HEADINGS[family]}: docs/MODELS.md says {lo} to {hi}, the setup offers "
+                             f"{HEADINGS[family]} page says {lo} to {hi}, the setup offers "
                              f"{min(ctx)} to {max(ctx)}")
 
     def test_the_mac_menus_are_the_setups(self):
@@ -170,12 +188,12 @@ class ModelsDoc(unittest.TestCase):
 
     def test_platform_gates_are_said(self):
         """The two gates a user picks a model by: Hy4-Flash is offered on AMD without being the recommendation there,
-        and the Mac runs four of the models (GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4, Inkling 2 Mini)."""
+        and the Mac runs five of the models (GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4, Inkling 2 Mini, Muse Glimmer)."""
         self.assertIn("HY4_AMD_RECOMMENDED", section(HEADINGS["hy4"]),
-                      "docs/MODELS.md should say Hy4-Flash is offered on AMD and not recommended there")
+                      "the Hy4-Flash page should say it is offered on AMD and not recommended there")
         self.assertEqual(maya.HY4_AMD_RECOMMENDED, False)
         metal = [f for f in maya.FAMILIES if not maya.family_unavailable(f, "metal")]
-        self.assertEqual(sorted(metal), ["glm", "ik2", "qfn", "qwen4"])
+        self.assertEqual(sorted(metal), ["glimmer", "glm", "ik2", "qfn", "qwen4"])
         self.assertIn("METAL.md", FLAT)
 
 

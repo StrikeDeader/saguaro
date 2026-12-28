@@ -6,16 +6,24 @@
 // one step; a third request waits for a row; a cancel ends one row and not the other; a continuation reuses the
 // whole history; an edited reply reuses the reply-start checkpoint; park + restore over the resident limit; a
 // save to the session dir, a new store (a restart) and a continuation from the file; a seeded sampled request
-// repeats; stop / length; a bad prompt fails alone.
+// repeats; stop / length; a bad prompt fails alone; logprobs (host-logprobs-142): every written token's row -
+// the known logits' own log-softmax, penalties over the cell's window, drafted tokens, the k's clamp, a stop
+// token, and none at all when the request does not ask; the wire's sampling table's defaults as QFN's request
+// path reads them (an absent top_p is 1.0, not the Params struct's 0.95; min_p clamps to 0..1; penalty_last_n
+// caps at 4096).
+#include "../host_plan.hpp"
 #include "saguaro/conv/root.hpp"
 #include "saguaro/conv/store.hpp"
 #include "saguaro/mem/part_memory.hpp"
 #include "saguaro/sched/host_loop.hpp"
+#include "saguaro/sched/watchdog.hpp"
 #include "saguaro/serve/engine_server.hpp"
 #include "toy_family.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,8 +33,10 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -56,6 +66,7 @@ const char* g_seat = "";
 struct Rec : sched::Events {
     struct S {
         std::vector<int32_t> toks;
+        std::vector<saguaro::sample::LogprobRow> lps;   // host-logprobs-142: each written token's row, in write order
         std::string finish, mode, error;
         std::vector<int64_t> read;   // where each read call ended
         int64_t reused = -1, accepted = 0, offered = 0;
@@ -79,6 +90,10 @@ struct Rec : sched::Events {
         s[slot].toks.push_back(tok);
         reads.push_back(-1);
     }
+    void token_lp(int slot, int32_t tok, const saguaro::sample::LogprobRow& lp) override {
+        s[slot].lps.push_back(lp);
+        token(slot, tok);   // (as the default does: the token still lands in toks and reads)
+    }
     void done(int slot, int64_t, const char* finish, double, int64_t a, int64_t o) override {
         s[slot].finish = finish;
         s[slot].accepted = a;
@@ -98,13 +113,21 @@ struct Gate final : mem::PartMemory {
     explicit Gate(std::unique_ptr<mem::PartMemory> x) : m(std::move(x)) {}
     size_t cap = SIZE_MAX, card = 0;
     std::map<void*, size_t> sizes;
+    int alloc_budget = -1;   // >= 0: this many allocations pass, then every one refuses (until reset)
     void* alloc(int dev, size_t bytes) override {
+        if (alloc_budget >= 0) {
+            if (alloc_budget == 0) return nullptr;
+            --alloc_budget;
+        }
         if (short_ || (dev >= 0 && (bytes > cap || card > cap - bytes))) return nullptr;
         void* p = m->alloc(dev, bytes);
         if (p && dev >= 0) card += sizes[p] = bytes, most = std::max(most, card);
         return p;
     }
+    std::function<bool()> waits;   // a graph under way on the card needs this thread: a free here would never return
+    int hangs = 0, frees = 0;
     void release(void* p, int dev) override {
+        if (dev >= 0) ++frees, hangs += waits && waits();
         if (auto it = sizes.find(p); it != sizes.end()) card -= it->second, sizes.erase(it);
         m->release(p, dev);
     }
@@ -143,36 +166,106 @@ struct TestPicker final : saguaro::sample::WindowPicker {
 };
 
 // A model of several stages, played on the toy: a step begun is worked only at its finish(), so its rows, tokens and
-// window have to stand until then.  Steps land in order; `slow` ones are not landed when asked.
+// window have to stand until then.  Steps land in order; `slow` ones only after some questions.
 struct LanedModel final : sm::Model {
     std::unique_ptr<sm::Model> m;
     int n;
     bool slow = false;
+    int step_asks = 0;
     struct Under { const sm::SeqView* rows; const int32_t* tokens; sm::StepShape shape; sm::StepOut* out; std::vector<uint64_t> convs; };
     std::map<int, Under> under;
     std::deque<int> order;
     sm::StepShape largest{0, 0};
     int most = 0, finished = 0, fail_at = -1, wrong = 0;
+    bool refuse_lost = false;               // ... and its state is unknown
+    int refuse_at = -1, refused_rows = 0;   // from this begin() on the first step of several rows finds no memory for its last one
+    std::atomic<bool> gate_begin{false}, gate_begin_open{false}, begin_entered{false};
+    int begin_calls = 0;
     // a read under way: worked only at its read_finish(), so what it was given has to stand; it lands after `asks` questions
     bool beside = false, reading = false;
+    int lands = 0;
+    bool down = false;   // land(): what is under way needs the host's thread no more
+    bool waits() const { return !down && (!under.empty() || reading); }
+    bool land() override { return ++lands, down = true; }
     int asks = 0, asked = 0, reads = 0, fail_read = -1, steps_beside = 0;
     int64_t longest = 0;
     const sm::SeqView* read_row = nullptr;
     std::span<const int32_t> read_chunk_;
     sm::ReadCtx* read_ctx = nullptr;
     bool reads_beside() const override { return beside; }
+    bool yields = false;
+    bool reads_yield() const override { return yields; }
+    int64_t short_most = 0;
+    int64_t short_read() const override { return short_most; }
+    // no memory for a chat's read or step while `no_room` says so; several reads in one call, the refused ones left out
+    std::function<bool(const sm::SeqView&)> no_room;
+    inline static int next_together = 1;   // (the loop asks once, at its start)
+    int together = next_together, refused_reads = 0, shared_reads = 0;
+    std::span<ReadPart> parts;
+    int reads_together() const override { return together; }
+    sm::Status refused(const sm::SeqView& r) {
+        return no_room && no_room(r) ? (++refused_reads, sm::Status::wait("no VRAM for the rows (out of memory)")) : sm::Status{};
+    }
+    sm::Status read_begin(std::span<ReadPart> ps) override {
+        wrong += reading;
+        size_t in = 0;
+        for (ReadPart& p : ps) wrong += busy(p.row.conv), p.st = refused(p.row), in += p.st.ok;
+        if (in == 0) return ps[0].st;
+        reading = true, down = false, parts = ps, over.clear(), asked = 0, ++shared_reads;
+        return {};
+    }
     sm::Status read_begin(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
         wrong += reading || busy(r.conv) || x.decode_share <= 0;
-        reading = true, read_row = &r, read_chunk_ = c, read_ctx = &x, asked = 0;
+        if (sm::Status s = refused(r); !s.ok) return s;
+        reading = true, down = false, read_row = &r, read_chunk_ = c, read_ctx = &x, asked = 0;
         longest = std::max(longest, (int64_t) c.size());
         return {};
     }
-    bool read_landed() override { return wrong += !reading, ++asked > asks; }
+    // the watchdog's cases: a step or a read that does not land until *stand
+    const std::atomic<bool>* stand = nullptr;
+    int stand_step = -1;
+    bool stand_read = false;
+    bool stands(bool here) const { return here && stand && !stand->load(); }
+    bool read_landed() override { return wrong += !reading, ++asked > asks && !stands(stand_read); }
     sm::Status read_finish() override {
         wrong += !reading;
         reading = false;
         if (++reads == fail_read) return sm::Status::fail("this read fails");
+        if (!parts.empty()) {
+            for (ReadPart& p : std::exchange(parts, {}))
+                if (p.st.ok && !over.count(&p)) p.st = m->prefill(p.row, p.chunk, *p.ctx);
+            return {};
+        }
         return m->prefill(*read_row, read_chunk_, *read_ctx);
+    }
+    int early = 0;                      // so many parts of a shared read are through one after the other, 20 questions apart
+    std::set<const ReadPart*> over;
+    bool read_part_over(ReadPart& p) override {
+        wrong += !reading || &p < parts.data() || &p >= parts.data() + parts.size();
+        if (over.count(&p)) return true;
+        if (!p.st.ok || (int) over.size() >= early || asked < 20 * (int) (over.size() + 1)) return false;
+        over.insert(&p);
+        p.st = m->prefill(p.row, p.chunk, *p.ctx);
+        return true;
+    }
+    // `behind`: what a step leaves in the fixed parts stands there only after settle(), or at the chat's next call
+    bool behind = false;
+    int settled_late = 0;
+    struct Late { void* at; std::vector<uint8_t> bytes; };
+    std::map<uint64_t, std::vector<Late>> late;
+    void hold_back(const sm::SeqView& r) {
+        std::vector<Late>& v = late[r.conv];
+        for (const size_t i : {(size_t) 1, (size_t) 2}) {   // ("acc", "win")
+            const sm::PartRegion& p = r.kv.parts[i].vram.base ? r.kv.parts[i].vram : r.kv.parts[i].host;
+            v.push_back({p.base, {(const uint8_t*) p.base, (const uint8_t*) p.base + p.bytes}});
+            std::memset(p.base, 0xA5, p.bytes);
+        }
+    }
+    void settle(uint64_t conv) override {
+        const auto it = late.find(conv);
+        if (it == late.end()) return;
+        for (const Late& x : it->second) std::memcpy(x.at, x.bytes.data(), x.bytes.size());
+        late.erase(it), ++settled_late;
     }
     LanedModel(std::unique_ptr<sm::Model> inner, int lanes) : m(std::move(inner)), n(lanes) {}
     bool busy(uint64_t conv) const {
@@ -181,8 +274,35 @@ struct LanedModel final : sm::Model {
         return false;
     }
     sm::Status bind(const BindInput& in) override { return m->bind(in); }
+    // a lone call in pieces, every card's copy on a thread of its own; at `cut` card 1 has not made its copy yet
+    int piece = 0, cut = 0;
+    bool cut_fails = false;
+    sm::Status pieces(sm::SeqView r, std::span<const int32_t> c, sm::ReadCtx& x) {
+        for (int64_t at = 0, n = (int64_t) c.size(); at < n;) {
+            const int64_t k = std::min<int64_t>(piece, n - at);
+            sm::ReadCtx y = x;
+            if (at + k < n) y.logits = nullptr;
+            if (sm::Status s = m->prefill(r, c.subspan((size_t) at, (size_t) k), y); !s.ok) return s;
+            at += k, r.pos += k;
+            const bool now = cut > 0 && at >= cut;
+            const sm::PartRegion& h = r.kv.parts[3].host;
+            std::thread a([&] { x.card_at(0, at, {}); }), b([&] { if (!now) x.card_at(1, at, {}); });
+            x.card_at(-1, at, {(const uint8_t*) h.base, h.bytes});
+            a.join(), b.join();
+            if (!now) continue;
+            cut = 0;
+            if (cut_fails) return sm::Status::fail("this read fails");
+            sm::Status s;
+            s.stopped = true, s.done = at;
+            return s;
+        }
+        return {};
+    }
     sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
         wrong += busy(r.conv) || reading;
+        if (sm::Status s = refused(r); !s.ok) return s;
+        settle(r.conv);
+        if (piece > 0 && x.card_at) return pieces(r, c, x);
         return m->prefill(r, c, x);
     }
     sm::Status decode(const sm::Step& s, sm::StepOut& o) override { return ++wrong, m->decode(s, o); }
@@ -190,24 +310,38 @@ struct LanedModel final : sm::Model {
     int lanes() const override { return n; }
     sm::Status reserve(const sm::StepShape& s) override { return largest = s, sm::Status{}; }
     sm::Status begin(int lane, const sm::Step& s, sm::StepOut& o) override {
+        if (++begin_calls == 1 && gate_begin.load()) {
+            begin_entered.store(true);
+            for (int i = 0; i < 5000 && !gate_begin_open.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (refuse_at >= 0 && begin_calls >= refuse_at && refused_rows == 0 && s.shape.rows > 1) {
+            ++refused_rows, o.refused = s.shape.rows - 1, o.lost = refuse_lost;
+            return sm::Status::fail("no VRAM is left on card 0 for the conversation's window (out of memory)");
+        }
+        for (int i = 0; i < s.shape.rows; ++i)
+            if (sm::Status st = refused(s.rows[(size_t) i]); !st.ok) return o.refused = i, st;
         wrong += lane < 0 || lane >= n || under.count(lane) || s.shape.rows > largest.rows || s.shape.width > largest.width;
         Under u{s.rows.data(), s.tokens.data(), s.shape, &o, {}};
-        for (const sm::SeqView& r : s.rows) wrong += busy(r.conv) || (reading && read_row->conv == r.conv), u.convs.push_back(r.conv);
+        for (const sm::SeqView& r : s.rows) wrong += busy(r.conv) || (reading && parts.empty() && read_row->conv == r.conv), u.convs.push_back(r.conv);
         steps_beside += reading;
-        under[lane] = u;
+        under[lane] = u, down = false;
         order.push_back(lane);
         most = std::max(most, (int) under.size());
         return {};
     }
-    bool landed(int lane) override { return wrong += !under.count(lane), !slow; }
+    bool landed(int lane) override { return wrong += !under.count(lane), !slow || ++step_asks % 4 == 0; }
     sm::Status finish(int lane) override {
+        while (stands(finished + 1 == stand_step)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (order.empty() || order.front() != lane) return ++wrong, sm::Status::fail("a step finished out of order");
         const Under u = under[lane];
         under.erase(lane);
         order.pop_front();
         if (++finished == fail_at) return sm::Status::fail("this step fails");
         sm::HandleSet hs;
-        return m->decode({{u.rows, (size_t) u.shape.rows}, {u.tokens, (size_t) (u.shape.rows * u.shape.width)}, u.shape, {}, hs}, *u.out);
+        for (int i = 0; i < u.shape.rows; ++i) settle(u.rows[i].conv);
+        const sm::Status s = m->decode({{u.rows, (size_t) u.shape.rows}, {u.tokens, (size_t) (u.shape.rows * u.shape.width)}, u.shape, {}, hs}, *u.out);
+        for (int i = 0; behind && s.ok && i < u.shape.rows; ++i) hold_back(u.rows[i]);
+        return s;
     }
 };
 
@@ -253,7 +387,9 @@ struct Rig {
         store->load_dir();
         loop = std::make_unique<sched::HostLoop>(*model, spec, *store, *mem, hc, ev);
     }
-    void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0) {
+    void submit(int slot, std::vector<int32_t> prompt, int max_new, int32_t stop = -1, double temp = 0, uint64_t seed = 0,
+                int lp_top = -1, int last_n = 0, float rep = 1.0f, float freq = 0.0f, float pres = 0.0f,
+                int64_t root_doc = -1) {
         sched::Submit s;
         s.slot = slot;
         s.prompt = std::move(prompt);
@@ -261,6 +397,12 @@ struct Rig {
         s.params.greedy = temp <= 0;
         s.params.temperature = (float) temp;
         s.params.seed = seed;
+        s.lp_top = lp_top;   // host-logprobs-142: the request's logprobs=<n> (-1: it asked none)
+        s.params.penalty_last_n = last_n;
+        s.params.penalty_repeat = rep;
+        s.params.penalty_freq = freq;
+        s.params.penalty_present = pres;
+        s.root_doc = root_doc;
         if (stop >= 0) s.stop = {stop};
         loop->submit(std::move(s));
     }
@@ -416,7 +558,7 @@ void memory_cases(bool device) {
             const int draft = how & 1 ? 3 : 0, lanes = how & 2 ? 2 : 1;
             Rig r(device, 3, draft, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,
                   [](conv::StoreConfig&, sched::HostConfig& hc) { hc.stuck_ms = 20000; }, lanes);
-            if (lanes > 1) static_cast<LanedModel&>(*r.model).slow = true;
+            if (lanes > 1) static_cast<LanedModel&>(*r.model).slow = static_cast<LanedModel&>(*r.model).behind = true;
             r.mem->cap = r.mem->card + one + one / 2;
             const std::vector<int32_t> p[3] = {p1, p2, p3};
             for (int s = 0; s < n; ++s) r.submit(s, p[s], 300);
@@ -425,8 +567,23 @@ void memory_cases(bool device) {
                 CHECK(r.ev.s[s].finish == "length" && r.ev.s[s].error.empty() && r.ev.s[s].toks == toy::toy_greedy(p[s], 300));
             CHECK(r.loop->stats().held > 0 && r.loop->stats().paused > 0 && r.loop->stats().memory_ends == 0);
             CHECK(r.ev.s[n - 1].held);
-            if (lanes > 1) CHECK(static_cast<LanedModel&>(*r.model).wrong == 0 && static_cast<LanedModel&>(*r.model).most == 2);
+            if (lanes > 1) CHECK(static_cast<LanedModel&>(*r.model).wrong == 0 && static_cast<LanedModel&>(*r.model).most == 2 &&
+                                 static_cast<LanedModel&>(*r.model).settled_late > 0);
         }
+    }
+    for (const int n : {2, 3}) {   // the model finds no room for any step (no chat's cells move): the newest pauses, and what its last step left goes with it
+        Rig r(device, 3, 3, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.stuck_ms = 20000; }, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.behind = true;
+        const std::vector<int32_t> p[3] = {p1, p2, p3};
+        for (int s = 0; s < n; ++s) r.submit(s, p[s], 300);
+        const auto out = [&] { bool all = true; for (int s = 0; s < n; ++s) all &= r.ev.s[s].toks.size() >= 40; return all; };
+        for (int i = 0; i < 4000 && !out(); ++i) r.loop->step();
+        m.no_room = [&](const sm::SeqView&) { return r.loop->stats().paused == 0; };
+        r.run();
+        for (int s = 0; s < n; ++s) CHECK(r.ev.s[s].finish == "length" && r.ev.s[s].error.empty() && r.ev.s[s].toks == toy::toy_greedy(p[s], 300));
+        CHECK(r.loop->stats().paused > 0 && r.loop->stats().memory_ends == 0 && m.wrong == 0);
     }
     {   // a new chat finds no room beside a running one: it waits for it, never an error
         Rig r(device, 2, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,
@@ -480,6 +637,422 @@ void memory_cases(bool device) {
         r.loop->cancel(0);
         r.loop->step();
         CHECK(r.ev.s[0].finish == "cancel" && r.loop->idle());
+    }
+}
+
+// SAGUARO_HOST_WAIT_ON_SHORTFALL: past the floor a chat holds its row and retries, past the old stuck_ms too;
+// only length at max_context, a cancel, or a need that is not a memory shortage (a prompt past the context)
+// ends it.  The Rig's stuck_ms is 60 ms, so every capped wait below runs longer than it: without the switch
+// these answers end "memory" and the checks fail.
+void wait_shortfall_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), wait on shortfall" : "host seat, wait on shortfall";
+    const auto p1 = prompt_of(31, 20), p2 = prompt_of(32, 24), p3 = prompt_of(33, 22);
+    auto set = [](conv::StoreConfig&, sched::HostConfig& hc) { hc.wait_on_shortfall = true; };
+    auto drive = [](Rig& r, int ms) {   // step, sleeping, for about ms - past stuck_ms (60) and retry_ms (5)
+        const auto t0 = std::chrono::steady_clock::now();
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < ms)
+            r.loop->step(), std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    auto until_held = [&](Rig& r, int slot) {
+        for (int i = 0; i < 2000 && !r.ev.s[slot].held; ++i)
+            r.loop->step(), std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(r.ev.s[slot].held);
+    };
+    {   // waits, gets room, goes on: a new chat holds beside a running one, past stuck_ms, then both finish
+        Rig r(device, 2, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, set);
+        r.submit(0, p1, 300);
+        for (int i = 0; i < 100; ++i) r.loop->step();
+        r.mem->cap = r.mem->card;
+        r.submit(1, p2, 5);
+        until_held(r, 1);
+        drive(r, 120);
+        CHECK(r.ev.s[1].held && r.ev.s[1].toks.empty() && r.ev.s[1].finish.empty() && r.ev.s[1].error.empty());
+        CHECK(r.loop->stats().memory_ends == 0);
+        r.mem->cap = SIZE_MAX;
+        r.run();
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(p1, 300) && r.ev.s[1].toks == toy::toy_greedy(p2, 5));
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[1].finish == "length" && r.loop->stats().memory_ends == 0);
+    }
+    {   // never gets room: alone, capped, it still waits after stuck_ms - no "memory" end, no idle loop
+        Rig r(device, 2, 3, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, set);
+        r.submit(0, p1, 300);
+        while (r.ev.s[0].toks.size() < 40) r.loop->step();
+        r.mem->cap = r.mem->card;
+        until_held(r, 0);
+        drive(r, 150);
+        CHECK(r.ev.s[0].finish.empty() && r.ev.s[0].error.empty() && r.ev.s[0].held && !r.loop->idle());
+        CHECK(r.loop->stats().memory_ends == 0);
+        r.mem->cap = SIZE_MAX;
+        r.run();
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].toks == toy::toy_greedy(p1, 300) &&
+              r.loop->stats().memory_ends == 0);
+    }
+    {   // cancelled while waiting: the cancel, not the shortfall, ends it
+        Rig r(device, 2, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, set);
+        r.submit(0, p1, 300);
+        while (r.ev.s[0].toks.size() < 40) r.loop->step();
+        r.mem->cap = r.mem->card;
+        until_held(r, 0);
+        drive(r, 80);
+        CHECK(r.ev.s[0].finish.empty());
+        r.loop->cancel(0);
+        r.loop->step();
+        CHECK(r.ev.s[0].finish == "cancel" && r.loop->idle() && r.loop->stats().memory_ends == 0);
+    }
+    {   // two (three) chats waiting: the card refuses every allocation, so pausing one frees nothing
+        // usable - all hold, past stuck_ms, and all go on whole once it answers again
+        Rig r(device, 3, 3, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, set);
+        const std::vector<int32_t> p[3] = {p1, p2, p3};
+        for (int s = 0; s < 3; ++s) r.submit(s, p[s], 300);
+        for (int i = 0; i < 2000 && (r.ev.s[0].toks.size() < 40 || r.ev.s[1].toks.size() < 40 || r.ev.s[2].toks.size() < 40); ++i)
+            r.loop->step();
+        r.mem->short_ = true;
+        for (int s = 0; s < 3; ++s) until_held(r, s);
+        drive(r, 120);
+        for (int s = 0; s < 3; ++s) CHECK(r.ev.s[s].finish.empty() && r.ev.s[s].error.empty() && r.ev.s[s].held);
+        CHECK(r.loop->stats().memory_ends == 0 && r.loop->stats().paused > 0);
+        r.mem->short_ = false;
+        r.run();
+        for (int s = 0; s < 3; ++s)
+            CHECK(r.ev.s[s].finish == "length" && r.ev.s[s].toks == toy::toy_greedy(p[s], 300));
+        CHECK(r.loop->stats().memory_ends == 0);
+    }
+    {   // nothing can ever make room: a prompt past max_cells is refused at admission, never held, never waited
+        Rig r(device, 1, 0, 4, 64, "", 7, -1, /*max_cells=*/32, nullptr, 2048, set);
+        r.submit(0, prompt_of(51, 32), 5);
+        r.run();
+        CHECK(r.ev.s[0].finish == "error" && !r.ev.s[0].error.empty() && !r.ev.s[0].held && r.loop->idle());
+    }
+}
+
+// The model finds no memory for a read or a step before anything of it runs: that chat waits, keeps its conversation and
+// goes on when there is room; the others of a shared read are read.
+void refused_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), refused" : "host seat, refused";
+    const auto p0 = prompt_of(70, 60);
+    for (const bool shared : {false, true})
+        for (const bool beside : {false, true}) {
+            LanedModel::next_together = shared ? 4 : 1;
+            Rig r(device, 4, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048,
+                  [](conv::StoreConfig&, sched::HostConfig& hc) { hc.stuck_ms = 5000, hc.decode_share = 1; }, 2);
+            LanedModel::next_together = 1;
+            LanedModel& m = static_cast<LanedModel&>(*r.model);
+            m.beside = beside || shared;
+            r.submit(0, p0, 8);
+            r.run();
+            const auto next = cat(cat(p0, toy::toy_greedy(p0, 8)), prompt_of(71, 30));   // a second turn: the state to lose
+            uint64_t conv = r.store->records().at(0)->id;
+            bool full = true;
+            m.no_room = [&](const sm::SeqView& v) { return full && v.conv == conv; };
+            if (beside) {
+                r.submit(3, prompt_of(74, 12), 400);
+                while (r.ev.s[3].toks.empty()) r.loop->step();
+            }
+            r.ev.s[0] = {};
+            r.submit(0, next, 6);
+            r.submit(1, prompt_of(72, 50), 6);
+            r.submit(2, prompt_of(73, 45), 6);
+            for (int i = 0; i < 20000 && (r.ev.s[1].finish.empty() || r.ev.s[2].finish.empty()); ++i)
+                if (!r.loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            for (int i = 1; i < 3; ++i) CHECK(r.ev.s[i].toks == toy::toy_greedy(prompt_of(71 + i, i == 1 ? 50 : 45), 6));
+            CHECK(r.ev.s[0].held && r.ev.s[0].finish != "error" && m.refused_reads > 0 && (m.shared_reads > 0) == shared);
+            full = false;
+            r.run();
+            CHECK(r.ev.s[0].error.empty() && r.ev.s[0].reused == (int64_t) p0.size() + 7 && r.ev.s[0].toks == toy::toy_greedy(next, 6));
+            CHECK(m.wrong == 0 && r.loop->stats().memory_ends == 0);
+        }
+    {   // a step's row that is refused: the others step meanwhile
+        Rig r(device, 3, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.stuck_ms = 5000; }, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        for (int i = 0; i < 3; ++i) r.submit(i, prompt_of(80 + i, 12), 60);
+        while (r.ev.s[2].toks.size() < 10) r.loop->step();
+        bool full = true;
+        uint64_t conv = r.store->records().at(1)->id;
+        m.no_room = [&](const sm::SeqView& v) { return full && v.conv == conv; };
+        int ended = 0;
+        for (int i = 0; i < 20000 && ended < 2; ++i) {
+            r.loop->step();
+            ended = 0;
+            for (int s = 0; s < 3; ++s) ended += !r.ev.s[s].finish.empty();
+        }
+        full = false;
+        r.run();
+        for (int i = 0; i < 3; ++i) CHECK(r.ev.s[i].error.empty() && r.ev.s[i].toks == toy::toy_greedy(prompt_of(80 + i, 12), 60));
+        CHECK(ended == 2 && m.refused_reads > 0 && m.wrong == 0 && r.loop->stats().memory_ends == 0);
+    }
+    for (int k = 0; k < 6; ++k) {   // never any room for several that are tried in one call: they do not wait for each other for ever
+        const int chats = 2 + k / 2;
+        const bool steps = k % 2;
+        LanedModel::next_together = 4;
+        Rig r(device, chats, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig& sc, sched::HostConfig& hc) { hc.decode_share = 1, sc.keep_bytes = 0; }, 2, 2);
+        LanedModel::next_together = 1;
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = true;
+        if (!steps) m.no_room = [](const sm::SeqView&) { return true; };
+        for (int i = 0; i < chats; ++i) r.submit(i, prompt_of(90 + i, 40), 60);
+        if (steps) {
+            while (r.ev.s[0].toks.size() < 5 || r.ev.s[chats - 1].toks.size() < 5) r.loop->step();
+            m.no_room = [](const sm::SeqView&) { return true; };
+        }
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(3);   // (stuck_ms is 60)
+        while (!r.loop->idle() && std::chrono::steady_clock::now() < until)
+            if (!r.loop->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        CHECK(r.loop->idle() && m.refused_reads > 0 && r.loop->stats().memory_ends == (uint64_t) chats);
+        m.no_room = {};
+        r.run();
+    }
+    {   // short prompts read in one call: each answers once its own tokens are through, and one that is cancelled then leaves the others alone
+        LanedModel::next_together = 4;
+        Rig r(device, 4, 0, 8, 64, "", 40, -1, toy::kContext, nullptr, 2048, [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1; }, 2);
+        LanedModel::next_together = 1;
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = true, m.early = 2, m.asks = 400, m.short_most = 32;   // (no stop for the checkpoint: one call)
+        for (int i = 0; i < 4; ++i) r.submit(i, prompt_of(110 + i, 20), 30);
+        while (r.ev.s[1].toks.size() < 5) r.loop->step();
+        CHECK(m.reading && m.shared_reads == 1 && !r.ev.s[0].toks.empty() && r.ev.s[2].toks.empty() && r.ev.s[3].toks.empty());
+        r.loop->cancel(0);
+        while (r.ev.s[0].finish.empty() && m.reading) r.loop->step();
+        CHECK(m.reading && !r.ev.s[0].finish.empty());
+        r.run();
+        for (int i = 1; i < 4; ++i) CHECK(r.ev.s[i].error.empty() && r.ev.s[i].toks == toy::toy_greedy(prompt_of(110 + i, 20), 30));
+        CHECK(m.wrong == 0 && m.steps_beside > 0);
+    }
+    for (const bool lost : {false, true}) {   // refused for good before anything ran: the chat ends, its conversation stays unless its state is unknown
+        Rig r(device, 4, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        for (int i = 0; i < 4; ++i) r.submit(i, prompt_of(94 + i, 20), 30);
+        while (r.ev.s[3].toks.size() < 5) r.loop->step();
+        m.refuse_lost = lost, m.refuse_at = m.begin_calls + 1;
+        r.run();
+        int ended = 0;
+        for (int i = 0; i < 4; ++i) {
+            ended += !r.ev.s[i].error.empty();
+            CHECK(!r.ev.s[i].error.empty() || r.ev.s[i].toks == toy::toy_greedy(prompt_of(94 + i, 20), 30));
+        }
+        CHECK(ended == 1 && m.refused_rows == 1 && r.store->records().size() == (lost ? 3u : 4u));
+    }
+    for (const bool steps : {false, true}) {   // no room while idle chats sit on the card: the longest idle ones leave it, one a refusal, and nobody waits
+        Rig r(device, 1, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        std::vector<conv::Record*> idle;
+        for (int i = 0; i < 5; ++i) {
+            r.ev.s[0] = {};
+            r.submit(0, prompt_of(60 + i, 30), 6);
+            r.run();
+            idle.push_back(r.store->records().back());
+        }
+        idle[1]->root = true;   // (a shared opening is not an idle chat)
+        const auto on_card = [&] {
+            int n = 0;
+            for (const conv::Record* x : idle) n += x->tier == conv::Tier::device;
+            return n;
+        };
+        CHECK(on_card() == 5);
+        if (!steps) m.no_room = [&](const sm::SeqView&) { return on_card() > 3; };
+        r.ev.s[0] = {};
+        r.submit(0, prompt_of(69, 30), 40);
+        while (r.ev.s[0].toks.size() < 5 && !r.loop->idle()) r.loop->step();
+        if (steps) m.no_room = [&](const sm::SeqView&) { return on_card() > 3; };
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(prompt_of(69, 30), 40));
+        CHECK(m.refused_reads == 2 && r.loop->stats().held == 0 && r.loop->stats().memory_ends == 0 && m.wrong == 0);
+        CHECK(idle[0]->tier == conv::Tier::host && idle[1]->tier == conv::Tier::device && idle[2]->tier == conv::Tier::host && on_card() == 3);
+        m.no_room = {}, idle[1]->root = false;
+        r.ev.s[0] = {};
+        r.submit(0, cat(cat(prompt_of(60, 30), toy::toy_greedy(prompt_of(60, 30), 6)), prompt_of(68, 9)), 6);
+        r.run();
+        CHECK(r.ev.s[0].reused >= 30 && r.ev.s[0].toks == toy::toy_greedy(cat(cat(prompt_of(60, 30), toy::toy_greedy(prompt_of(60, 30), 6)), prompt_of(68, 9)), 6));
+    }
+    {   // never any room, alone: it ends with the reason after stuck_ms, its conversation kept
+        Rig r(device, 1, 0, 8, 64, "", 20, -1, toy::kContext, nullptr, 2048, {}, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        r.submit(0, p0, 8);
+        r.run();
+        m.no_room = [](const sm::SeqView&) { return true; };
+        const auto next = cat(cat(p0, toy::toy_greedy(p0, 8)), prompt_of(71, 30));
+        r.ev.s[0] = {};
+        r.submit(0, next, 6);
+        r.run();
+        CHECK(r.ev.s[0].error.find("out of memory") != std::string::npos && r.loop->stats().memory_ends == 1 && r.loop->stats().held == 1);
+        m.no_room = {};
+        r.ev.s[0] = {};
+        r.submit(0, next, 6);
+        r.run();
+        CHECK(r.ev.s[0].reused == (int64_t) p0.size() + 7 && r.ev.s[0].toks == toy::toy_greedy(next, 6));
+    }
+}
+
+// A chat at rest gives its card memory back after idle_give_s, never earlier, and goes on from its RAM copy.
+void rest_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), rest" : "host seat, rest";
+    using namespace std::chrono;
+    const auto p1 = prompt_of(61, 60), p2 = prompt_of(62, 30);
+    for (const double give : {300.0, 0.0}) {
+        auto now = steady_clock::now();
+        Rig r(device, 2, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            sc.clock = [&now] { return now; };
+            hc.idle_give_s = give;
+        });
+        const auto on_card = [&] {
+            int n = 0;
+            for (const conv::Record* x : r.store->records()) n += x->tier == conv::Tier::device;
+            return n;
+        };
+        r.submit(0, p1, 8);
+        r.run();
+        now += seconds(200);
+        r.submit(0, p2, 8);
+        r.run();
+        CHECK(!r.loop->step() && on_card() == 2);
+        now += seconds(99);   // 299 s and 99 s
+        CHECK(!r.loop->step() && on_card() == 2);
+        now += seconds(1);
+        CHECK(r.loop->step() == (give > 0) && on_card() == (give > 0 ? 1 : 2) && r.store->stats().parks == (give > 0 ? 1u : 0u));
+        CHECK(!r.loop->step());
+        now += seconds(200);
+        CHECK(r.loop->step() == (give > 0) && on_card() == (give > 0 ? 0 : 2));
+        const auto next = cat(cat(p1, toy::toy_greedy(p1, 8)), prompt_of(63, 4));
+        r.submit(1, next, 6);   // its next turn: from the RAM copy, nothing read again
+        r.run();
+        CHECK(r.ev.s[1].reused == (int64_t) next.size() - 5 && r.ev.s[1].toks == toy::toy_greedy(next, 6));
+        CHECK(r.store->stats().restores == (give > 0 ? 1u : 0u));
+        if (give > 0) {   // the loop's own thread wakes for it, and its quiet point follows (the experts take the room)
+            std::atomic<int> at{0};
+            Rig q(device, 1, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig&, sched::HostConfig& hc) {
+                hc.idle_give_s = 0.05;
+                hc.on_quiet = [&at] { ++at; };
+            });
+            std::thread t([&] { q.loop->run(); });
+            q.submit(0, p1, 5);
+            for (int i = 0; i < 20000 && at < 2; ++i) std::this_thread::sleep_for(std::chrono::microseconds(100));
+            q.loop->quit();
+            t.join();
+            CHECK(at == 2 && q.store->stats().parks == 1);
+        }
+    }
+    {   // the cache misses what the chats took: 15 s after the last answer the idle ones rest, one a turn, the newest stays
+        auto now = steady_clock::now();
+        bool missing = false;
+        Rig r(device, 4, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            sc.clock = [&now] { return now; };
+            hc.idle_give_s = 300;
+            hc.cache_short = [&] { return missing; };
+        });
+        const auto rested = [&](int seed) {
+            for (const conv::Record* x : r.store->records())
+                if (x->fed.size() >= 20 && std::equal(x->fed.begin(), x->fed.begin() + 20, prompt_of(seed, 20).begin())) return x->tier == conv::Tier::host;
+            return false;
+        };
+        for (const int seed : {71, 72, 73}) {
+            now += seconds(14);
+            r.submit(0, prompt_of(seed, 20 + seed), 4);
+            r.run();
+        }
+        now += seconds(20);
+        CHECK(!r.loop->step());   // (nothing is missing)
+        missing = true;
+        now -= seconds(6);
+        CHECK(!r.loop->step());
+        now += seconds(1);
+        r.submit(1, prompt_of(74, 20), 30);   // not while a row runs
+        while (r.ev.s[1].toks.size() < 3) r.loop->step();
+        now += seconds(16);
+        r.loop->step();
+        CHECK(r.store->stats().parks == 0);
+        r.run();
+        CHECK(!r.loop->step());
+        now += seconds(15);
+        CHECK(r.loop->step() && rested(71) && !rested(72) && !rested(73));
+        CHECK(r.loop->step() && rested(72) && !rested(73));
+        CHECK(r.loop->step() && rested(73) && !rested(74) && !r.loop->step());
+    }
+    {   // the RAM for chats is full: the chat stays on the card, or goes to its file when that is current
+        auto now = steady_clock::now();
+        const std::string dir = temp_dir("rest", device);
+        uint64_t need = 0;   // what the parked chat would take
+        {
+            Rig r(device, 1, 0);
+            r.submit(0, p1, 8);
+            r.run();
+            need = r.store->device_bytes(*r.store->records().at(0)) + r.store->host_bytes();
+        }
+        for (const bool saved : {false, true}) {
+            Rig r(device, 1, 0, 4, 64, saved ? dir : "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                sc.clock = [&now] { return now; };
+                sc.keep_bytes = need - 1;
+                hc.idle_give_s = 10;
+                hc.save_delay_s = 1000;
+            });
+            r.submit(0, p1, 8);
+            r.run();
+            std::string err;
+            conv::Record* x = r.store->records().at(0);
+            CHECK(x->tier == conv::Tier::device);
+            if (saved) CHECK(r.store->save(*x, err));
+            now += seconds(11);
+            r.loop->step();
+            CHECK(x->tier == (saved ? conv::Tier::file : conv::Tier::device));
+        }
+        {   // tried every 15 s, and still saved in its time, by which it can go: a rest that fails moves neither the save's clock nor who the newest is
+            std::filesystem::remove_all(dir);
+            uint64_t keep = 0;   // both chats' checkpoints, and not the cells of one more
+            {
+                Rig q(device, 4, 0);
+                for (const int seed : {75, 76}) q.submit(0, prompt_of(seed, 20), 4), q.run();
+                keep = q.store->device_bytes(*q.store->records().at(0)) + q.store->host_bytes() - 1;
+            }
+            Rig r(device, 4, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                sc.clock = [&now] { return now; };
+                sc.keep_bytes = keep;
+                hc.idle_give_s = 120;
+                hc.save_delay_s = 120;
+                hc.cache_short = [] { return true; };
+            });
+            for (const int seed : {75, 76}) {
+                now += seconds(1);
+                r.submit(0, prompt_of(seed, 20), 4);
+                r.run();
+            }
+            conv::Record *x = r.store->records().at(0), *y = r.store->records().at(1);
+            const auto ended = x->idle_at, newest = y->idle_at;
+            for (int i = 0; i < 119; ++i) now += seconds(1), r.loop->step();
+            CHECK(x->tier == conv::Tier::device && y->tier == conv::Tier::device && x->idle_at == ended && y->idle_at == newest);
+            std::string err;
+            CHECK(r.store->save(*x, err) && r.store->save(*y, err));
+            now -= seconds(60);   // (long before idle_give_s)
+            x->kept_at = y->kept_at = {};
+            r.loop->step();
+            CHECK(x->tier == conv::Tier::file && y->tier == conv::Tier::device);
+        }
+        {   // a save that fails is tried again a delay later, and its chat does not count as the newest
+            std::filesystem::remove_all(dir);
+            Rig r(device, 4, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+                sc.clock = [&now] { return now; };
+                hc.save_delay_s = 120;
+            });
+            r.submit(0, prompt_of(77, 20), 4);
+            r.run();
+            conv::Record* x = r.store->records().at(0);
+            const auto ended = x->idle_at;
+            std::filesystem::remove_all(dir);
+            std::ofstream(dir) << "x";   // (no folder there: every write fails)
+            r.submit(1, prompt_of(78, 20), 1500);   // (an answer runs on: every turn looks for due saves)
+            now += seconds(121);
+            for (int i = 0; i < 200 && x->unsaved_at != now; ++i) r.loop->step(), std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CHECK(x->unsaved_at == now && x->idle_at == ended && x->dirty && r.store->stats().saves == 0);
+            const auto failed = now;
+            now += seconds(119);
+            for (int i = 0; i < 5; ++i) r.loop->step();
+            CHECK(x->unsaved_at == failed && !x->save);
+            std::filesystem::remove_all(dir);
+            std::filesystem::create_directories(dir);
+            now += seconds(2);
+            for (int i = 0; i < 200 && r.store->stats().saves == 0; ++i) r.loop->step(), std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CHECK(r.store->stats().saves == 1 && !x->dirty && x->idle_at == ended);
+        }
+        std::filesystem::remove_all(dir);
     }
 }
 
@@ -540,6 +1113,59 @@ void disk_cases(bool device) {
         r.submit(0, p1, 8);
         r.run();
         CHECK(r.store->exit_save_s() == (savers == 1 ? 10.0 : 600.0));   // (exit_save_budget_s's bounds)
+    }
+    for (const int how : {0, 1, 2}) {   // turn saves: only between answers; not of short chats; and no save at the exit
+        std::error_code ec;
+        const std::string d = dir + "-quiet";
+        std::filesystem::remove_all(d, ec);
+        Rig r(device, 2, 0, 4, 64, d, 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig&, sched::HostConfig& hc) {
+            hc.save_delay_s = 0;
+            hc.save_quiet = how == 1;
+            hc.save_min_tokens = how == 2 ? 100 : 0;
+        });
+        r.submit(0, p1, 8);     // 68 tokens at its end
+        r.submit(1, p2, 200);
+        while (r.ev.s[0].finish.empty()) r.loop->step();
+        const conv::Record* x = nullptr;
+        for (const conv::Record* c : r.store->records())
+            if (!c->busy) x = c;
+        CHECK(x != nullptr);
+        for (int i = 0; i < 5; ++i) r.loop->step();
+        CHECK(r.ev.s[1].finish.empty() && (x->save != nullptr || !x->dirty) == (how == 0));
+        r.run();
+        std::thread t([&] { r.loop->run(); });   // (at rest the loop's own thread begins it)
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        r.loop->quit();
+        t.join();
+        r.store->save_all(/*under_way_only=*/true);
+        CHECK(x->dirty == (how == 2));
+        std::filesystem::remove_all(d, ec);
+    }
+    {   // the day's write budget: the save that passes it is the last at a turn; the end still writes
+        std::error_code ec;
+        const std::string d = dir + "-budget";
+        std::filesystem::remove_all(d, ec);
+        Rig r(device, 2, 0, 4, 64, d, 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            hc.save_delay_s = 0;
+            sc.write_budget = 1;
+        });
+        r.submit(0, p1, 8);
+        r.submit(1, p2, 200);   // (turn saves begin beside it)
+        while (r.ev.s[0].finish.empty()) r.loop->step();
+        for (int i = 0; i < 20 && !r.store->stats().saves; ++i) {
+            r.loop->step();
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(r.store->stats().saves == 1 && r.ev.s[1].finish.empty());
+        r.ev.s[0].finish.clear();
+        r.submit(0, cat(cat(p1, toy::toy_greedy(p1, 8)), prompt_of(20, 5)), 8);
+        while (r.ev.s[0].finish.empty()) r.loop->step();
+        for (int i = 0; i < 5; ++i) r.loop->step();
+        CHECK(r.ev.s[1].finish.empty() && r.store->stats().saves == 1 && !r.store->io_pending());
+        r.run();
+        r.store->save_all();
+        CHECK(r.store->stats().saves > 1);
+        std::filesystem::remove_all(d, ec);
     }
     {   // cancelled while its file is read: the conversation stays, the next request has it
         Rig r(device, 1, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, set);
@@ -625,8 +1251,12 @@ void cases(bool device) {
     }
     // steps under way at once: every chat's tokens as alone, joins, a stop and a read beside them, a step that fails
     for (const int lanes : {2, 3})
-        for (const bool slow : {false, true}) {
-            auto rig = [&](int rows) { return std::make_unique<Rig>(device, rows, 3, 8, 64, "", 7, -1, toy::kContext, nullptr, 2048, nullptr, lanes); };
+        for (const int how : {0, 1, 2, 3}) {   // 2: a chat keeps its lane
+            const bool slow = how & 1;
+            auto rig = [&](int rows) {
+                return std::make_unique<Rig>(device, rows, 3, 8, 64, "", 7, -1, toy::kContext, nullptr, 2048,
+                                             [&](conv::StoreConfig&, sched::HostConfig& hc) { hc.keep_lanes = (how & 2) != 0; }, lanes);
+            };
             auto of = [&](Rig& r) -> LanedModel& { return static_cast<LanedModel&>(*r.model); };
             auto a = rig(5);
             of(*a).slow = slow;
@@ -661,6 +1291,18 @@ void cases(bool device) {
                 else CHECK(f->ev.s[i].toks == toy::toy_greedy(prompt_of(50 + i, 12), 30));
             }
             CHECK(ended >= 1 && ended < 4 && of(*f).wrong == 0);
+            auto g = rig(6);   // no memory for one row's growth: that chat alone ends, with the reason
+            of(*g).slow = slow;
+            of(*g).refuse_at = 6;
+            for (int i = 0; i < 6; ++i) g->submit(i, prompt_of(50 + i, 12), 30);
+            g->run();
+            ended = 0;
+            for (int i = 0; i < 6; ++i) {
+                const Rec::S& c = g->ev.s[i];
+                ended += !c.error.empty();
+                CHECK(c.error.empty() ? c.toks == toy::toy_greedy(prompt_of(50 + i, 12), 30) : c.error.find("no VRAM is left") != std::string::npos);
+            }
+            CHECK(ended == 1 && of(*g).refused_rows == 1 && of(*g).wrong == 0 && of(*g).under.empty());
         }
     for (const int chats : {1, 2, 3, 4, 5}) {   // two groups only with two chats each; below that one holds them all
         Rig r(device, 5, 3, 8, 64, "", 7, -1, toy::kContext, nullptr, 2048, {}, 2, 2);
@@ -913,6 +1555,35 @@ void cases(bool device) {
         CHECK(r.store->stats().loads == 1);
         std::filesystem::remove_all(dir);
     }
+    {   // a device lost in a later turn: the chat's last save stays, and it comes back from it after the restart; a failed
+        // read on a device that answers takes the save along, as ever
+        for (const bool sticky : {false, true})
+            for (const bool read : {false, true}) {
+                const std::string dir = (std::filesystem::temp_directory_path() /
+                                         ("host_loop_test-lost-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"))).string();
+                std::filesystem::remove_all(dir);
+                std::vector<int32_t> next;
+                {
+                    Rig r(device, 1, 0, 4, 4, dir);
+                    r.submit(0, p1, 8);
+                    r.run();
+                    next = cat(cat(p1, r.ev.s[0].toks), prompt_of(9, 4));
+                    r.store->save_all();
+                    toy::faults() = toy::Faults{read ? 0 : 2, sticky, false, read};
+                    r.submit(1, next, 10);
+                    r.run();
+                    CHECK(r.ev.s[1].finish == "error" && r.ev.lost_msg.empty() == !sticky);
+                }
+                toy::faults() = toy::Faults{};
+                Rig r(device, 1, 0, 4, 4, dir);
+                CHECK(r.store->records().size() == (sticky ? 1u : 0u));
+                r.submit(0, next, 10);
+                r.run();
+                CHECK(r.ev.s[0].reused == (sticky ? (int64_t) next.size() - 4 - 1 : 0));
+                CHECK(r.ev.s[0].toks == toy::toy_greedy(next, 10));
+                std::filesystem::remove_all(dir);
+            }
+    }
     {   // F3: the reply-start checkpoint survives a restart (an edited reply after it reuses the checkpoint)
         const std::string dir = (std::filesystem::temp_directory_path() /
                                  ("host_loop_test-ck-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"))).string();
@@ -982,6 +1653,32 @@ void cases(bool device) {
         }
         std::filesystem::remove_all(dir);
     }
+    if (conv::log_supported()) {   // the newest save of a chat's file is damaged: its next turn goes on from the save before it
+        const std::string dir = temp_dir("older", device);
+        const auto grow = [&](const std::vector<int32_t>& p) {
+            Rig r(device, 1, 0, 4, 64, dir);
+            r.submit(0, p, 8);
+            r.run();
+            CHECK(r.ev.s[0].toks == toy::toy_greedy(p, 8));
+            r.store->save_all();
+            return r.ev.s[0].reused;
+        };
+        const auto t2 = cat(cat(p1, toy::toy_greedy(p1, 8)), prompt_of(16, 9));
+        const auto t3 = cat(cat(t2, toy::toy_greedy(t2, 8)), prompt_of(17, 9));
+        grow(p1);
+        CHECK(grow(t2) == (int64_t) t2.size() - 10);
+        for (const auto& e : std::filesystem::directory_iterator(dir)) {
+            conv::LogFile f;
+            conv::LogCommit c;
+            std::string err;
+            uint8_t b = 0;
+            CHECK(f.open(e.path().string(), true) && conv::log_open(f, c, err) && c.seq == 2 && f.read(&b, 1, c.off - 1));
+            b ^= 1;
+            CHECK(f.write(&b, 1, c.off - 1));
+        }
+        CHECK(grow(t3) == (int64_t) t2.size() - 10);
+        std::filesystem::remove_all(dir);
+    }
     {   // F10: a corrupt session file (a huge blob length; a blob shorter than its part) is refused, never
         // allocated or restored: the request reads anew
         for (int how = 0; how < 2; ++how) {
@@ -990,7 +1687,7 @@ void cases(bool device) {
             std::filesystem::remove_all(dir);
             std::vector<int32_t> next;
             {
-                Rig r(device, 1, 0, 4, 4, dir);
+                Rig r(device, 1, 0, 4, 4, dir, 7, -1, toy::kContext, nullptr, 2048, [](conv::StoreConfig& sc, sched::HostConfig&) { sc.append = false; });
                 r.submit(0, p1, 8);
                 r.run();
                 next = cat(cat(p1, r.ev.s[0].toks), prompt_of(15, 3));
@@ -1118,6 +1815,18 @@ void cases(bool device) {
                 CHECK(r.ev.lost_msg.empty());
                 CHECK(r.ev.s[2].finish == "length" && r.ev.s[2].toks == toy::toy_greedy(prompt_of(30, 5), 5));
             }
+        }
+    }
+    {   // a failed read: the prompt's own while the device answers ("prefill: ", which serve/host_copies.py refuses
+        // for good), the device's when it does not (tried again on another copy)
+        for (const bool sticky : {false, true}) {
+            toy::faults() = toy::Faults{0, sticky, false, true};
+            Rig r(device, 1, 0);
+            r.submit(0, p1, 5);
+            r.run();
+            toy::faults() = toy::Faults{};
+            CHECK(r.ev.s[0].finish == "error" && r.ev.lost_msg.empty() == !sticky);
+            CHECK(r.ev.s[0].error.rfind(sticky ? "the device failed: prefill: " : "prefill: ", 0) == 0);
         }
     }
     {   // F13: no memory for the logits window: the loop says it is not ready and runs nothing
@@ -1351,15 +2060,1224 @@ void move_cases(bool device) {
     fs::remove_all(base);
 }
 
+// A model whose first prefill / decode stands still until released: quit() lands while the loop is
+// inside the call, as a SIGTERM does while a read is on the card.
+struct SlowModel final : sm::Model {
+    std::unique_ptr<sm::Model> m;
+    std::atomic<bool> entered{false}, release{false}, decoding{false}, release_decode{false};
+    int prefills = 0, decodes = 0;
+    explicit SlowModel(std::unique_ptr<sm::Model> inner) : m(std::move(inner)) {}
+    sm::Status bind(const BindInput& in) override { return m->bind(in); }
+    sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
+        if (prefills == 0) {
+            entered.store(true);
+            for (int i = 0; i < 5000 && !release.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ++prefills;
+        return m->prefill(r, c, x);
+    }
+    sm::Status decode(const sm::Step& s, sm::StepOut& o) override {
+        if (decodes == 0) {
+            decoding.store(true);
+            for (int i = 0; i < 5000 && !release_decode.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ++decodes;
+        return m->decode(s, o);
+    }
+    sm::spec::ModelDrafter* drafter() override { return m->drafter(); }
+    sm::vision::Tower* tower() override { return m->tower(); }
+};
+
+void quit_cases(bool device) {
+    g_seat = device ? "device seat, quit during a call" : "host seat, quit during a call";
+    auto make_loop = [&](SlowModel& sm, Gate& mem, conv::Store& store, Rec& ev, sched::HostConfig& hc) {
+        const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+        sm.bind({});
+        hc.head_dev = mem.device_backed() ? 0 : -1;
+        return std::make_unique<sched::HostLoop>(sm, spec, store, mem, hc, ev);
+    };
+    {   // quit during a prompt read: the read ends at its next chunk end, what was read is kept
+        auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+        const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+        auto sm = std::make_unique<SlowModel>(toy::make(sm::ModelConfig{}));
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = toy::kContext;
+        sc.resident = 4, sc.keep = 64;
+        for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+        conv::Store store(spec, *mem, sc);
+        Rec ev;
+        sched::HostConfig hc;
+        hc.rows = 2, hc.max_draft = 0, hc.chunk = 7, hc.stuck_ms = 60, hc.retry_ms = 5;
+        auto loop = make_loop(*sm, *mem, store, ev, hc);
+        const auto p = prompt_of(1, 40);
+        sched::Submit sub;
+        sub.slot = 0, sub.prompt = p, sub.max_new = 10, sub.params.greedy = true;
+        std::thread t([&] { loop->run(); });
+        loop->submit(std::move(sub));
+        for (int i = 0; i < 5000 && !sm->entered.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(sm->entered.load());
+        loop->quit();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        sm->release.store(true);
+        t.join();
+        CHECK(ev.s[0].finish == "cancel");
+        CHECK(sm->prefills <= 2);
+        CHECK(!ev.s[0].read.empty() && ev.s[0].read.back() <= 14 && ev.s[0].read.back() > 0);
+        CHECK(ev.s[0].toks.empty());
+    }
+    {   // quit while several chats write: every one ends as cancelled, none goes on
+        auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+        const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+        auto sm = std::make_unique<SlowModel>(toy::make(sm::ModelConfig{}));
+        conv::StoreConfig sc;
+        sc.initial_cells = 16;
+        sc.max_cells = toy::kContext;
+        sc.resident = 4, sc.keep = 64;
+        for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+        conv::Store store(spec, *mem, sc);
+        Rec ev;
+        sched::HostConfig hc;
+        hc.rows = 3, hc.max_draft = 0, hc.chunk = 64, hc.stuck_ms = 60, hc.retry_ms = 5;
+        auto loop = make_loop(*sm, *mem, store, ev, hc);
+        sm->release.store(true);   // the reads run; only the first step stands still
+        std::thread t([&] { loop->run(); });
+        for (int s = 0; s < 3; ++s) {
+            sched::Submit sub;
+            sub.slot = s, sub.prompt = prompt_of(10 + s, 20), sub.max_new = 200, sub.params.greedy = true;
+            loop->submit(std::move(sub));
+        }
+        for (int i = 0; i < 5000 && !sm->decoding.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(sm->decoding.load());
+        loop->quit();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        sm->release_decode.store(true);
+        t.join();
+        CHECK(sm->decodes == 1);   // the step under way, then the stop: no chat writes another step
+        for (int s = 0; s < 3; ++s) {
+            CHECK(ev.s[s].finish == "cancel");
+            const auto ref = toy::toy_greedy(prompt_of(10 + s, 20), 200);
+            CHECK(ev.s[s].toks.size() < 200 && std::equal(ev.s[s].toks.begin(), ev.s[s].toks.end(), ref.begin()));
+        }
+    }
+}
+
+// gather_ms: a request sent once the one before it was placed is placed in the same turn.
+void gather_case(bool device) {
+    g_seat = device ? "device seat, requests together" : "host seat, requests together";
+    for (const double ms : {0.0, 2000.0}) {
+        Rig r(device, 3, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig&, sched::HostConfig& hc) { hc.gather_ms = ms; });
+        r.submit(0, prompt_of(1, 10), 5);
+        std::thread t([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            r.submit(1, prompt_of(20, 10), 5);
+            if (ms > 0) r.loop->quit();   // (ends the wait for a third)
+        });
+        r.loop->step();
+        CHECK((ms > 0) == !r.ev.s[1].mode.empty());
+        t.join();
+        r.run();
+        CHECK(r.ev.s[1].finish == (ms > 0 ? "cancel" : "length"));
+    }
+}
+
+// A beside read that lands only after `asks` questions: quit() lands while it is under way, beside a
+// step still under way on its lane (LanedModel slow: decode_turn finishes only the front group a turn).
+void quit_beside_read_case(bool device) {
+    g_seat = device ? "device seat, quit during a beside read" : "host seat, quit during a beside read";
+    Rig r(device, 3, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048,
+          [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1; }, 2);
+    LanedModel& lm = *dynamic_cast<LanedModel*>(r.model.get());
+    lm.beside = true, lm.slow = true, lm.asks = 1000000, lm.gate_begin = true;
+    std::thread t([&] { r.loop->run(); });
+    r.submit(0, prompt_of(1, 10), 200);
+    r.submit(1, prompt_of(20, 10), 200);
+    for (int i = 0; i < 5000 && !lm.begin_entered.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(lm.begin_entered.load());   // the first step is starting; its lane stays under way (slow)
+    r.submit(2, prompt_of(50, 40), 10);
+    lm.gate_begin_open.store(true);
+    for (int i = 0; i < 5000 && lm.reads == 0 && !lm.reading; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(lm.reading);   // the read began beside the step under way
+    r.loop->quit();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    lm.asks = 0;   // let it land: the chunk end, as a client going away would see it
+    t.join();
+    CHECK(r.ev.s[2].finish == "cancel");
+    CHECK(lm.reads == 1);   // one chunk read, then the stop: read_ended says no progress on a cancel
+    CHECK(r.ev.s[0].finish == "cancel" && r.ev.s[0].toks.size() < 200);
+    CHECK(r.ev.s[1].finish == "cancel" && r.ev.s[1].toks.size() < 200);
+}
+
+// The watchdog's rule: finished work and rest keep it quiet, a drive that is read holds it back, a standstill ends it.
+void watchdog_rule_case() {
+    g_seat = "the watchdog's rule";
+    using sched::WatchdogSample;
+    using V = sched::WatchdogVerdict;
+    sched::WatchdogState st;
+    const auto at = [&](int64_t s, uint64_t beats, bool busy, uint64_t act = 0, uint64_t d = 0, int64_t allow = 0) {
+        return st.tick(WatchdogSample{s * 1000, beats, busy, act, d, allow}, 60000, 600000);
+    };
+    for (int s = 0; s < 300; ++s) CHECK(at(s, 7, false) == V::Keep);              // idle
+    for (int s = 300; s < 600; ++s) CHECK(at(s, 7 + s / 50, true) == V::Keep);    // a slow step every 50 s
+    for (int s = 600; s < 610; ++s) (void) at(s, 100, true);
+    for (int s = 610; s < 660; ++s) CHECK(at(s, 100, true) == V::Keep);
+    CHECK(at(660, 100, true) == V::Fire);
+    st = {};
+    (void) at(0, 1, true);
+    int notes = 0;
+    for (int s = 1; s < 600; ++s) {
+        const V v = at(s, 1, true, (uint64_t) s * 100);
+        CHECK(v != V::Fire);
+        notes += v == V::NoteSlow;
+    }
+    CHECK(notes == 1);
+    CHECK(at(600, 1, true, 60000) == V::Fire);
+    st = {};
+    (void) at(0, 1, true, 5);
+    for (int s = 1; s < 60; ++s) (void) at(s, 1, true, 5, 3);   // threads in D and no byte moves: a hang
+    CHECK(at(60, 1, true, 5, 3) == V::Fire);
+    st = {};
+    (void) at(0, 1, true);
+    CHECK(at(100, 1, true, 0, 0, 102000) == V::Keep);
+    CHECK(at(102, 1, true, 0, 0, 102000) == V::Fire);
+    st = {};   // the machine sleeps for an hour in the middle of a step: that hour does not count
+    for (int s = 1000; s < 1030; ++s) CHECK(at(s, 1, true, 0, 0, 1080000) == V::Keep);
+    for (int s = 4630; s < 4679; ++s) CHECK(at(s, 1, true, 0, 0, 1080000) == V::Keep);
+    CHECK(at(4681, 1, true, 0, 0, 1080000) == V::Fire);
+}
+
+// A step, or a read beside steps, that never lands: run() reports it.  Slow work and rest do not.
+void watchdog_case(bool device) {
+    g_seat = device ? "device seat, a standstill" : "host seat, a standstill";
+    enum { step_stands, read_stands, all_well };
+    for (const int kind : {step_stands, read_stands, all_well}) {
+        std::atomic<int> fired{0};
+        std::atomic<bool> open{false};
+        std::function<void()> on_stall = [&] { ++fired, open.store(true); };
+        Rig r(device, 3, 0, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig&, sched::HostConfig& hc) {
+            hc.decode_share = 1, hc.watchdog_ms = 500, hc.on_stall = on_stall;
+        }, 2);
+        LanedModel& lm = *dynamic_cast<LanedModel*>(r.model.get());
+        lm.stand = &open;
+        lm.stand_step = kind == step_stands ? 3 : -1;
+        lm.beside = kind != step_stands, lm.stand_read = kind == read_stands;
+        std::thread t([&] { r.loop->run(); });
+        r.submit(0, prompt_of(1, 10), kind == read_stands ? 5 : 40);
+        r.submit(1, prompt_of(20, 40), 5);
+        r.submit(2, prompt_of(50, 40), 5);
+        if (kind == all_well) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));   // the answers, then rest past the limit
+            CHECK(fired.load() == 0);
+        } else {
+            for (int i = 0; i < 10000 && !fired.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            CHECK(fired.load() == 1);
+        }
+        open.store(true);
+        for (int i = 0; i < 5000 && !r.loop->idle(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        r.loop->quit();
+        t.join();
+        CHECK(r.ev.s[0].finish == "length");
+    }
+}
+
+// Long prompts that arrive together: the first is read alone and answers first, a prompt under half its length goes before it.
+void lone_read_case(bool device) {
+    g_seat = device ? "device seat, one long read first" : "host seat, one long read first";
+    for (const bool shorter : {false, true}) {
+        LanedModel::next_together = 4;
+        Rig r(device, 4, 0, 8, 64, "", 200, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1, hc.read_alone_over = 100; }, 2);
+        LanedModel::next_together = 1;
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = m.yields = true;
+        r.submit(0, prompt_of(1, 800), 5);
+        r.loop->step();
+        r.submit(1, prompt_of(2, 800), 5);
+        r.submit(2, prompt_of(3, shorter ? 300 : 800), 5);
+        while (r.ev.s[0].toks.empty() && r.ev.s[1].toks.empty() && r.ev.s[2].toks.empty()) r.loop->step();
+        CHECK(!r.ev.s[shorter ? 2 : 0].toks.empty() && r.ev.s[1].read.empty());
+        CHECK(m.shared_reads == 0);
+        r.run();
+        CHECK(m.shared_reads > 0 && m.wrong == 0);
+        for (int i = 0; i < 3; ++i)
+            CHECK(r.ev.s[i].toks == toy::toy_greedy(prompt_of(1 + i, i == 2 && shorter ? 300 : 800), 5));
+    }
+}
+
+// A read that is the only work goes on in one long call; with another chat about, the calls are short ones.
+void lone_call_case(bool device) {
+    g_seat = device ? "device seat, a lone read's call" : "host seat, a lone read's call";
+    uint64_t calls[2];
+    for (const bool other : {false, true}) {
+        Rig r(device, 4, 0, 8, 64, "", 200, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1, hc.lone_chunk = 4096; }, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = m.yields = true;
+        if (other) r.submit(1, prompt_of(2, 800), 5);
+        r.submit(0, prompt_of(1, 800), 5);
+        r.run();
+        calls[other] = r.loop->stats().prefill_calls;
+        CHECK(m.wrong == 0 && r.ev.s[0].toks == toy::toy_greedy(prompt_of(1, 800), 5));
+    }
+    std::printf("lone read: %d calls, with another chat about %d\n", (int) calls[0], (int) calls[1]);
+    CHECK(calls[0] <= 2 && calls[1] >= 6);
+}
+
+// The points a lone call's cards copy on the way are those of the short calls; a cut or failed call leaves no half one.
+void lone_points_case() {
+    g_seat = "a lone read's restore points";
+    std::map<int64_t, std::vector<std::vector<uint8_t>>> want;
+    int64_t reused = 0;
+    enum { kShort, kLone, kCut, kFails, kNoRam };
+    for (const int how : {kShort, kLone, kCut, kFails, kNoRam}) {
+        Rig r(false, 4, 0, 8, 64, "", 100, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            hc.lone_chunk = how == kShort ? 0 : 4096, sc.point_every = 1, sc.part_dev = {0, 0, 1, -1};
+            if (how == kNoRam) sc.keep_bytes = 1 << 20, sc.host_free = [] { return (uint64_t) 8; };
+        }, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.yields = true, m.piece = 100, m.cut = how == kCut || how == kFails ? 600 : 0, m.cut_fails = how == kFails;
+        std::vector<int32_t> p = prompt_of(1, 800);
+        r.submit(0, p, 5);
+        r.run();
+        if (how == kFails) {
+            CHECK(!r.ev.s[0].error.empty());
+            for (const conv::Record* x : r.store->records()) CHECK(x->points.empty());
+            continue;
+        }
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(p, 5));
+        int same = 0;
+        for (const conv::Point& q : r.store->records().at(0)->points) {
+            CHECK(q.fixed.size() == 4 && !q.fixed[1].empty() && !q.fixed[2].empty() && !q.fixed[3].empty());
+            if (how == kShort) want[q.pos] = q.fixed;
+            else if (how != kNoRam && want.count(q.pos) && ++same) CHECK(q.fixed == want[q.pos]);
+        }
+        std::printf("lone read's points, way %d: %d, %d as the short calls'\n", how, (int) r.store->records().at(0)->points.size(), same);
+        if (how == kLone || how == kCut) CHECK(same >= 2);
+        for (size_t i = 500; i < p.size(); ++i) p[i] = (p[i] + 1) % toy::kVocab;
+        r.ev.s[0] = {};
+        r.submit(0, p, 5);
+        r.run();
+        CHECK(r.ev.s[0].error.empty() && r.ev.s[0].toks == toy::toy_greedy(p, 5) && r.ev.s[0].reused <= 500);
+        if (how == kShort) reused = r.ev.s[0].reused;
+        CHECK(reused > 0 && (how == kNoRam ? r.ev.s[0].reused < reused : r.ev.s[0].reused == reused));
+    }
+}
+
+// An answer ends beside another: the hook runs once, never while a chat opens or is read.
+void ended_case(bool device) {
+    g_seat = device ? "device seat, an answer ends beside others" : "host seat, an answer ends beside others";
+    int at = 0, bad = 0;
+    std::function<bool()> reading;
+    Rig r(device, 3, 0, 8, 64, "", 50, -1, toy::kContext, nullptr, 2048, [&](conv::StoreConfig&, sched::HostConfig& hc) {
+        hc.ended_every_s = 0, hc.beside_ms = 0;
+        hc.on_ended = [&] { ++at, bad += reading && reading(); };
+    });
+    reading = [&] { return r.ev.s.count(2) > 0 && r.ev.s[2].toks.empty(); };
+    r.submit(0, prompt_of(1, 5), 300);
+    r.submit(1, prompt_of(2, 5), 4);
+    while (r.ev.s[1].finish.empty()) r.loop->step();
+    r.submit(2, prompt_of(3, 900), 4);
+    r.run();
+    CHECK(at >= 1 && at <= 2 && bad == 0);
+}
+
+// Two groups of reads whose calls outlast the starve limit: the second gets a part, then the first ends.
+void starved_group_case(bool device) {
+    g_seat = device ? "device seat, two groups of reads" : "host seat, two groups of reads";
+    LanedModel::next_together = 2;
+    Rig r(device, 5, 0, 8, 64, "", 200, -1, toy::kContext, nullptr, 2048,
+          [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1, hc.read_starve_s = 0.3, hc.read_turn = 50; }, 2);
+    LanedModel::next_together = 1;
+    LanedModel& m = static_cast<LanedModel&>(*r.model);
+    m.beside = true;
+    r.submit(0, prompt_of(9, 5), 900);
+    while (r.ev.s[0].toks.empty()) r.loop->step();
+    std::atomic<bool> go{false};
+    m.stand = &go, m.stand_read = true;
+    for (int i = 1; i <= 4; ++i) r.submit(i, prompt_of(i, 300), 5);
+    while (m.shared_reads == 0) r.loop->step();
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    go.store(true);
+    r.run();
+    std::vector<int> late;
+    for (int i = 1; i <= 4; ++i) {
+        CHECK(r.ev.s[i].toks == toy::toy_greedy(prompt_of(i, 300), 5));
+        if (r.ev.s[i].read.front() == 50) late.push_back(i);
+        else CHECK(r.ev.s[i].read.front() == 200);
+    }
+    CHECK((late == std::vector<int>{3, 4}) && m.wrong == 0);
+}
+
+// ... but a first group with only a few tokens left ends before the starved second.
+void starved_last_piece_case(bool device) {
+    g_seat = device ? "device seat, a read's last piece" : "host seat, a read's last piece";
+    LanedModel::next_together = 2;
+    Rig r(device, 5, 0, 8, 64, "", 200, -1, toy::kContext, nullptr, 2048,
+          [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1, hc.read_starve_s = 0.3, hc.read_turn = 50; }, 2);
+    LanedModel::next_together = 1;
+    LanedModel& m = static_cast<LanedModel&>(*r.model);
+    m.beside = true;
+    r.submit(0, prompt_of(9, 5), 900);
+    while (r.ev.s[0].toks.empty()) r.loop->step();
+    std::atomic<bool> go{false};
+    m.stand = &go, m.stand_read = true;
+    for (int i = 1; i <= 4; ++i) r.submit(i, prompt_of(i, i <= 2 ? 206 : 300), 5);
+    while (m.shared_reads == 0) r.loop->step();
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    go.store(true);
+    while (r.ev.s[1].toks.empty() || r.ev.s[2].toks.empty()) r.loop->step();
+    CHECK(r.ev.s[3].toks.empty() && r.ev.s[4].toks.empty() && r.ev.s[3].read.empty() && r.ev.s[4].read.empty());
+    r.run();
+    for (int i = 1; i <= 4; ++i) CHECK(r.ev.s[i].toks == toy::toy_greedy(prompt_of(i, i <= 2 ? 206 : 300), 5));
+    CHECK(m.wrong == 0);
+}
+
+// A chat opened beside a read and an answer, the idle chats parked for it: nothing is freed while a graph on the card can
+// need this thread.  With room on the card the idle chat's memory changes hands; without, the model lands its work first.
+void quiet_memory_case(bool device) {
+    g_seat = device ? "device seat, no free beside a read" : "host seat, no free beside a read";
+    const auto p1 = prompt_of(1, 5), p2 = prompt_of(2, 140), p3 = prompt_of(3, 6), p4 = prompt_of(4, 120);
+    for (const bool other_size : {false, true}) {
+        Rig r(device, 4, 0, 8, 64, "", 40, -1, toy::kContext, nullptr, 2048,
+              [](conv::StoreConfig&, sched::HostConfig& hc) { hc.decode_share = 1; }, 2);
+        LanedModel& m = static_cast<LanedModel&>(*r.model);
+        m.beside = true, m.asks = 40;
+        r.mem->waits = [&] { return m.waits(); };
+        r.submit(2, other_size ? p4 : p3, 2);   // ends, and stays on the card
+        r.run();
+        r.submit(0, p1, 200);
+        while (r.ev.s[0].toks.empty()) r.loop->step();
+        r.submit(1, p2, 8);
+        while (!m.reading) r.loop->step();
+        r.mem->cap = r.mem->card;
+        const uint64_t parks = r.store->stats().parks;
+        const int frees = r.mem->frees, lands = m.lands;
+        r.submit(3, prompt_of(5, 6), 3);
+        for (int i = 0; i < 20000 && r.ev.s[3].toks.empty(); ++i) r.loop->step();
+        CHECK(!r.ev.s[3].toks.empty());
+        CHECK(r.store->stats().parks > parks);
+        if (other_size) CHECK(m.lands > lands && r.mem->frees > frees);
+        r.mem->cap = SIZE_MAX;
+        r.run();
+        CHECK(r.mem->hangs == 0 && m.wrong == 0);
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(p1, 200) && r.ev.s[1].toks == toy::toy_greedy(p2, 8));
+        CHECK(r.ev.s[3].toks == toy::toy_greedy(prompt_of(5, 6), 3));
+    }
+    {   // the memory itself: kept, taken again zeroed, given back at the quiet moment or for a need
+        auto g = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+        bool busy = false, can = false;
+        mem::QuietMemory q(*g);
+        q.under_way = [&] { return busy; };
+        q.land = [&] { return can; };
+        char* a = static_cast<char*>(q.alloc(0, 4096));
+        const std::vector<char> ones(4096, 1);
+        std::vector<char> got(4096, 1);
+        CHECK(a && q.copy(a, 0, ones.data(), -1, 4096));
+        busy = true;
+        q.release(a, 0);
+        CHECK(g->frees == 0 && q.holds(0, 4096) && !q.holds(0, 2048));
+        CHECK(q.freed(0) == 4096 && q.freed(-1) == 0);
+        CHECK(q.alloc(0, 4096) == a && q.copy(got.data(), -1, a, 0, 4096) && got == std::vector<char>(4096, 0));
+        q.release(a, 0);
+        g->cap = g->card;
+        CHECK(q.alloc(0, 2048) == nullptr && g->frees == 0);
+        can = true;
+        void* b = q.alloc(0, 2048);
+        CHECK(b != nullptr && g->frees == 1);
+        q.release(b, 0);
+        q.bound(4096);
+        CHECK(g->frees == 1 && q.holds(0, 2048));
+        g->cap = SIZE_MAX;
+        q.release(q.alloc(0, 4096), 0);
+        q.bound(4096);   // (more than that is kept: it lands and goes back)
+        CHECK(g->frees == 3 && !q.holds(0, 4096) && g->card == 0);
+        q.release(q.alloc(0, 2048), 0);
+        busy = false;
+        q.let_go();
+        CHECK(g->frees == 4 && g->card == 0);
+    }
+}
+
+// A model whose prefill works in pieces and checks the host's stop flag between them (NemoChonk's passes):
+// quit() during the first piece ends the read after that piece, with what was written kept.
+struct PieceModel final : sm::Model {
+    std::unique_ptr<sm::Model> m;
+    std::atomic<bool> entered{false}, release{false};
+    const std::atomic<bool>* stop_flag = nullptr;
+    int pieces = 0;
+    explicit PieceModel(std::unique_ptr<sm::Model> inner) : m(std::move(inner)) {}
+    sm::Status bind(const BindInput& in) override { return m->bind(in); }
+    void set_stop_flag(const std::atomic<bool>* flag) override { stop_flag = flag; }
+    sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
+        constexpr int64_t piece = 7;
+        for (int64_t at = 0; at < (int64_t) c.size(); at += piece) {
+            if (pieces == 0) {
+                entered.store(true);
+                for (int i = 0; i < 5000 && !release.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            const int64_t n = std::min<int64_t>(piece, (int64_t) c.size() - at);
+            sm::SeqView sv = r;
+            sv.pos = r.pos + at;
+            if (const sm::Status st = m->prefill(sv, c.subspan((size_t) at, (size_t) n), x); !st.ok) return st;
+            ++pieces;
+            if (stop_flag && stop_flag->load() && at + n < (int64_t) c.size())
+                return sm::Status{true, "", true, at + n};
+        }
+        return {};
+    }
+    sm::Status decode(const sm::Step& s, sm::StepOut& o) override { return m->decode(s, o); }
+    sm::spec::ModelDrafter* drafter() override { return m->drafter(); }
+    sm::vision::Tower* tower() override { return m->tower(); }
+};
+
+// Where the loop says a call's logits window lies: the memory it was allocated in, not the seat's (a family whose head
+// writes to host memory, Placement::logits_dev -1, runs on a device build too).
+struct WhereModel final : sm::Model {
+    std::unique_ptr<sm::Model> m = toy::make(sm::ModelConfig{});
+    std::set<saguaro::sample::Where> read, step;
+    sm::Status bind(const BindInput& in) override { return m->bind(in); }
+    sm::Status prefill(const sm::SeqView& r, std::span<const int32_t> c, sm::ReadCtx& x) override {
+        if (x.logits) read.insert(x.logits->where);
+        return m->prefill(r, c, x);
+    }
+    sm::Status decode(const sm::Step& s, sm::StepOut& o) override { return step.insert(o.logits.where), m->decode(s, o); }
+    sm::spec::ModelDrafter* drafter() override { return m->drafter(); }
+};
+
+void window_where_case(bool device, bool host_window) {
+    g_seat = device ? "device seat, the logits window's memory" : "host seat, the logits window's memory";
+    auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+    const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+    WhereModel model;
+    model.bind({});
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = toy::kContext;
+    sc.resident = 4, sc.keep = 64;
+    for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+    conv::Store store(spec, *mem, sc);
+    Rec ev;
+    sched::HostConfig hc;
+    hc.rows = 1, hc.max_draft = 0, hc.chunk = 16, hc.stuck_ms = 60, hc.retry_ms = 5;
+    const bool on_card = mem->device_backed() && !host_window;
+    hc.head_dev = on_card ? 0 : -1;
+    sched::HostLoop loop(model, spec, store, *mem, hc, ev);
+    sched::Submit sub;
+    sub.slot = 0, sub.prompt = prompt_of(1, 40), sub.max_new = 5, sub.params.greedy = true;
+    loop.submit(std::move(sub));
+    for (int i = 0; i < 100000 && !loop.idle(); ++i)
+        if (!loop.step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    using saguaro::sample::Where;
+    const std::set<Where> want{on_card ? Where::kDevice : Where::kHost};
+    CHECK(ev.s[0].finish == "length" && model.read == want && model.step == want);
+}
+
+void quit_between_pieces_case(bool device) {
+    g_seat = device ? "device seat, quit between read pieces" : "host seat, quit between read pieces";
+    auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+    const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+    auto sm = std::make_unique<PieceModel>(toy::make(sm::ModelConfig{}));
+    sm->bind({});
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = toy::kContext;
+    sc.resident = 4, sc.keep = 64;
+    for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+    conv::Store store(spec, *mem, sc);
+    Rec ev;
+    sched::HostConfig hc;
+    hc.rows = 1, hc.max_draft = 0, hc.chunk = 28, hc.stuck_ms = 60, hc.retry_ms = 5;
+    hc.head_dev = mem->device_backed() ? 0 : -1;
+    auto loop = std::make_unique<sched::HostLoop>(*sm, spec, store, *mem, hc, ev);
+    const auto p = prompt_of(1, 40);
+    sched::Submit sub;
+    sub.slot = 0, sub.prompt = p, sub.max_new = 10, sub.params.greedy = true;
+    std::thread t([&] { loop->run(); });
+    loop->submit(std::move(sub));
+    for (int i = 0; i < 5000 && !sm->entered.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(sm->entered.load());
+    loop->quit();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    sm->release.store(true);
+    t.join();
+    CHECK(ev.s[0].finish == "cancel");
+    CHECK(sm->pieces == 1);
+    CHECK(ev.s[0].toks.empty());
+    // what the piece wrote stands: the same prompt on a fresh loop reuses it
+    auto sm2 = std::make_unique<PieceModel>(toy::make(sm::ModelConfig{}));
+    sm2->bind({});
+    Rec ev2;
+    auto loop2 = std::make_unique<sched::HostLoop>(*sm2, spec, store, *mem, hc, ev2);
+    sched::Submit sub2;
+    sub2.slot = 0, sub2.prompt = p, sub2.max_new = 5, sub2.params.greedy = true;
+    loop2->submit(std::move(sub2));
+    sm2->release.store(true);   // (no stop this time: the read runs to its end)
+    for (int i = 0; i < 100000 && !loop2->idle(); ++i)
+        if (!loop2->step()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+    CHECK(ev2.s[0].finish == "length");
+    CHECK(ev2.s[0].reused == 7);   // the one piece the stop kept
+}
+
+// A chat cancelled inside a read call ends it at the family's next piece; what it read stands, and the next chat's read
+// runs to its end.
+void cancel_between_pieces_case(bool device) {
+    g_seat = device ? "device seat, cancel between read pieces" : "host seat, cancel between read pieces";
+    auto mem = std::make_unique<Gate>(device ? mem::make_device_part_memory() : mem::make_host_part_memory());
+    const sm::ModelSpec spec = toy::describe(sm::ModelConfig{});
+    PieceModel model(toy::make(sm::ModelConfig{}));
+    model.bind({});
+    conv::StoreConfig sc;
+    sc.initial_cells = 16;
+    sc.max_cells = toy::kContext;
+    sc.resident = 4, sc.keep = 64;
+    for (const sm::StatePart& p : spec.state) sc.part_dev.push_back(p.tiers == sm::Tier::host ? -1 : 0);
+    conv::Store store(spec, *mem, sc);
+    Rec ev;
+    sched::HostConfig hc;
+    hc.rows = 1, hc.max_draft = 0, hc.chunk = 28, hc.stuck_ms = 60, hc.retry_ms = 5;
+    hc.head_dev = mem->device_backed() ? 0 : -1;
+    sched::HostLoop loop(model, spec, store, *mem, hc, ev);
+    auto ask = [&](int slot, int seed) {
+        sched::Submit s;
+        s.slot = slot, s.prompt = prompt_of(seed, 40), s.max_new = 5, s.params.greedy = true;
+        loop.submit(std::move(s));
+    };
+    std::thread t([&] { loop.run(); });
+    ask(0, 1);
+    for (int i = 0; i < 5000 && !model.entered.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(model.entered.load());
+    loop.cancel(3);   // (another slot's: nothing stops)
+    CHECK(!model.stop_flag->load());
+    loop.cancel(0);
+    CHECK(model.stop_flag->load());
+    ask(1, 2);
+    ask(2, 1);   // (the first chat's prompt again)
+    model.release.store(true);
+    for (int i = 0; i < 5000 && !loop.idle(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    loop.quit();
+    t.join();
+    CHECK(ev.s[0].finish == "cancel" && ev.s[0].toks.empty());
+    CHECK(ev.s[1].finish == "length" && ev.s[1].toks.size() == 5);
+    CHECK(ev.s[2].finish == "length" && ev.s[2].reused == 7);   // (the one piece the cancel kept)
+}
+
+// ---- logprobs (host-logprobs-142): every written token's row -------------------------------------------------
+
+// The row the loop owes for a written token: the toy's own logits at the toy's state after every token before
+// it, the request's penalties over the last `last_n` of those, then the plain log-softmax in double - the
+// test's own arithmetic, as runtime/sample/tests/sample_logprobs_test.cpp's (a positive logit divided by the
+// repeat penalty, a non-positive one multiplied, frequency per count, presence once).  Drafting changes no
+// token and no row: a written token's row is always the row of the state after every token before it, over the
+// window of the last `last_n` of those - so the oracle needs no step simulation, drafted tokens included.
+struct LpOracle {
+    std::vector<int32_t> hist;   // the prompt and every token written so far
+    uint64_t h = 0;              // the toy's state after `hist`
+    int last_n = 0, k = 20;
+    float rep = 1.0f, freq = 0.0f, pres = 0.0f;
+    void seed(const std::vector<int32_t>& prompt, int last_n_, float rep_, float freq_, float pres_) {
+        hist = prompt;
+        last_n = last_n_, rep = rep_, freq = freq_, pres = pres_;
+        for (int32_t t : prompt) h = toy::mix(h, t);
+    }
+    // the token the request's greedy pick writes next and the row it owes for it (nothing mutated)
+    std::pair<int32_t, saguaro::sample::LogprobRow> next() const {
+        std::vector<float> row((size_t) toy::kVocab);
+        toy::write_logits(row.data(), h);
+        std::vector<float> sc((size_t) toy::kVocab);
+        const int n = std::min(last_n, (int) hist.size());
+        float mx = -INFINITY;
+        for (int v = 0; v < toy::kVocab; ++v) {
+            int c = 0;
+            for (int j = (int) hist.size() - n; j < (int) hist.size(); ++j) c += hist[j] == v;
+            float x = row[v];
+            if (c > 0) {
+                x = x <= 0.0f ? x * rep : x / rep;
+                x -= (float) c * freq + pres;
+            }
+            sc[v] = x;
+            if (x > mx) mx = x;
+        }
+        double s = 0.0;
+        for (float x : sc)
+            if (x > -INFINITY) s += std::exp((double) x - (double) mx);
+        const double lse = (double) mx + std::log(s);
+        int32_t pick = 0;
+        for (int v = 1; v < toy::kVocab; ++v)
+            if (sc[v] > sc[pick]) pick = v;   // (strict >: the lower id on a tie, as the greedy kernel's)
+        saguaro::sample::LogprobRow r;
+        r.id = pick;
+        r.lp = (float) ((double) sc[pick] - lse);
+        std::vector<int> ord((size_t) toy::kVocab);
+        for (int v = 0; v < toy::kVocab; ++v) ord[v] = v;
+        const int kk = std::min(k, toy::kVocab);
+        std::partial_sort(ord.begin(), ord.begin() + kk, ord.end(),
+                          [&](int a, int b) { return sc[a] > sc[b] || (sc[a] == sc[b] && a < b); });
+        r.n = kk;
+        for (int j = 0; j < kk; ++j) {
+            r.top[j] = ord[j];
+            r.top_lp[j] = (float) ((double) sc[ord[j]] - lse);
+        }
+        return {pick, r};
+    }
+    void advance(int32_t tok) { hist.push_back(tok), h = toy::mix(h, tok); }
+};
+
+bool lp_near(double a, double b) { return std::fabs(a - b) <= 1e-5 * (1.0 + std::fabs(b)); }
+
+// One run's rows against the oracle, token by token: every written token its row (none missing, none extra),
+// its id, its own logprob and its alternatives' ids and logprobs - and, when asked, the loop's own pick
+void lp_check(const Rec::S& s_, const std::vector<int32_t>& toks, LpOracle& o, bool check_picks) {
+    CHECK(s_.lps.size() == toks.size());
+    const size_t n = std::min(toks.size(), s_.lps.size());
+    for (size_t j = 0; j < n; ++j) {
+        const auto [pick, want] = o.next();
+        if (check_picks) CHECK(toks[j] == pick);
+        const auto& got = s_.lps[j];
+        CHECK(got.id == toks[j]);
+        CHECK(got.n == want.n);
+        CHECK(lp_near(got.lp, want.lp));
+        for (int i = 0; i < got.n && i < want.n; ++i) {
+            CHECK(got.top[i] == want.top[i]);
+            CHECK(lp_near(got.top_lp[i], want.top_lp[i]));
+        }
+        o.advance(toks[j]);
+    }
+}
+
+void lp_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), logprobs" : "host seat, logprobs";
+    {   // greedy, no penalties: the tokens are the reference's and every written token's row is the row of the
+        // state after every token before it - for k of 0 (the token's logprob alone), 1, 3, 20 and 25 (clamped)
+        for (const int k : {0, 1, 3, 20, 25}) {
+            Rig r(device, 2, 0, 4, 64, "", 7);
+            const std::vector<int32_t> p = prompt_of(11, 23);
+            r.submit(0, p, 30, -1, 0, 0, k);
+            r.run();
+            CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].error.empty());
+            CHECK(r.ev.s[0].toks == toy::toy_greedy(p, 30));
+            LpOracle o;
+            o.seed(p, 0, 1.0f, 0.0f, 0.0f);
+            o.k = std::min(k, saguaro::sample::kTopLogprobs);
+            lp_check(r.ev.s[0], r.ev.s[0].toks, o, true);
+        }
+    }
+    {   // drafted: the tokens drafted and accepted get their rows too (drafting changes no token and no row)
+        Rig r(device, 2, 3, 4, 64, "", 7);
+        const std::vector<int32_t> p = prompt_of(12, 25);
+        r.submit(0, p, 60, -1, 0, 0, 3);
+        r.run();
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == toy::toy_greedy(p, 60));
+        CHECK(r.ev.s[0].accepted > 0 && r.ev.s[0].accepted < r.ev.s[0].offered);
+        LpOracle o;
+        o.seed(p, 0, 1.0f, 0.0f, 0.0f);
+        o.k = 3;
+        lp_check(r.ev.s[0], r.ev.s[0].toks, o, true);
+    }
+    std::vector<int32_t> pen_toks;
+    {   // the request's penalties over the cell's window: the row follows the window the pick over that cell
+        // used - here the last 4 of the tokens before each, repeat 1.3, frequency 0.2, presence 0.1
+        Rig r(device, 2, 0, 4, 64, "", 7);
+        const std::vector<int32_t> p = prompt_of(14, 19);
+        r.submit(0, p, 40, -1, 0, 0, 3, 4, 1.3f, 0.2f, 0.1f);
+        r.run();
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].error.empty());
+        pen_toks = r.ev.s[0].toks;
+        LpOracle o;
+        o.seed(p, 4, 1.3f, 0.2f, 0.1f);
+        o.k = 3;
+        lp_check(r.ev.s[0], pen_toks, o, true);
+    }
+    {   // the same request drafted: drafting changes no token and no row - the rows are the plain run's, each
+        // cell's over the window of the tokens before it (the row-t index within the step)
+        Rig r(device, 2, 3, 4, 64, "", 7);
+        const std::vector<int32_t> p = prompt_of(14, 19);
+        r.submit(0, p, 40, -1, 0, 0, 3, 4, 1.3f, 0.2f, 0.1f);
+        r.run();
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == pen_toks);
+        LpOracle o;
+        o.seed(p, 4, 1.3f, 0.2f, 0.1f);
+        o.k = 3;
+        lp_check(r.ev.s[0], r.ev.s[0].toks, o, true);
+    }
+    {   // a stop token: it is written, so it gets its row too, and the answer ends "stop"
+        Rig r(device, 2, 0, 4, 64, "", 7);
+        const std::vector<int32_t> p = prompt_of(13, 17);
+        const auto ref = toy::toy_greedy(p, 30);
+        const int32_t st = ref[7];
+        size_t e = 0;
+        while (e < ref.size() && ref[e] != st) ++e;
+        CHECK(e < ref.size());
+        const std::vector<int32_t> want(ref.begin(), ref.begin() + (long) e + 1);
+        r.submit(0, p, 30, st, 0, 0, 5);
+        r.run();
+        CHECK(r.ev.s[0].finish == "stop" && r.ev.s[0].error.empty());
+        CHECK(r.ev.s[0].toks == want);
+        LpOracle o;
+        o.seed(p, 0, 1.0f, 0.0f, 0.0f);
+        o.k = 5;
+        lp_check(r.ev.s[0], want, o, true);
+    }
+    {   // not asked: no rows at all and the answer as before - no cost when the request does not ask
+        Rig r(device, 2, 2, 4, 64, "", 7);
+        const std::vector<int32_t> p = prompt_of(15, 21);
+        r.submit(0, p, 25);
+        r.run();
+        CHECK(r.ev.s[0].finish == "length" && r.ev.s[0].toks == toy::toy_greedy(p, 25) && r.ev.s[0].lps.empty());
+    }
+}
+
+// shared-openings-gl-142: a named cut inside the first user message is a shared opening, behind
+// HostConfig::root_doc (off by default).  The cut is named by the request (Submit::root_doc), checked by
+// conv::root_cut, and then the ordinary root path takes it: the first chat reads the document and saves
+// the state at the cut, later chats mount it, and the answers are the toy model's either way.
+void root_doc_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), a named document cut" : "host seat, a named document cut";
+    const int32_t T = 250;
+    auto low = [](std::vector<int32_t> p) {
+        for (int32_t& t : p) t %= 240;
+        return p;
+    };
+    const auto sys = cat({T, 1}, low(prompt_of(20, 40)));        // 42 tokens: the leading run
+    const auto doc = low(prompt_of(50, 40));                    // 40 tokens: the shared document
+    const auto tail = std::vector<int32_t>{T, 3};
+    auto chat = [&](int user) {   // the document is the first user turn's opening, before its question
+        return cat(cat(cat(sys, cat({T, 2}, doc)), low(prompt_of(user, 15))), tail);
+    };
+    const int64_t k = (int64_t) sys.size() + 2 + (int64_t) doc.size();   // 84: the document's end
+    auto rig_on = [&](int rows, int64_t root_min = 32, std::string dir = "", int resident = 4, int keep = 64) {
+        return std::make_unique<Rig>(device, rows, 3, resident, keep, dir, 7, T, toy::kContext, nullptr, root_min,
+                                      [](conv::StoreConfig&, sched::HostConfig& hc) { hc.root_doc = true; });
+    };
+    const auto a = chat(21), b = chat(22), c = chat(23);
+    {   // conv::root_cut's checks, on the prompt shape above (last turn boundary at 99)
+        CHECK(conv::root_cut(a, T, 32, k) == k);
+        CHECK(conv::root_cut(a, T, 32, k + 1) == k + 1);
+        CHECK(conv::root_cut(a, T, 100, k) == -1);   // below root_min
+        CHECK(conv::root_cut(a, T, 32, (int64_t) sys.size()) == -1);   // at the leading run's end, not past it
+        CHECK(conv::root_cut(a, T, 32, 99) == -1);   // at the last turn boundary
+        CHECK(conv::root_cut(a, T, 32, 100) == -1);  // past the last turn boundary
+        CHECK(conv::root_cut(std::vector<int32_t>{1, 2, 3}, T, 1, 2) == -1);   // no turn token
+        CHECK(conv::root_cut(a, -1, 32, k) == -1);
+    }
+    {   // same opening, different endings: chat 1 reads it, chat 2 and a third take the cut
+        auto r = rig_on(2);
+        r->submit(0, a, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[0].reused == 0 && r->ev.s[0].toks == toy::toy_greedy(a, 12));
+        CHECK(r->store->stats().roots == 1 && r->store->stats().root_uses == 0);
+        const uint64_t read_before = r->loop->stats().prefill_tokens;
+        r->submit(1, b, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[1].reused == k && r->ev.s[1].toks == toy::toy_greedy(b, 12));
+        CHECK(r->loop->stats().prefill_tokens - read_before == b.size() - (size_t) k);
+        r->submit(2, c, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[2].reused == k && r->ev.s[2].toks == toy::toy_greedy(c, 12));
+        CHECK(r->store->stats().roots == 1 && r->store->stats().root_uses == 2);
+        // an opening that differs in the document's last token shares nothing
+        auto diff = doc;
+        diff.back() = (diff.back() + 1) % 240;
+        const auto d = cat(cat(cat(sys, cat({T, 2}, diff)), low(prompt_of(21, 15))), tail);
+        r->submit(3, d, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[3].reused == 0 && r->ev.s[3].toks == toy::toy_greedy(d, 12));
+        CHECK(r->store->stats().roots == 2 && r->store->stats().root_uses == 2);
+        // another document entirely: its own root, not the first one's
+        const auto other = cat(cat(cat(sys, cat({T, 2}, low(prompt_of(51, 40)))), low(prompt_of(21, 15))), tail);
+        r->submit(4, other, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[4].reused == 0 && r->ev.s[4].toks == toy::toy_greedy(other, 12));
+        CHECK(r->store->stats().roots == 3);
+    }
+    {   // the switch off: the named cut is ignored, today's system opening (42) stands
+        Rig r(device, 2, 3, 4, 64, "", 7, T, toy::kContext, nullptr, 32);
+        r.submit(0, a, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r.run();
+        CHECK(r.store->stats().roots == 1);
+        r.submit(1, b, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r.run();
+        CHECK(r.ev.s[1].reused == (int64_t) sys.size() && r.ev.s[1].toks == toy::toy_greedy(b, 12));
+    }
+    {   // a cut below root_min, or at the last turn boundary: ignored, the scan stands (42, or none)
+        auto r = rig_on(2, 100);
+        r->submit(0, a, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[0].reused == 0 && r->store->stats().roots == 0 && r->ev.s[0].toks == toy::toy_greedy(a, 12));
+        auto q = rig_on(2);
+        q->submit(0, a, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, 99);
+        q->run();
+        q->submit(1, b, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, 99);
+        q->run();
+        CHECK(q->ev.s[1].reused == (int64_t) sys.size() && q->ev.s[1].toks == toy::toy_greedy(b, 12));
+    }
+    {   // donor gone first (and parked past the resident count): the sharer and a third still take the cut
+        auto r = rig_on(2, 32, "", /*resident=*/1);
+        r->submit(0, a, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        r->submit(1, b, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[1].reused == k && r->ev.s[1].toks == toy::toy_greedy(b, 12));
+        CHECK(r->store->stats().parks >= 1);   // giving memory back: resident 1 parks the idle one
+        const auto next = cat(cat(b, r->ev.s[1].toks), {T, 2, 5, T, 3});   // the sharer goes on from its own state
+        r->submit(2, next, 12);
+        r->run();
+        CHECK(r->ev.s[2].reused > k && r->ev.s[2].toks == toy::toy_greedy(next, 12));
+        for (conv::Record* x : r->store->records())   // donor and sharer both gone
+            if (!x->root) r->store->drop(*x);
+        r->submit(3, c, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[3].reused == k && r->ev.s[3].toks == toy::toy_greedy(c, 12));
+    }
+    {   // sharer gone first: the donor's state is untouched and goes on; then the root outlives both
+        auto r = rig_on(2);
+        r->submit(0, a, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        r->submit(1, b, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[1].reused == k);
+        for (conv::Record* x : r->store->records())   // the sharer's record only
+            if (!x->root && x->fed.size() >= b.size() && std::equal(x->fed.begin(), x->fed.begin() + (std::ptrdiff_t) b.size(), b.begin()))
+                r->store->drop(*x);
+        const auto next = cat(cat(a, r->ev.s[0].toks), {T, 2, 5, T, 3});
+        r->submit(2, next, 12);
+        r->run();
+        CHECK(r->ev.s[2].reused > k && r->ev.s[2].toks == toy::toy_greedy(next, 12));
+        for (conv::Record* x : r->store->records())
+            if (!x->root) r->store->drop(*x);
+        r->submit(3, c, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[3].reused == k && r->ev.s[3].toks == toy::toy_greedy(c, 12));
+    }
+    {   // the first chat saved meanwhile: a restart takes the cut from its file
+        const std::string dir = (std::filesystem::temp_directory_path() /
+                                  ("host_loop_test-rootdoc-" + std::to_string(TEST_GETPID()) + (device ? "-d" : "-h"))).string();
+        std::filesystem::remove_all(dir);
+        {
+            auto r = rig_on(1, 32, dir);
+            r->submit(0, a, 6, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+            r->run();
+            r->store->save_all();
+        }
+        auto r = rig_on(1, 32, dir);
+        r->submit(0, b, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[0].reused == k && r->ev.s[0].toks == toy::toy_greedy(b, 12));
+        r->store->save_all();   // both saved now
+        std::filesystem::remove_all(dir);
+    }
+    {   // too little memory for the copy: the chat reads as today, and the cut is not re-tried
+        auto r = rig_on(2);
+        r->submit(0, a, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->store->stats().roots == 1);
+        // room for the new record's four first allocations (16 cells + its fixed parts), then none:
+        // the mount's growth to 128 cells refuses, parking the donor frees room but the retry refuses too,
+        // and the first read chunk (11 cells) fits
+        r->mem->alloc_budget = 4;
+        r->submit(1, b, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        for (int i = 0; i < 100 && r->ev.s[1].read.empty(); ++i) r->loop->step();
+        CHECK(!r->ev.s[1].read.empty() && r->ev.s[1].toks.empty());   // read as today, past the failed copy
+        r->mem->alloc_budget = -1;
+        r->run();
+        CHECK(r->ev.s[1].reused == 0 && r->ev.s[1].toks == toy::toy_greedy(b, 12));
+        CHECK(r->store->stats().root_uses == 0 && r->store->stats().roots == 1);
+        r->mem->bad_copies = 1;   // the copy itself fails: read anew again
+        r->submit(2, c, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[2].reused == 0 && r->ev.s[2].toks == toy::toy_greedy(c, 12) && r->ev.s[2].error.empty());
+    }
+    {   // two chats at once with the same named cut: the document is read once
+        auto r = rig_on(2);
+        r->submit(0, a, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->submit(1, b, 12, -1, 0, 0, -1, 0, 1.0f, 0.0f, 0.0f, k);
+        r->run();
+        CHECK(r->ev.s[0].reused == 0 && r->ev.s[1].reused == k);
+        CHECK(r->ev.s[0].toks == toy::toy_greedy(a, 12) && r->ev.s[1].toks == toy::toy_greedy(b, 12));
+        CHECK(r->loop->stats().prefill_tokens == a.size() + b.size() - (size_t) k);
+    }
+}
+
+// SAGUARO_HOST_GIVEWAY_TABLE (ref/ELASTIC-HOST-PLAN.md 5.1, host-giveway-142 step 3): the card budget asks the
+// compiled give-way table's order (config::kGiveWayOrder) instead of the single give_way at the cache's floor.  A
+// fake family records the rank sequence the walk asks: enough at the first rank, all ranks needed, nothing gives
+// (the request waits as today - the walk adds no new end), and a chat that is being saved (rank 1 never touches
+// it - its memory is lent to the writer, LIFE-11).
+namespace {
+
+// The fake family: per-rank pools it gives from, recording every ask (rank, want) in the walk's order.
+struct GwFamily {
+    std::vector<std::pair<int, uint64_t>> order;   // (rank, want) asked, in order
+    std::map<int, uint64_t> pool, given;           // rank -> bytes it can give / has given
+    uint64_t give(int rank, uint64_t want) {
+        order.push_back({rank, want});
+        uint64_t left = 0;
+        if (auto it = pool.find(rank); it != pool.end()) left = it->second - given[rank];
+        uint64_t n = want < left ? want : left;
+        given[rank] += n;
+        return n;
+    }
+};
+
+// Wire a recording table walk into a CardBudget (host_main's wiring, over the fake family): ranks 1, 5 and 7,
+// each recording its ask.  The lambdas outlive the call, so they capture only `fam` (the owner is copied in).
+void wire_giveway(app::CardBudget& cards, GwFamily& fam) {
+    cards.table = true;
+    cards.sources.push_back({app::give_way_rank("saved_ram_copies"), "saved copies", false,
+        [&fam](int, uint64_t w) -> uint64_t { return fam.give(1, w); }});
+    cards.sources.push_back({app::give_way_rank("expert_ram_tier"), "expert RAM tier", false,
+        [&fam](int, uint64_t w) -> uint64_t { return fam.give(5, w); }});
+    cards.sources.push_back({app::give_way_rank("expert_vram_cache"), cards.name, true,
+        [&fam](int, uint64_t w) -> uint64_t { return fam.give(7, w); }});
+}
+
+}  // namespace
+
+void giveway_table_cases(bool device) {
+    g_seat = device ? "device seat (gpu::fake), give-way table" : "host seat, give-way table";
+    using GWOrder = std::vector<std::pair<int, uint64_t>>;
+    app::CacheFit f;
+    f.slots = {10};
+    f.floor = {4};
+    f.slot_bytes = {100};   // room = (10 - 4) x 100 = 600; whole slots of 100
+
+    {   // enough at the first rank: rank 1 (saved RAM copies) covers the want, the walk stops there
+        app::CardBudget b;
+        b.init({3}, {1000}, f);
+        GwFamily fam;
+        fam.pool[1] = 1000;   // rank 1 gives plenty; ranks 5/7 have nothing
+        wire_giveway(b, fam);
+        // shortfall: used 1000 + 300 over state 1000 -> want 300
+        const uint64_t got = b.make_room(3, 1000, 300, false, 42);
+        CHECK(got == 300);
+        CHECK((fam.order == GWOrder{{1, 300}}));                       // (only rank 1 asked)
+        CHECK(b.given[0] == 0 && b.state[0] == 1000);                  // (a RAM rank's give is not booked)
+        CHECK(b.floor_hits == 0);
+    }
+    {   // all ranks needed: rank 1 and 5 give part, the cache (rank 7) the rest, in the table's order
+        app::CardBudget b;
+        b.init({3}, {1000}, f);
+        GwFamily fam;
+        fam.pool[1] = 100;
+        fam.pool[5] = 100;
+        fam.pool[7] = 1000;
+        wire_giveway(b, fam);
+        const uint64_t got = b.make_room(3, 1000, 300, false, 42);
+        CHECK(got == 300);
+        CHECK((fam.order == GWOrder{{1, 300}, {5, 200}, {7, 100}}));   // (asked 1, then 5, then 7)
+        CHECK(b.given[0] == 100 && b.state[0] == 1100);                // (only the cache rank's give is booked)
+    }
+    {   // nothing gives: every rank asked in order, all give nothing, make_room returns 0 - the request then waits
+        // or is refused exactly as the single path's 0 does (wait_shortfall_cases, the alone-and-nothing case)
+        app::CardBudget b;
+        b.init({3}, {1000}, f);
+        GwFamily fam;   // (no pools: nothing gives)
+        wire_giveway(b, fam);
+        const uint64_t got = b.make_room(3, 1000, 300, false, 42);
+        CHECK(got == 0);
+        CHECK((fam.order == GWOrder{{1, 300}, {5, 300}, {7, 300}}));   // (every rank asked, in order)
+        CHECK(b.given[0] == 0 && !b.gave[0]);
+    }
+    {   // the cache rank is still floor-capped in the walk (G3): a want past the room gives only down to it
+        app::CardBudget b;
+        b.init({3}, {1000}, f);
+        GwFamily fam;
+        fam.pool[7] = 100000;   // (the cache would give plenty, but the floor caps it)
+        wire_giveway(b, fam);
+        const uint64_t got = b.make_room(3, 1000, 5000, false, 42);   // (want 5000 > room 600)
+        CHECK(got == 600);
+        CHECK(b.floor_hits == 1 && b.given[0] == 600);
+    }
+
+    if (device) {   // (the budget path is the card's: a host seat never calls make_room)
+        // nothing gives through the real Store's path: the answer ends as it does today, the walk ran
+        struct Wiring {
+            app::CardBudget cards;
+            conv::Store* store = nullptr;
+        };
+        auto w = std::make_shared<Wiring>();
+        GwFamily fam;   // (nothing gives)
+        auto set = [&](conv::StoreConfig& sc, sched::HostConfig&) {
+            w->cards.init({0}, {0}, f);   // (state 0: every allocation is short, the walk runs)
+            wire_giveway(w->cards, fam);
+            sc.make_room = [w](int dev, size_t bytes, bool failed, uint64_t conv) {
+                if (w->store) w->cards.make_room(dev, w->store->card_bytes(dev), bytes, failed, conv);
+            };
+            sc.shortfall = [w](int dev, size_t bytes) -> uint64_t {
+                return w->store ? w->cards.shortfall(dev, w->store->card_bytes(dev), bytes) : 0;
+            };
+        };
+        const auto p1 = prompt_of(71, 20);
+        Rig r(device, 2, 3, 4, 64, "", 7, -1, toy::kContext, nullptr, 2048, set);
+        w->store = r.store.get();
+        r.submit(0, p1, 300);
+        while (r.ev.s[0].toks.size() < 40) r.loop->step();
+        r.mem->cap = r.mem->card;   // (the card refuses every growth from here)
+        r.run();
+        CHECK(!fam.order.empty());                                   // (the walk ran through the Store)
+        CHECK(r.ev.s[0].finish == "memory" && r.loop->stats().memory_ends >= 1);   // (ends as today, no new end)
+        const auto ref = toy::toy_greedy(p1, 300);
+        CHECK(r.ev.s[0].toks.size() >= 40 &&
+              std::equal(r.ev.s[0].toks.begin(), r.ev.s[0].toks.end(), ref.begin()));
+    }
+
+    {   // a chat that is being saved: rank 1 gives the clean parked copy and never touches the one being saved
+        const std::string dir = temp_dir("giveway", device);
+        std::atomic<bool> stuck{false};
+        std::atomic<int> waiting{0};
+        auto set = [&](conv::StoreConfig& sc, sched::HostConfig& hc) {
+            hc.save_delay_s = 0;
+            sc.io_tap = [&](bool) {
+                ++waiting;
+                while (stuck) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                --waiting;
+            };
+        };
+        GwFamily fam;
+        app::CardBudget b;
+        conv::Store* st = nullptr;
+        b.init({0}, {1000}, f);
+        b.table = true;
+        b.sources.push_back({app::give_way_rank("saved_ram_copies"), "saved copies", false,
+            [&](int, uint64_t w) -> uint64_t {
+                const uint64_t n = st ? st->give_saved_copies(w) : 0;
+                fam.order.push_back({1, w});
+                return n;
+            }});
+        const auto pA = prompt_of(61, 20), pB = prompt_of(62, 20);
+        Rig r(device, 2, 0, 4, 64, dir, 7, -1, toy::kContext, nullptr, 2048, set);
+        st = r.store.get();
+        r.submit(0, pA, 8);
+        r.run();
+        r.submit(1, pB, 8);
+        r.run();
+        auto recs = r.store->records();
+        CHECK(recs.size() == 2);
+        conv::Record* A = recs[0];
+        conv::Record* B = recs[1];
+        std::string err;
+        CHECK(r.store->save(*B, err) && r.store->park(*B, err));   // B: a clean parked copy (file current, tier host)
+        CHECK(B->tier == conv::Tier::host && !B->dirty && !B->file.empty());
+        A->dirty = true;   // (the loop's turn save of it is done; its next turn's changes make it save again)
+        stuck = true;
+        CHECK(r.store->begin_save(*A, err) && A->save != nullptr);   // A: being saved, its memory lent to the writer
+        const uint64_t got = b.make_room(0, 1000, 300, false, 42);
+        CHECK(got > 0);
+        CHECK(B->tier == conv::Tier::file);                          // (B left RAM for its file)
+        CHECK(A->save != nullptr && A->tier == conv::Tier::device);  // (A being saved: never touched)
+        CHECK((fam.order == GWOrder{{1, 300}}));                     // (rank 1 asked once)
+        stuck = false;
+        r.store->wait_io();
+    }
+}
+
+// The wire's sampling table as QFN's request path reads it (engines/qfn's admission_parse.hpp adm_parse:221-287):
+// an absent top_p is 1.0 - the cut off - not the Params struct's 0.95 (a request that names no top_p sampled the
+// whole top_k list on saguaro-qfn and would answer differently here); min_p clamps to 0..1 (adm_parse's
+// std::clamp); penalty_last_n is the engine's window, 0..4096 (adm_parse's std::max, generate.cpp's
+// kPenaltyWindowCap).
+void sampling_parse_case() {
+    g_seat = "sampling parse";
+    auto ival = [](int64_t i) { wire::Value v; v.t = wire::Value::T::Int; v.i = i; return v; };
+    auto dval = [](double d) { wire::Value v; v.t = wire::Value::T::Real; v.d = d; return v; };
+    auto sval = [](const std::string& s) { wire::Value v; v.t = wire::Value::T::Str; v.s = s; return v; };
+    // An absent key keeps QFN's request-path default: greedy, top_p 1.0, top_k 20, no penalties, no seed.
+    {
+        wire::Kv kv;
+        std::vector<int32_t> stop;
+        auto p = serve::params_from(kv, &stop);
+        CHECK(sample::greedy_request(p));
+        CHECK(p.top_p == 1.0f);
+        CHECK(p.top_k == 20);
+        CHECK(p.min_p == 0.0f);
+        CHECK(p.penalty_last_n == 0);
+        CHECK(p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f);
+        CHECK(p.seed == 0);
+        CHECK(stop.empty());
+    }
+    // A positive temperature samples; 0 (or below) is greedy, as QE sends no temperature key for a greedy request.
+    {
+        wire::Kv kv{{"temperature", dval(0.7)}};
+        auto p = serve::params_from(kv, nullptr);
+        CHECK(!p.greedy);
+        CHECK(p.temperature == 0.7f);
+        CHECK(p.top_p == 1.0f);   // (the cut off unless the request names one: QFN's default, not the struct's 0.95)
+    }
+    {
+        wire::Kv kv{{"temperature", dval(0.0)}};
+        CHECK(sample::greedy_request(serve::params_from(kv, nullptr)));
+    }
+    // min_p clamps to 0..1 (admission_parse.hpp:282): above 1 keeps the head alone on saguaro-qfn (clamped to 1),
+    // below 0 is off (clamped to 0) - never the raw value (a min_p above 1 there sampled on, here would keep one).
+    {
+        wire::Kv kv{{"min_p", dval(5.0)}};
+        CHECK(serve::params_from(kv, nullptr).min_p == 1.0f);
+    }
+    {
+        wire::Kv kv{{"min_p", dval(-1.0)}};
+        CHECK(serve::params_from(kv, nullptr).min_p == 0.0f);
+    }
+    // penalty_last_n: the engine's window caps at 4096 (generate.cpp:1084's kPenaltyWindowCap, applied at
+    // generate.cpp:17020) and a negative one is 0 (admission_parse.hpp:283) - a request's huge one must not
+    // size a huge penalty history per row (host_loop.cpp's hist_), as the cap did on saguaro-qfn.
+    {
+        wire::Kv kv{{"penalty_last_n", ival(100000)}};
+        CHECK(serve::params_from(kv, nullptr).penalty_last_n == 4096);
+    }
+    {
+        wire::Kv kv{{"penalty_last_n", ival(2147483647)}};
+        CHECK(serve::params_from(kv, nullptr).penalty_last_n == 4096);
+    }
+    {
+        wire::Kv kv{{"penalty_last_n", ival(-5)}};
+        CHECK(serve::params_from(kv, nullptr).penalty_last_n == 0);
+    }
+    // The stop ids: comma-joined, as serve/model_host.py's _sampling_kv writes them.
+    {
+        wire::Kv kv{{"stop", sval("12,34,0")}};
+        std::vector<int32_t> stop;
+        serve::params_from(kv, &stop);
+        CHECK((stop == std::vector<int32_t>{12, 34, 0}));
+    }
+    // A request's own seed rides as it is; 0 (absent) the loop replaces with a time seed (host_loop.cpp:764).
+    {
+        wire::Kv kv{{"seed", ival(42)}};
+        CHECK(serve::params_from(kv, nullptr).seed == 42);
+    }
+}
+
 int main() {
 #ifndef _WIN32
     reader_ends_with_the_loop();
 #endif
+    quit_cases(false);
+    quit_cases(true);
+    quit_between_pieces_case(false);
+    quit_between_pieces_case(true);
+    cancel_between_pieces_case(false);
+    cancel_between_pieces_case(true);
+    quit_beside_read_case(false);
+    quit_beside_read_case(true);
+    watchdog_rule_case();
+    lone_read_case(false);
+    lone_call_case(false);
+    lone_points_case();
+    lone_read_case(true);
+    lone_call_case(true);
+    quiet_memory_case(false);
+    quiet_memory_case(true);
+    watchdog_case(false);
+    watchdog_case(true);
+    gather_case(false);
+    gather_case(true);
+    for (const bool d : {false, true}) window_where_case(d, false), window_where_case(d, true);
     cases(false);
     cases(true);
     beside_cases(false);
     beside_cases(true);
-    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), disk_cases(d), move_cases(d);
+    for (const bool d : {false, true}) beside_read_cases(d), memory_cases(d), wait_shortfall_cases(d), refused_cases(d), rest_cases(d), disk_cases(d), move_cases(d), lp_cases(d), root_doc_cases(d), giveway_table_cases(d);
+    sampling_parse_case();
     if (g_fail) {
         std::fprintf(stderr, "host_loop_test: %d failures\n", g_fail);
         return 1;

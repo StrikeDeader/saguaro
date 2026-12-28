@@ -285,6 +285,7 @@ constexpr uint64_t kRestoreCapNone = maya::session_cap::kNone;
 struct RestoreCapSeams {
     std::function<uint64_t(const std::string&)> stat_bytes;
     std::function<bool(uint64_t& free, uint64_t& total)> disk_space;
+    std::function<void(const std::string&)> log;   // (the eviction's line; unset: stderr)
 };
 
 inline bool enforce_restore_dir_cap(const std::string& dir, uint64_t max_bytes, uint64_t reserve_bytes,
@@ -326,6 +327,11 @@ inline bool enforce_restore_dir_cap(const std::string& dir, uint64_t max_bytes, 
     for (size_t i : plan.drop) {
         std::error_code rec_ec;
         if (std::filesystem::remove(files[i][0], rec_ec) && !rec_ec) ++evicted;
+    }
+    if (evicted > 0) {
+        const std::string line = "ling restore: " + maya::session_cap::size_limit_line(plan, evicted);
+        if (seams.log) seams.log(line);
+        else std::fprintf(stderr, "%s\n", line.c_str());
     }
     if (evicted_out) *evicted_out = evicted;
     return true;

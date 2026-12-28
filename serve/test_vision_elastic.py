@@ -8,6 +8,7 @@ reclaimed (VRECLAIM), while conversations keep decoding when the engine lends.
 from __future__ import annotations
 
 import contextlib
+import shutil
 import sys
 import tempfile
 import threading
@@ -209,6 +210,31 @@ class ElasticVision(unittest.TestCase):
         self.assertGreater(svc.last_image_at, 0.0)
         self.assertEqual(svc.fifo._used, 0)                     # the turn was given back with the encode
 
+    def test_the_engine_gets_the_pictures_keys(self):
+        svc, _ = self.make(lend=True)
+        name = "0123456789abcdef0123456789abcdef.sve"
+        svc.vision.rows = svc.vision.rows.rename(svc.vision.dir / name)
+        seen = []
+        def generate(ids, max_new, sampling, cancel, embeddings=None):
+            seen.append((sampling.get("strata_img_keys"), embeddings))
+            yield from ()
+        svc.engine.generate = generate
+        ids = self.picture(svc)[0]
+        path = svc.embeddings.path
+        list(svc.run(ids, False, None, 4, {"strata_img_keys": ["dead"]}, threading.Event()))
+        self.assertEqual(seen, [(["0123456789abcdef"], path)])  # (ours, not what a client put there)
+        self.assertEqual(svc.picture_keys, {})
+        svc.embeddings.path = None
+        list(svc.run([1, 2], False, None, 4, {"strata_img_keys": ["dead"]}, threading.Event()))
+        self.assertIsNone(seen[1][1])
+        self.assertIsNone(seen[1][0])                  # (a text request: a client's own keys never reach the engine)
+        # an encoder that names its files another way: the engine hashes the rows itself
+        svc.vision.rows = svc.vision.rows.rename(svc.vision.dir / "img.sve")
+        self.picture(svc)
+        self.assertEqual(svc.picture_keys, {str(svc.embeddings.path): []})  # (no server keys for this file)
+        list(svc.run(ids, False, None, 4, {"strata_img_keys": ["dead"]}, threading.Event()))
+        self.assertIsNone(seen[2][0])
+
     def test_idle_stops_the_encoder_and_gives_the_vram_back(self):
         svc, log = self.make()
         self.picture(svc)
@@ -225,6 +251,58 @@ class ElasticVision(unittest.TestCase):
         self.assertTrue(svc.vision.running)
         self.assertEqual(svc.engine.vram_calls, [1536])
 
+    def test_a_turn_with_only_known_pictures_starts_nothing(self):
+        # (a client sends the conversation's pictures again with every turn: the encoder came up for 2.9 s for none)
+        svc, log = self.make(lend=True)
+        known = {}
+        svc.vision.load, svc.vision.normalize = lambda s: s.encode(), lambda d: d
+        svc.vision.cached, svc.vision.known = known.get, known.__setitem__
+        self.picture(svc)
+        self.assertEqual(log, [("lend", 1536), ("start",), ("encode",)])
+        self.assertEqual(svc._vision_idle_down(force=True), "down")
+        del log[:]
+        last = svc.last_image_at
+        ids = self.picture(svc)[0]
+        self.assertEqual(log, [])
+        self.assertEqual(svc.last_image_at, last)               # (nor does it keep a running encoder up)
+        self.assertFalse(svc.vision_held)
+        self.assertEqual(svc.embeddings.path.read_bytes(), b"rows")
+        self.assertTrue(ids)
+        # one new picture among them: the encoder starts once, for that one
+        known.clear()
+        self.picture(svc)
+        self.assertEqual(log, [("lend", 1536), ("start",), ("encode",)])
+
+    def test_the_reader_answers_a_known_picture_without_its_process(self):
+        from serve.qfn_engine import Vision
+        v = Vision({"exe": "e", "mmproj": "m", "model": "g", "elastic": True})
+        self.addCleanup(lambda: shutil.rmtree(v.dir, ignore_errors=True))
+        self.assertIsNone(v.cached(b"a"))
+        rows = v.dir / "aa.sve"
+        rows.write_bytes(b"rows")
+        v.cache["aa"], v.cache["bb"] = (rows, 7), (rows, 1)
+        v.known(b"a", (rows, 7))
+        self.assertEqual(v.cached(b"a"), (rows, 7))
+        self.assertEqual(list(v.cache), ["bb", "aa"])           # (most recently used last, as encode() keeps it)
+        self.assertIsNone(v.cached(b"b"))
+        rows.unlink()
+        self.assertIsNone(v.cached(b"a"))                       # its file is gone: encoded again
+        self.assertNotIn("aa", v.cache)
+
+    def test_a_known_picture_is_not_scaled_again(self):
+        from serve import vision_scale
+        svc, log = self.make(lend=True)
+        known, calls = {}, []
+        svc.vision.max_pixels = 100
+        svc.vision.load, svc.vision.normalize = lambda s: s.encode(), lambda d: d
+        svc.vision.cached, svc.vision.known = known.get, known.__setitem__
+        scale, vision_scale.scale_to_tower = vision_scale.scale_to_tower, lambda d, m: (calls.append(d) or d, 0, 0)
+        self.addCleanup(setattr, vision_scale, "scale_to_tower", scale)
+        self.picture(svc)
+        self.picture(svc)
+        self.assertEqual(calls, [b"x.png"])
+        self.assertEqual(log, [("lend", 1536), ("start",), ("encode",)])
+
     def test_a_request_holding_the_engine_keeps_it_up(self):
         svc, log = self.make(elastic_idle_s=0.0)                # idle time passed: the FIFO is what says busy
         self.picture(svc)
@@ -235,6 +313,22 @@ class ElasticVision(unittest.TestCase):
             svc.fifo.release()
         self.assertTrue(svc.vision.running)
         self.assertEqual(svc.engine.vram_calls, [1536])
+
+    def test_a_picture_chat_s_respelled_reply_is_recognised(self):
+        # (the prompt as sent has a picture's placeholder once for each of its tokens, the next one as rendered once)
+        from serve.qfn_engine import TurnReuse
+        svc, _ = self.make(lend=True)
+        svc.engine.turn_reuse = turns = TurnReuse()
+        msgs = [{"role": "user", "content": [{"type": "text", "text": "what is this?"}, {"type": "image", "source": "x.png"}]}]
+        kw = {}
+        ids, _, _ = svc.prepare(msgs, None, kw)
+        gen = svc.tok.encode("a  cat")
+        turns.remember(ids, gen, kw["_gen_tail"], kw["_turn"])
+        svc.embeddings.path.unlink()
+        msgs = msgs + [{"role": "assistant", "content": "a cat"}, {"role": "user", "content": "sure?"}]
+        ids2, _, _ = svc.prepare(msgs, None, {})
+        self.assertEqual(turns.figures()["hits"], 1)
+        self.assertEqual(ids2[:len(ids) + len(gen)], ids + gen)
 
     def test_a_cache_that_cannot_shrink_still_gets_its_encoder(self):
         svc, log = self.make(refuse=True)                       # an engine without --vram-elastic

@@ -31,6 +31,11 @@
 #include <sstream>
 #include <string>
 
+#if defined(__APPLE__)
+#include "../../../runtime/mem/platform/mac/mac_memory.hpp"
+#include "../../../runtime/mem/platform/mac_facts.hpp"
+#endif
+
 namespace maya::platform {
 
 /// The files the reader looks at; the defaults are the real ones (the tests point them at a fixture directory).
@@ -220,13 +225,34 @@ inline uint64_t ram_under_cgroup_limits(uint64_t host, const RamProbePaths& path
     return room && *room < host ? *room : host;
 }
 
-/// The host figure a decision reads: MemAvailable capped by the cgroup room; nullopt when MemAvailable is
-/// unreadable (the caller's own unknown).
+/// The host figure a decision reads: MemAvailable capped by the cgroup room; on macOS what it can give without
+/// compressing or swapping (arena_avail, the Metal engine's own rule). nullopt when that is unreadable, and on Windows.
 inline std::optional<uint64_t> host_ram_available_bytes(const RamProbePaths& paths = {},
                                                         bool credit_file_cache = false) {
+#if defined(__APPLE__)
+    if (paths.meminfo == RamProbePaths{}.meminfo) {   // (a test's own files are read as given)
+        saguaro::mem::MacVmPages p;
+        if (!saguaro::mem::mac_vm_pages(p)) return std::nullopt;
+        const auto bytes = [&](uint64_t pages) { return (double) pages * (double) p.page; };
+        return (uint64_t) saguaro::mem::arena_avail(bytes(p.free), bytes(p.purgeable), bytes(p.inactive), bytes(p.speculative),
+                                                    bytes(p.file_backed));
+    }
+#endif
     const std::optional<uint64_t> avail = meminfo_available_bytes(paths.meminfo);
     if (!avail) return std::nullopt;
     return ram_under_cgroup_limits(*avail, paths, credit_file_cache);
+}
+
+/// What an engine sizes its host RAM from. Free RAM that cannot be read counts as kUnknownHostRam for every engine: a
+/// careful size, not 0 and not "no limit". The caller says so (`known`).
+inline constexpr uint64_t kUnknownHostRam = 4ull << 30;
+struct HostRamFigure {
+    uint64_t bytes = kUnknownHostRam;
+    bool known = false;
+};
+inline HostRamFigure host_ram_to_size_from(const RamProbePaths& paths = {}) {
+    if (const auto b = host_ram_available_bytes(paths)) return {*b, true};
+    return {};
 }
 
 }  // namespace maya::platform

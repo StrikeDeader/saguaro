@@ -2,7 +2,8 @@
 
 Back to the [README](../README.md).
 
-On a Mac the setup asks which model: GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B or Inkling 2 Mini. On a Mac of
+On a Mac the setup asks which model: GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini or Muse Glimmer
+1.5 30B. On a Mac of
 64 GB or less it offers Qwen4-35B-A3B and marks how each runs beside other apps (Qwen4 and Inkling well; Flash-Next and
 GLM slow there, best on a Mac left to them), then asks how much of the RAM Saguaro may use (below).
 
@@ -12,8 +13,16 @@ pictures (`vision-glm`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
 its context menu stops at 131072, the length this engine is measured to (the CUDA / HIP one goes to 1M). The setup
 offers no model beyond the ones below: DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash, Ling-3.2-air,
-ERNIE-5.5-Flash, NemoChonk and Muse Glimmer are set up on NVIDIA / AMD only for now, and picking one stops the setup with that
-reason. (Muse Glimmer's engine does run on Apple Silicon: [its page](models/glimmer.md).)
+ERNIE-5.5-Flash and NemoChonk are set up on NVIDIA / AMD only for now, and picking one stops the setup with that
+reason.
+
+Muse Glimmer 1.5 30B runs on the Mac on the model host (`saguaro-model`, the root CMake with
+`MAYA_KERNELS_METAL=ON` in `build-metal`), from the catalog's published packs - the default INT4 Q4_K with its
+DFlash-2 drafter, `./saguaro.sh --setup --model glimmer`. One conversation at a time; the context menu stops at
+262144, the length measured on an M2 Max with 32 GB, where the model + drafter used about 19 GiB of the Mac's memory,
+also with the 256K chat full, wrote code at 44 and prose at 19 tokens/s on 500-660-token prompts (54 on one short code answer) and read prompts at
+109-112 tokens/s. A Mac with less memory is warned
+and asked, never refused; pictures are not offered on a Mac yet. Its figures are on [its page](models/glimmer.md).
 
 Qwen3.8-Flash-Next runs on the Mac too, on `saguaro-qfn`'s Metal engine (`engines/qfn/metal`): the setup offers its
 two streaming quants (`gsq-iq3_s`, `ud-q4_k_xl` - the other three of them are NVIDIA / AMD only), with no picture tower
@@ -262,3 +271,21 @@ cmake -S . -B build-metal -DMAYA_ENABLE_METAL=ON
 cmake --build build-metal -j
 ctest --test-dir build-metal          # the parity tests above (the 45-layer fixture needs Python with numpy)
 ```
+
+## Muse Glimmer on a Mac: the checklist
+
+A Mac run of Muse Glimmer (the setup's Mac path, PLAN-glimmer-setup-mac-142):
+
+1. **Setup:** `./saguaro.sh --setup --backend metal --model glimmer` on an Apple Silicon Mac (32 GB measured;
+   16 GB is warned and asked, never refused). The menu offers the catalog's six packs; the default INT4 Q4_K +
+   DFlash-2 drafter; the context menu stops at 262144 (the measured one).
+2. **Start:** the server starts `build-metal/saguaro-model` (the `MAYA_KERNELS_METAL` build) with the written
+   config; `./saguaro.sh` brings it up.
+3. **One answer:** one conversation answers a prompt (the measured M2 Max figures: code 44, prose 19 tokens/s on
+   500-660-token prompts, 54 on one short code answer, reading 109-112 tokens/s; about 19 GiB of the 32 GB used,
+   also with the 256K chat full).
+4. **A picture request's refusal:** a request with a picture or video is refused with the plain line (no Metal
+   picture reader yet) - the text answer still works.
+5. **Update:** `./saguaro.sh --update` (a git pull, then a start) recompiles `saguaro-model` when the source
+   moved (`refresh_engine` and the stamp-clean rebuild both through the model host's own build step, not
+   GLM's `maya-metal`), and leaves it alone when it did not.

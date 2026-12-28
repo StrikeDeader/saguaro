@@ -6,6 +6,8 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -168,6 +170,37 @@ int main() {
         check(t.pinned_at(0) && t.pinned_at(total - 1), "the first and last granule are pinned");
         t.close();
     }
+
+#if defined(SAGUARO_RANGE_LOCK) && defined(__linux__)
+    // HIP on Linux (PLAN-locked-ram-audit-142, step 2): release() locks a given-back granule PROT_NONE, so
+    // ROCm's kept registration cannot fault its pages back in; ensure() opens it again before pinning.
+    {
+        GranuleArena e;
+        FakePinner q;
+        check(e.open(64 * M, 64 * M, err), "open for the lock test");
+        q.base = e.base();
+        check(e.ensure(0, 1024, q, err), "pin the only granule");
+        e.release(q);
+        auto perms = [&](uint8_t* at) -> std::string {
+            std::ifstream maps("/proc/self/maps");
+            std::string line;
+            while (std::getline(maps, line)) {
+                std::istringstream ls(line);
+                std::string range, p;
+                ls >> range >> p;
+                const auto dash = range.find('-');
+                const uintptr_t lo = std::stoull(range.substr(0, dash), nullptr, 16);
+                const uintptr_t hi = std::stoull(range.substr(dash + 1), nullptr, 16);
+                if ((uintptr_t) at >= lo && (uintptr_t) at < hi) return p;
+            }
+            return "";
+        };
+        check(perms(e.base()) == "---p", "a released granule is locked PROT_NONE");
+        check(e.ensure(0, 1024, q, err) && e.base()[0] == 0, "re-ensure opens it again, zero-filled");
+        check(perms(e.base()) == "rw-p", "and the opened granule is writable again");
+        e.close();
+    }
+#endif
 
     // the arena's gate (P125w, PLAN-p125w-glm-hip-lazy), driver-free: the promise OR the proof opens it - CUDA on
     // the promise, HIP on the probe (ROCm refuses the attribute although its flat VA keeps the address, the case

@@ -51,11 +51,43 @@ endif()
 # N0.7: the family's MoE library - the CPU core is the header nemochonk/moe/moe.hpp; moe_buffers.cpp is the
 # device buffer plan (empty without a backend), moe_gpu.cu the kernels.  One target, as the plan binds.
 # N0.8: moe_cpu_lane.cpp the CPU lane - the RAM experts' rows on the x86 tiers (moe_lane_kern.inc one
-# body per tier), bit-identical across tiers and to the core.
+# body per tier), bit-identical across tiers and to the core for MXFP4; the Q8_K-activation types take
+# QFN's vector rows (nc-lane-vector-142, see moe_cpu_lane.hpp) - the shared AVX1 include
+# (include/saguaro/kernels/cpu/iq_avx1_kern.inc) and engines/qfn's iq / kq kernel TUs below, the same
+# files engines/qfn/CMakeLists.txt compiles for strata_kernels_cpu, per-file ISA flags as there.
 # third_party/ggml: the block layouts and codebook grids (llama.cpp MIT) the core and the kernels read.
 add_library(nemochonk_moe STATIC moe/moe_buffers.cpp moe/moe_cpu_lane.cpp)
-target_include_directories(nemochonk_moe PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/third_party/ggml)
-target_link_libraries(nemochonk_moe PUBLIC maya_warnings)
+target_include_directories(nemochonk_moe PUBLIC ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/third_party/ggml
+                                                ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/engines/qfn/include)
+target_link_libraries(nemochonk_moe PUBLIC maya_warnings saguaro_experts_tier)
+# the QFN vector rows (x86, GCC / Clang: their per-function / per-file ISA spellings).  MSVC / other
+# hosts compile none of them and the lane takes the scalar rows (moe_cpu_lane.cpp's NL_VECTOR guard).
+# iq_avx2.cpp's VNNI forms are off (SAGUARO_AVXVNNI=0: the plain, non-VNNI forms - the same bits
+# as the plain iq256_rows, not the ggml-order iq256x_rows; the vector rows are within the test's
+# q8k_close bound, not bit-for-bit); iq256_variant()'s gather probes are provided by moe_cpu_lane.cpp
+# (expert_layout.cpp itself is not compiled here - its other entry points pull hadamard / q2_0 /
+# act_quant TUs).  The AVX-512 TU takes -ffp-contract=off as a conservative lane choice (engines/qfn's
+# strata_kernels_cpu build does not set it): no mul+add in that TU contracts into an FMA.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64|i.86" AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+  set(NEMOCHONK_QFN_CPU ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx2.cpp
+                        ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx512.cpp
+                        ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/kq_avx2.cpp
+                        ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/kq_avx1.cpp)
+  target_sources(nemochonk_moe PRIVATE ${NEMOCHONK_QFN_CPU})
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx2.cpp PROPERTIES
+                              COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx512.cpp PROPERTIES
+                              COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mavx512vpopcntdq;-mbmi2;-mf16c;-mfma;-ffp-contract=off")
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/kq_avx2.cpp PROPERTIES
+                              COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/kq_avx1.cpp PROPERTIES
+                              COMPILE_OPTIONS "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
+  # saguaro-model also links QFN's own build of these files (VNNI on): the same names would be merged into one
+  set_property(SOURCE moe/moe_cpu_lane.cpp ${NEMOCHONK_QFN_CPU} APPEND PROPERTY COMPILE_DEFINITIONS
+               strata=strata_nemochonk ggml_table_f32_f16=ggml_table_f32_f16_nemochonk)
+  set_property(SOURCE ${PROJECT_SOURCE_DIR}/engines/qfn/src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+               SAGUARO_AVXVNNI=0)
+endif()
 if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   target_compile_definitions(nemochonk_moe PUBLIC NEMOCHONK_MOE_GPU=1)
   target_sources(nemochonk_moe PRIVATE moe/moe_gpu.cu)
@@ -254,6 +286,15 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME nemochonk_mm_route_test COMMAND nemochonk_mm_route_test)
   set_tests_properties(nemochonk_mm_route_test PROPERTIES LABELS nemochonk)
 
+  # PLAN-nc-paths-prep-142 step 5: the dev::settle capability gate off card - the pure
+  # speed_path_runnable / measured_cards table over sm_75 / sm_61 / gfx1201 / fake / CPU, and
+  # settle() itself on the CPU build (explicit requests forced off, the unset default).  nc_dev.cpp
+  # is compiled in directly, CPU backend; no card, no GPU.
+  add_executable(nemochonk_nc_dev_settle_test tests/nc_dev_settle_test.cpp model/nc_dev.cpp)
+  target_include_directories(nemochonk_nc_dev_settle_test PRIVATE ${PROJECT_SOURCE_DIR}/models)
+  add_test(NAME nemochonk_nc_dev_settle_test COMMAND nemochonk_nc_dev_settle_test)
+  set_tests_properties(nemochonk_nc_dev_settle_test PROPERTIES LABELS nemochonk)
+
   # PLAN-nc-speed-ep: the family's TP group Comm off card - nc_tp_comm.hpp (the port of gl-speed-tp's
   # GlmTpComm, saguaro/q1-gl-speed-tp) over a fake device layer whose copies move the bytes: the plan's
   # "the Comm's fake ranks".  The member-order sum bitwise, the two phases, the seq / slot parity, the
@@ -387,13 +428,22 @@ if(MAYA_BUILD_TESTS)
     add_executable(nemochonk_moe_cpu_lane_test tests/moe_cpu_lane_test.cpp)
     target_link_libraries(nemochonk_moe_cpu_lane_test PRIVATE nemochonk_moe nemochonk_ref maya_warnings)
     add_test(NAME nemochonk_moe_cpu_lane_test COMMAND nemochonk_moe_cpu_lane_test)
-    set_tests_properties(nemochonk_moe_cpu_lane_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk)
+    # NEMOCHONK_LANE_VECTOR defaults off (nc-lane-fix-142 step 2); the test's vs_double runs the
+    # production widths against the double sum, so ctest turns the vector rows on for it
+    set_tests_properties(nemochonk_moe_cpu_lane_test PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk
+                            ENVIRONMENT "NEMOCHONK_LANE_VECTOR=1")
     # job 141 (PLAN-speed-single-card-141 step 3): the lane's persistent workers - moe_lane_pool.hpp's dispatch
     # protocol on its own (the claim loop's shape, an escaping exception, the sleep arm, the model's lifecycle)
     add_executable(nemochonk_lane_pool_test tests/lane_pool_test.cpp)
     target_link_libraries(nemochonk_lane_pool_test PRIVATE nemochonk_moe maya_warnings)
     add_test(NAME nemochonk_lane_pool_test COMMAND nemochonk_lane_pool_test)
     set_tests_properties(nemochonk_lane_pool_test PROPERTIES LABELS nemochonk)
+    # nc-lane-fix-142 step 3: the row-split dispatch (moe_lane_split.hpp) with an allocation
+    # failing in one worker, pooled and spawned, under a watchdog
+    add_executable(nemochonk_lane_split_test tests/lane_split_test.cpp)
+    target_link_libraries(nemochonk_lane_split_test PRIVATE nemochonk_moe maya_warnings)
+    add_test(NAME nemochonk_lane_split_test COMMAND nemochonk_lane_split_test)
+    set_tests_properties(nemochonk_lane_split_test PROPERTIES LABELS nemochonk)
 
     # N1.1: the Model end to end on the tiny goldens (prefill / decode / a 1-draft verify step / the MTP head,
     # the f32 reference store at the f32 bar and the int8 store, both name schemes, the parts' save / restore)
@@ -426,7 +476,7 @@ if(MAYA_BUILD_TESTS)
 
     # N1.2: the placement, pure - the pack's prices, exec::choose's rows mapped to the family's stages, the cut
     add_executable(nemochonk_place_test tests/place_test.cpp)
-    target_link_libraries(nemochonk_place_test PRIVATE nemochonk_ref maya_artifact maya_exec_comm maya_mem_planner maya_sample
+    target_link_libraries(nemochonk_place_test PRIVATE saguaro_experts_tier nemochonk_ref maya_artifact maya_exec_comm maya_mem_planner maya_sample
                                                     maya_warnings)
     target_include_directories(nemochonk_place_test PRIVATE ${PROJECT_SOURCE_DIR}/models ${PROJECT_SOURCE_DIR}/include
                                                             ${PROJECT_SOURCE_DIR}/third_party/ggml)
@@ -456,6 +506,34 @@ if(MAYA_BUILD_TESTS)
       add_test(NAME nemochonk_model_place_fake_test_pooled COMMAND nemochonk_model_place_fake_test)
       set_tests_properties(nemochonk_model_place_fake_test_pooled PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
                            LABELS nemochonk ENVIRONMENT "NEMOCHONK_LANE_POOL=1")
+      # nc-ram-experts-142 step 3: the row-split lane (NEMOCHONK_LANE_SPLIT=1) over the same residency
+      # mixes - 1, 2 and the default worker counts, and on the persistent pool - the logits bit-identical
+      foreach(_split_arm "nemochonk_model_place_fake_test_split" "nemochonk_model_place_fake_test_split_1"
+                         "nemochonk_model_place_fake_test_split_2" "nemochonk_model_place_fake_test_split_pooled")
+        add_test(NAME ${_split_arm} COMMAND nemochonk_model_place_fake_test)
+        set_tests_properties(${_split_arm} PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk
+                        ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1")
+      endforeach()
+      set_tests_properties(nemochonk_model_place_fake_test_split_1 PROPERTIES
+                           ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_THREADS=1")
+      set_tests_properties(nemochonk_model_place_fake_test_split_2 PROPERTIES
+                           ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_THREADS=2")
+      set_tests_properties(nemochonk_model_place_fake_test_split_pooled PROPERTIES
+                           ENVIRONMENT "NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_POOL=1")
+      # the experts through runtime/experts' RAM store and read cache: the same logits, with either lane
+      foreach(_tier_arm "" "_split")
+        add_test(NAME nemochonk_model_place_fake_test_tier${_tier_arm} COMMAND nemochonk_model_place_fake_test)
+        set_tests_properties(nemochonk_model_place_fake_test_tier${_tier_arm} PROPERTIES FIXTURES_REQUIRED nemochonk_fixtures
+                             LABELS nemochonk ENVIRONMENT "SAGUARO_NC_EXPERT_TIER=1")
+      endforeach()
+      set_tests_properties(nemochonk_model_place_fake_test_tier_split PROPERTIES
+                           ENVIRONMENT "SAGUARO_NC_EXPERT_TIER=1;NEMOCHONK_LANE_SPLIT=1;NEMOCHONK_LANE_THREADS=2")
+      # nc-read-ram-142 step 4: partial streaming past a small stream cap (the same residency
+      # mixes, a 160-token read; copies counted, logits bit-identical)
+      add_test(NAME nemochonk_model_place_fake_test_stream_partial COMMAND nemochonk_model_place_fake_test)
+      set_tests_properties(nemochonk_model_place_fake_test_stream_partial PROPERTIES
+                           FIXTURES_REQUIRED nemochonk_fixtures LABELS nemochonk
+                           ENVIRONMENT "NEMOCHONK_STREAM_PARTIAL=1")
       # PLAN-rc2-merge-review item 1: the rollback's replay arm against the snapshot arm's under a TP group
       # (the begin() rewind's merge resolution reads the member's staged inputs with the member's shapes) -
       # the two arms over one tp-stages placement, every call's logits and parts bit for bit

@@ -42,11 +42,11 @@ HAS_BASH = os.name != "nt" and shutil.which("bash") is not None
 BASH_SKIP = ("Windows' bash is the WSL stub - with no distribution installed, every call ends in its "
              "store message")
 WIN_BETA = r"C:\llm\saguaro-beta"
-STEP_NAMES = ("update", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
+STEP_NAMES = ("update", "stock-start", "build-log", "report", "prod-configs", "served-smoke", "monitor", "page",
               "restart-saves", "long-answer", "long-ctx", "ram-growth")
 # the win host's steps, in order: the cardless-VM steps the plan names (update, check, setup, build-log, probe,
 # update-running), then the model steps, which SKIP while nvidia-smi does not answer
-WIN_STEP_NAMES = ("update", "check", "setup", "build-log", "probe", "update-running",
+WIN_STEP_NAMES = ("update", "stock-start", "check", "setup", "build-log", "probe", "update-running",
                   "served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "ram-growth")
 # the production install as a path component (the beta install's name contains it as a substring, so the
 # lookahead keeps /opt/llm/saguaro-beta out of the match)
@@ -238,6 +238,48 @@ class UpdateStep(unittest.TestCase):
     def test_the_beta_dir_is_quoted_too(self):
         s = dict(RG.steps_for("mangonel", "v1.3.0-rc8", knobs(beta="/opt/llm/my beta")))["update"]
         self.assertIn("BETA='/opt/llm/my beta'", s)
+
+
+class StockStartStep(unittest.TestCase):
+    def test_a_fresh_stock_start_one_chat_and_stop(self):
+        s = dict(RG.steps_for("mortar", "v1.3.0-rc8", knobs()))["stock-start"]
+        self.assertIn('./saguaro.sh --config "$CFG" --port 8091', s)   # the stock start, on the gate's port
+        self.assertNotIn("serve/server.py", s)                          # never the server directly
+        self.assertNotIn('if ! curl', s)                                # never reuses an already-up server
+        self.assertIn("/health", s)
+        self.assertIn("/v1/chat/completions", s)
+        self.assertIn('kill -- -"$started"', s)
+        self.assertEqual(s.count('setsid nohup ./saguaro.sh --config "$CFG" --port 8091'), 1)
+        self.assertEqual(s.count("/v1/chat/completions"), 1)
+        self.assertLess(s.index("PORT=8091"), s.index('setsid nohup ./saguaro.sh'))
+        self.assertNotIn("second-card", s)                              # mortar has one card
+
+    def test_a_second_card_start_on_a_multi_card_host(self):
+        s = dict(RG.steps_for("mangonel", "v1.3.0-rc8", knobs()))["stock-start"]
+        self.assertIn('c["gpu"]=[1]', s)
+        self.assertIn("stock-start-second-card.json", s)
+        self.assertTrue(RG.host_has_second_card("mangonel"))
+        self.assertFalse(RG.host_has_second_card("paul"))
+        self.assertFalse(RG.host_has_second_card("mac"))
+        # both starts run: the picked config first, as picked, then the card-1 copy -
+        # two full start/chat/stop cycles, not the second replacing the first
+        self.assertEqual(s.count('setsid nohup ./saguaro.sh --config "$CFG" --port 8091'), 2)
+        self.assertEqual(s.count("/v1/chat/completions"), 2)
+        self.assertEqual(s.count('kill -- -"$started"'), 4)   # a timeout kill and a stop kill per cycle
+        first = s.index('echo "the stock start: ./saguaro.sh --config $CFG --port 8091')
+        second_card = s.index("stock-start-second-card.json")
+        second = s.index('echo "the stock start on the second card (gpu [1]):')
+        self.assertLess(first, second_card)
+        self.assertLess(second_card, second)
+        # $PORT is set before the first start, so _port_free() in a timeout branch can expand it
+        self.assertLess(s.index("PORT=8091"), s.index('setsid nohup ./saguaro.sh'))
+        self.assertLess(s.index("PORT=8091"), s.index('lsof -ti ":$PORT"'))
+
+    def test_the_win_stock_start_skips_without_a_card(self):
+        s = dict(RG.steps_for("win", "v1.3.0-rc8", knobs()))["stock-start"]
+        self.assertIn("SKIP stock-start", s)
+        self.assertIn("saguaro.py --config", s)
+        self.assertIn("/v1/chat/completions", s)
 
 
 class BuildLogStep(unittest.TestCase):
@@ -648,8 +690,8 @@ class ProdClear(unittest.TestCase):
         for host in ("mangonel", "mortar", "paul"):
             for name, script in RG.steps_for(host, "v1.3.0-rc8", knobs()):
                 self.assertEqual("CLAIM release-gate" in script,
-                                 name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer",
-                                          "long-ctx", "ram-growth", "soak"),
+                                 name in ("stock-start", "served-smoke", "monitor", "page", "restart-saves",
+                                          "long-answer", "long-ctx", "ram-growth", "soak"),
                                  (host, name))
             d = dict(RG.steps_for(host, "v1.3.0-rc8", knobs(load=True)))
             self.assertIn("CLAIM release-gate", d["load"])
@@ -682,6 +724,25 @@ class ProdClear(unittest.TestCase):
         self.assertIn("rm -f /tmp/mangonel.hold", s)
         self.assertLess(s.index(RG.MANGONEL_UNLOAD), s.index("served_smoke.py"))
         self.assertLess(s.index("trap gate_restore EXIT"), s.index("served_smoke.py"))
+
+    def test_a_preexisting_hold_is_left_alone(self):
+        """PLAN-gate-only-142: the hold is removed only when this run created it - a hold another run
+        already had (its agents still held) survives the step's trap."""
+        for host in ("mangonel", "mortar"):
+            s = steps(host=host)["served-smoke"]
+            self.assertIn(f"[ -e /tmp/{host}.hold ]", s)
+            self.assertLess(s.index(f"[ -e /tmp/{host}.hold ]"), s.index(f"touch /tmp/{host}.hold"))
+            self.assertIn("GATE_HOLD_OWNED=1", s)
+            # the trap removes it only under GATE_HOLD_OWNED=1 (set only on the create branch)
+            self.assertIn('if [ "${GATE_HOLD_OWNED:-}" = 1 ]; then', s)
+            self.assertLess(s.index('if [ "${GATE_HOLD_OWNED:-}" = 1 ]; then'),
+                            s.index(f"rm -f /tmp/{host}.hold"))
+        self.assertEqual(RG._hold_take_script("/tmp/paul.hold"),
+                         "if [ -e /tmp/paul.hold ]; then echo preexisting; "
+                         "else touch /tmp/paul.hold && echo created; fi")
+        self.assertTrue(RG._hold_owned(0, "created\n"))
+        self.assertFalse(RG._hold_owned(0, "preexisting\n"))
+        self.assertFalse(RG._hold_owned(1, "created\n"))
 
     def test_every_host_takes_the_card_hold_before_production_stops_and_gives_it_back(self):
         for host in ("mangonel", "mortar", "paul"):
@@ -1079,15 +1140,14 @@ class TmpLeftovers(unittest.TestCase):
         self.assertTrue(a.is_dir())                     # (the folder itself stays - the logs live there)
 
     def test_the_generated_block_scans_tmp_says_so_and_runs_before_the_first_model_step(self):
-        s = steps()["served-smoke"]
+        s = steps()["stock-start"]                      # (the first model step now: the scan rides on it)
         self.assertIn("gate_tmp_leftovers", s)
         self.assertIn("for d in /tmp/qwen4-* /tmp/longctx-*", s)
         self.assertIn('rm -rf "$d/sessions"', s)
         self.assertIn("logs kept", s)
         self.assertIn("/proc/", s)                      # (the in-use check: no process has it open)
-        self.assertLess(s.index("gate_tmp_leftovers"), s.index("tools/qwen4/served_smoke.py"))
-        self.assertLess(s.index("gate_tmp_leftovers"), s.index("GATE_FREE_KB"))   # (the scan frees the room the check reads)
-        for name in ("monitor", "page", "restart-saves", "long-answer", "long-ctx", "soak"):
+        self.assertLess(s.index("gate_tmp_leftovers"), s.index('./saguaro.sh --config "$CFG"'))
+        for name in ("served-smoke", "monitor", "page", "restart-saves", "long-answer", "long-ctx", "soak"):
             self.assertNotIn("gate_tmp_leftovers", steps()[name], name)
         # (gate-tool-fixes-1311 #2: the delete is checked and announced after - the old line announced
         #  "deleted" before rm -rf and never checked it)
@@ -1126,7 +1186,17 @@ class SaveRoom(unittest.TestCase):
             self.assertIn("SAGUARO_SESSION_KEEP_FREE_GB", s, name)
             self.assertIn(f"({save} + GATE_KEEP_FREE_GB * 1024) * 1024", s, name)
             self.assertIn("the session saves would be refused", s, name)
+            self.assertIn("disk full at $GATE_SAVE_DIR", s, name)   # (point 3: named as disk full, with the path)
             self.assertLess(s.index("GATE_FREE_KB"), s.index("tools/qwen4/"), name)
+            # the room check runs BEFORE the card hold, so a full disk never reaches its "cards are held"
+            self.assertLess(s.index("GATE_FREE_KB"), s.index("GATE_HOLD_TOKEN=$("), name)   # (the take, not the trap's release)
+
+    def test_disk_full_message_and_detection(self):
+        self.assertEqual(RG.disk_full_message("/beta", 12, 34), "disk full at /beta: 12 MiB free (34 MiB needed)")
+        self.assertEqual(RG.disk_full_message("/beta", 12), "disk full at /beta: 12 MiB free")
+        self.assertTrue(RG.disk_full_in("No space left on device"))
+        self.assertTrue(RG.disk_full_in("ENOSPC"))
+        self.assertFalse(RG.disk_full_in("the cards are held"))
 
     def test_the_steps_without_a_tmp_session_folder_do_not_check(self):
         for name in ("monitor", "page", "load", "soak"):
@@ -1163,6 +1233,7 @@ class SaveRoomPrecheck(unittest.TestCase):
         block = RG.save_room_precheck(512, "/opt/my install", "g4-smoke")
         self.assertIn("df -Pk", block)
         self.assertIn("REFUSED:", block)
+        self.assertIn("disk full at $GATE_SAVE_DIR", block)   # (point 3: disk full, with the path)
         self.assertIn("exit 1", block)
         self.assertIn("GATE_FREE_KB", block)
         self.assertIn("512 MiB", block)                        # (the expected saves)
@@ -1178,6 +1249,7 @@ class SaveRoomPrecheck(unittest.TestCase):
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("REFUSED:", r.stdout)
+        self.assertIn("disk full at /", r.stdout)   # (the path is printed, not just "full")
         self.assertIn("g4-saves", r.stdout)
         self.assertIn("MiB free", r.stdout)
         self.assertNotIn("PAST", r.stdout)
@@ -1228,9 +1300,12 @@ class RunHost(unittest.TestCase):
     def setUp(self):
         self.calls = []
         self.replies = {}                       # host -> a list of (rc, out) consumed in order
+        self.paul_hold_preexisting = False
 
         def fake_ssh_run(host, script):
             self.calls.append((host, script))
+            if script.startswith("if [ -e /tmp/paul.hold ]"):
+                return 0, ("preexisting\n" if self.paul_hold_preexisting else "created\n")
             seq = self.replies.get(host)
             if seq:
                 return seq.pop(0)
@@ -1254,13 +1329,21 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rows[-1]["verdict"], "PASS")
         calls = without_cleanup(self.calls)
         holds = [s for h, s in calls if h == "mangonel"]
-        self.assertEqual(holds, ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"] * 9)   # (9 model steps: smoke, monitor, page, saves, long-answer, long-ctx, ram-growth, load, soak)
+        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"] * 10)   # (10 model steps: stock-start, smoke, monitor, page, saves, long-answer, long-ctx, ram-growth, load, soak)
         # (the hold pairs around each model step, in order)
         for tool in ("served_smoke.py", "vision_smoke.py", "long_answer_check.py", "long_ctx_check.py",
                      "ram_growth.py run", "parity_load.py", "ckpt_reuse_bench.py"):
             i = next(i for i, (h, s) in enumerate(calls) if h == "paul" and tool in s)
-            self.assertEqual(calls[i - 1], ("mangonel", "touch /tmp/paul.hold"), tool)
+            self.assertEqual(calls[i - 1], ("mangonel", RG._hold_take_script("/tmp/paul.hold")), tool)
             self.assertEqual(calls[i + 1], ("mangonel", "rm -f /tmp/paul.hold"), tool)
+
+    def test_a_preexisting_paul_hold_is_not_removed(self):
+        self.paul_hold_preexisting = True
+        rc, rows, _ = self.run_host("paul")
+        self.assertEqual(rc, 0)
+        self.assertEqual(rows[-1]["verdict"], "PASS")
+        holds = [s for h, s in self.calls if h == "mangonel"]
+        self.assertEqual(holds, [RG._hold_take_script("/tmp/paul.hold")] * 9)   # (stock-start too; no rm: not ours)
 
     def test_the_other_hosts_need_no_hold_over_ssh(self):
         for host in ("mangonel", "mortar", "mac"):
@@ -1280,7 +1363,7 @@ class RunHost(unittest.TestCase):
         self.assertEqual(rows[-1]["verdict"], "AWAY")
         self.assertEqual(rows[-1]["reason"], "AWAY: GPU 1 still shows 20000 MiB")
         self.assertEqual([s for h, s in self.calls if h == "mangonel"],
-                         ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"])   # (the hold is removed again)
+                         [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"])   # (the hold is removed again)
         self.assertIn("AWAY paul:", out)
 
     def test_the_hold_is_removed_even_when_the_host_is_unreachable(self):
@@ -1289,12 +1372,12 @@ class RunHost(unittest.TestCase):
         rc, rows, _ = self.run_host("paul")
         self.assertEqual(rc, 2)
         self.assertEqual([s for h, s in self.calls if h == "mangonel"],
-                         ["touch /tmp/paul.hold", "rm -f /tmp/paul.hold"])
+                         [RG._hold_take_script("/tmp/paul.hold"), "rm -f /tmp/paul.hold"])
         self.assertEqual(rows[-1]["verdict"], "AWAY")
         self.assertIn("unreachable", rows[-1]["reason"])
 
     def test_a_failed_step_stops_the_run_and_is_recorded(self):
-        self.replies["mangonel"] = [(0, ""), (1, "the compile stopped\nbuild-engine.log: error: no such kernel")]
+        self.replies["mangonel"] = [(0, ""), (0, ""), (1, "the compile stopped\nbuild-engine.log: error: no such kernel")]
         rc, rows, out = self.run_host("mangonel")
         self.assertEqual(rc, 1)
         self.assertEqual(rows[-1]["verdict"], "FAIL")
@@ -2291,6 +2374,104 @@ class SoakFlags(unittest.TestCase):
         self.assertIn("--- soak ---", out)
 
 
+class OnlySkipSteps(unittest.TestCase):
+    """--only / --skip-steps: the soak can be run alone on a commit, a run with --only is recorded partial,
+    and passes of the same commit from several runs add up (PLAN-gate-only-142)."""
+
+    def names(self, host, ref, **kw):
+        return [name for name, _ in RG.steps_for(host, ref, knobs(**kw))]
+
+    def test_only_keeps_the_gate_order_not_the_input_order(self):
+        self.assertEqual(self.names("mangonel", "v1.3.0-rc8", only="ram-growth,update,soak"),
+                         ["update", "ram-growth", "soak"])
+
+    def test_only_soak_on_a_commit(self):
+        self.assertEqual(self.names("mangonel", "some/branch", only="soak"), ["soak"])
+        self.assertEqual(self.names("win", "some/branch", only="soak"), ["soak"])
+
+    def test_only_load_without_the_load_flag(self):
+        self.assertEqual(self.names("mangonel", "some/branch", only="load"), ["load"])
+
+    def test_skip_steps_removes_them_keeping_order(self):
+        self.assertEqual(self.names("mangonel", "v1.3.0-rc8", skip_steps="soak,page"),
+                         [n for n in STEP_NAMES if n != "page"])
+
+    def test_only_then_skip(self):
+        self.assertEqual(self.names("mangonel", "v1.3.0-rc8", only="update,build-log,report",
+                                    skip_steps="report"),
+                         ["update", "build-log"])
+
+    def test_unknown_names_are_refused(self):
+        with self.assertRaises(ValueError):
+            self.names("mangonel", "v1.3.0-rc8", only="soak,bogus")
+        with self.assertRaises(ValueError):
+            self.names("mangonel", "v1.3.0-rc8", skip_steps="bogus")
+
+    def test_no_step_left_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.names("mangonel", "v1.3.0-rc8", only="soak", skip_steps="soak")
+
+    def test_the_cli_dry_run_runs_only_the_named_step(self):
+        rc, out = run_main("mangonel", "some/branch", "--dry-run", "--only", "soak")
+        self.assertEqual(rc, 0)
+        self.assertIn("--- soak ---", out)
+        self.assertNotIn("--- update ---", out)
+        with self.assertRaises(SystemExit):
+            run_main("mangonel", "v1.3.0-rc8", "--dry-run", "--only", "bogus")
+
+    def test_a_partial_run_is_recorded_partial(self):
+        with tempfile.TemporaryDirectory() as t:
+            j = Path(t) / "gate.jsonl"
+            orig = RG.ssh_run
+            RG.ssh_run = lambda host, script: (0, "")
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = RG.run_host("mangonel", "some/branch", knobs(only="soak"), j)
+            finally:
+                RG.ssh_run = orig
+            self.assertEqual(rc, 0)
+            rows = RG.load_rows(j)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["steps"], {"soak": "PASS"})
+            self.assertIs(rows[0]["partial"], True)
+
+    def _partial_row(self, ref, host, steps, ts, partial=True):
+        return {"ts": ts, "ref": ref, "host": host, "verdict": "PASS", "reason": "",
+                "steps": steps, "partial": partial}
+
+    def test_partial_passes_of_the_same_commit_add_up(self):
+        rows = []
+        for h in RG.HOSTS:
+            rows.append(self._partial_row("v1.3.0-rc8", h, {"soak": "PASS"}, "2026-12-05T01:00:00+00:00"))
+            rows.append(self._partial_row("v1.3.0-rc8", h,
+                                          {k: "PASS" for k in (WIN_STEP_NAMES if h == "win" else STEP_NAMES)},
+                                          "2026-12-05T02:00:00+00:00"))
+        latest = RG.latest_by_host(rows)
+        self.assertEqual(latest[("v1.3.0-rc8", "mangonel")]["steps"].get("soak"), "PASS")
+        self.assertIs(latest[("v1.3.0-rc8", "mangonel")]["partial"], False)
+        ok, _ = RG.release_plan("v1.3.0-rc8", latest)
+        self.assertTrue(ok)
+
+    def test_a_partial_run_alone_is_never_release_ready(self):
+        rows = [self._partial_row("v1.3.0-rc8", h, {"soak": "PASS", "ram-growth": "PASS"},
+                                  "2026-12-05T01:00:00+00:00") for h in RG.HOSTS]
+        latest = RG.latest_by_host(rows)
+        self.assertIs(latest[("v1.3.0-rc8", "mangonel")]["partial"], True)
+        ok, lines = RG.release_plan("v1.3.0-rc8", latest)
+        self.assertFalse(ok)
+        self.assertIn("partial", "\n".join(lines))
+        self.assertIn("partial", RG.release_ready_line("v1.3.0-rc8", latest, "PASS"))
+        self.assertIn("partial", RG.table_text("v1.3.0-rc8", rows))
+
+    def test_a_full_run_stays_complete_after_a_partial_soak_rerun(self):
+        rows = [row("v1.3.0-rc8", h, "PASS", ts="2026-12-05T01:00:00+00:00") for h in RG.HOSTS]
+        rows += [self._partial_row("v1.3.0-rc8", h, {"soak": "PASS"}, "2026-12-05T02:00:00+00:00")
+                 for h in RG.HOSTS]
+        latest = RG.latest_by_host(rows)
+        self.assertIs(latest[("v1.3.0-rc8", "mangonel")]["partial"], False)
+        self.assertTrue(RG.release_plan("v1.3.0-rc8", latest)[0])
+
+
 class MainModes(unittest.TestCase):
     """The CLI's pure modes (no ssh, no GPU): the refusals, --dry-run, --away, --table and --release."""
 
@@ -2418,7 +2599,7 @@ class OldCompilerPrecheck(unittest.TestCase):
     checkout, run before any host - and so before any card step - is touched.  The check's own verdict is the
     step's (a failed target refuses the deployment), and no docker - its exit 3 - is NOT-RUN, never a refusal."""
 
-    def _run(self, rc):
+    def _run(self, rc, skip=False):
         calls = []
 
         def fake(cmd):
@@ -2427,7 +2608,7 @@ class OldCompilerPrecheck(unittest.TestCase):
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            verdict = RG.old_compiler_precheck(run=fake)
+            verdict = RG.old_compiler_precheck(run=fake, skip=skip)
         return verdict, out.getvalue(), calls
 
     def test_the_command_is_the_tool_with_this_python(self):
@@ -2450,6 +2631,33 @@ class OldCompilerPrecheck(unittest.TestCase):
         verdict, out, _ = self._run(3)
         self.assertEqual(verdict, 0)
         self.assertIn("NOT-RUN", out)
+
+    def test_skip_flag_runs_nothing_and_shows_skipped_not_pass(self):
+        verdict, out, calls = self._run(0, skip=True)
+        self.assertEqual(verdict, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("SKIPPED", out)
+        self.assertIn("not a PASS", out)   # (shown as skipped, never as a pass)
+
+    def test_low_room_skip_is_skipped_not_a_pass(self):
+        verdict, out, _ = self._run(4)
+        self.assertEqual(verdict, 0)
+        self.assertIn("SKIPPED", out)
+        self.assertIn("not a PASS", out)   # (shown as skipped, never as a pass)
+
+    def test_disk_full_is_named_as_disk_full_not_a_build_failure(self):
+        verdict, out, _ = self._run(5)
+        self.assertEqual(verdict, 2)
+        self.assertIn("disk full", out)
+        self.assertNotIn("does not build on an old PC", out)
+
+    def test_disk_full_names_both_disks_the_check_uses(self):
+        # (gate-disk-full-142 item 2: exit 5 now covers the container's own compile too - the line names
+        #  both disks the step needs, docker's data folder and the checkout's filesystem)
+        verdict, out, _ = self._run(5)
+        self.assertEqual(verdict, 2)
+        self.assertIn("docker's data folder", out)
+        self.assertIn("checkout's filesystem", out)
 
 
 if __name__ == "__main__":

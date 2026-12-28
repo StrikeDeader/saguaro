@@ -533,6 +533,8 @@ struct SlotStore {
             fo.log = [](const std::string& m) { note(m); };
             folder = maya::session_cap::Folder(fo);
         }
+        size_t aged = 0, bad = 0;
+        double oldest_aged = 0;
         for (const auto& de : fs::directory_iterator(dir, ec)) {
             const std::string pth = de.path().string();
             if (de.path().extension() == ".tmp") {
@@ -545,7 +547,15 @@ struct SlotStore {
             sl.bin = pth;
             const auto age = std::chrono::duration<double>(fs::file_time_type::clock::now() -
                                                            fs::last_write_time(de.path(), ec)).count() / 86400.0;
-            if (!fmt.read(meta, sl.toks) || age > days) {
+            if (age > days) {   // (the age limit, named separately from foreign/incomplete below)
+                ++aged;
+                oldest_aged = std::max(oldest_aged, age);
+                fs::remove(de.path(), ec);
+                fs::remove(meta, ec);
+                continue;
+            }
+            if (!fmt.read(meta, sl.toks)) {
+                ++bad;
                 fs::remove(de.path(), ec);
                 fs::remove(meta, ec);
                 continue;
@@ -554,7 +564,15 @@ struct SlotStore {
             slots.push_back(std::move(sl));
         }
         trim("");
-        note("folder " + dir.string() + ": " + std::to_string(slots.size()) + " saved conversation(s)");
+        std::string msg = "folder " + dir.string() + ": " + std::to_string(slots.size()) + " saved conversation(s)";
+        if (aged) {
+            char age_b[128];
+            std::snprintf(age_b, sizeof age_b, ", %zu older than the age limit (%.1f days at most, %.1f days since last use) - removed",
+                          aged, days, oldest_aged);
+            msg += age_b;
+        }
+        if (bad) msg += ", " + std::to_string(bad) + " not this model's or incomplete - removed";
+        note(msg);
     }
     void drop(size_t i) {
         std::error_code ec;
@@ -582,7 +600,8 @@ struct SlotStore {
             if (why != nullptr) *why = p.why;
             return false;
         }
-        maya::session_cap::drop_all(p, [&](size_t i) { drop(i); });
+        const size_t dropped = maya::session_cap::drop_all(p, [&](size_t i) { drop(i); });
+        if (dropped > 0) note(maya::session_cap::size_limit_line(p, dropped));
         return true;
     }
     /// the folder back under its cap (`keep`: the save just written stays when anything else can go); a save the

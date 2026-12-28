@@ -22,6 +22,14 @@ uint64_t mix(uint64_t h, int32_t tok) {
 
 int32_t next_token(uint64_t h) { return (int32_t) ((h >> 17) % (uint64_t) kVocab); }
 
+// The row the model writes at the state `h` (host-logprobs-142: the tests' own known logits - a floor of
+// hash-derived steps of 0.125 and a +10 peak on next_token(h), so greedy decoding is toy_greedy() exactly).
+void write_logits(float* row, uint64_t h) {
+    const int32_t t = next_token(h);
+    for (int v = 0; v < kVocab; ++v) row[v] = (float) ((h >> (v % 48)) & 7) * 0.125f;
+    row[t] = 10.0f;
+}
+
 std::vector<int32_t> toy_greedy(const std::vector<int32_t>& prompt, int n, int32_t stop) {
     uint64_t h = 0;
     for (int32_t t : prompt) h = mix(h, t);
@@ -39,6 +47,24 @@ std::vector<int32_t> toy_greedy(const std::vector<int32_t>& prompt, int n, int32
 
 SyntheticTower::SyntheticTower(int n_embd, int tokens_per_picture, uint64_t loan)
     : n_embd_(n_embd), tokens_(tokens_per_picture), loan_(loan) {}
+
+// (gl-pictures-141 step 5) the place seam's answers: mode 1 the tests' fixed plan, mode 2 the GPU with
+// everything parkable parked, mode 0 the GPU when the free VRAM covers the loan and the CPU otherwise -
+// never a park (the fake card's free figure is not the tests' to set; the parking cases are modes 1 and 2)
+saguaro::model::vision::PlacePlan SyntheticTower::place(const saguaro::model::vision::PlaceFacts& f) const {
+    facts = f;
+    ++places;
+    if (!plans.empty()) {
+        const auto p = plans.front();
+        plans.pop_front();
+        return p;
+    }
+    if (place_mode == 1) return saguaro::model::vision::PlacePlan{place_gpu, place_park};
+    if (place_mode == 2) return saguaro::model::vision::PlacePlan{place_gpu, f.parkable};
+    saguaro::model::vision::PlacePlan plan;
+    plan.gpu = f.free_vram >= f.loan;
+    return plan;
+}
 
 namespace {
 // The blob's picture i's pixels (the tower reads them; the host reads the headers alone).
@@ -90,16 +116,44 @@ void write_sve1(FILE* f, int n_tokens, int n_embd, const std::vector<uint8_t>& r
 }
 }  // namespace
 
-bool SyntheticTower::encode(const std::string& blob, const std::string& out, std::string& err) {
+bool SyntheticTower::encode(const std::string& blob, const std::string& out, std::string& err,
+                            const std::atomic<bool>* abandon) {
+    {
+        std::lock_guard lk(mu_);
+        ran_.push_back(last_gpu_);
+    }
     ++encodes_;
+    if (fail_on_gpu && last_gpu_) {
+        err = "toy: no room on the card";
+        return false;
+    }
+    if (abandon && abandon->load()) {
+        err = "toy: the encode was abandoned";
+        return false;
+    }
     if (!fail_msg.empty()) {
         err = fail_msg;
         return false;
     }
-    if (hold_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(hold_ms));
+    for (int slept = 0; hold_ms > 0 && slept < hold_ms; slept += 10) {
+        if (abandon && abandon->load()) {
+            err = "toy: the encode was abandoned";
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
     if (gate.load() && !gate_open.load()) {   // the test holds the encode until it releases it
-        for (int i = 0; i < 3000 && gate.load() && !gate_open.load(); ++i)
+        for (int i = 0; i < 3000 && gate.load() && !gate_open.load(); ++i) {
+            if (abandon && abandon->load()) {
+                err = "toy: the encode was abandoned";
+                return false;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (abandon && abandon->load()) {
+            err = "toy: the encode was abandoned";
+            return false;
+        }
         if (gate.load() && !gate_open.load()) {
             err = "toy: the encode's gate never opened";
             return false;
@@ -118,6 +172,10 @@ bool SyntheticTower::encode(const std::string& blob, const std::string& out, std
     } close{f};
     const int write_n = (int) heads.size() - drop_records;
     for (int i = 0; i < write_n; ++i) {
+        if (abandon && abandon->load()) {
+            err = "toy: the encode was abandoned";
+            return false;
+        }
         std::vector<uint8_t> rgb;
         if (!read_pixels(blob, i, rgb, err)) return false;
         write_sve1(f, tokens_, n_embd_, rgb, i);
@@ -147,12 +205,6 @@ struct Meta {
     uint64_t magic;
 };
 constexpr uint64_t kMagic = 0x746f792d6d657461ull;
-
-void write_logits(float* row, uint64_t h) {
-    const int32_t t = next_token(h);
-    for (int v = 0; v < kVocab; ++v) row[v] = (float) ((h >> (v % 48)) & 7) * 0.125f;
-    row[t] = 10.0f;
-}
 
 class ToyModel;
 
@@ -243,6 +295,11 @@ public:
         if (!bound_) return sm::Status::fail("toy: not bound");
         float* out = ctx.logits ? const_cast<float*>(ctx.logits->rows) : nullptr;
         ++prefills;
+        if (faults().read) {
+            faults().read = false;
+            faults().lost = faults().lose;
+            return sm::Status::fail("toy: the injected failure");
+        }
         // (host-pictures-141: the read's pictures' rows, as the host handed them - the test checks the
         //  places, the counts and the bits; the toy's own math never reads them, exactly as a family's
         //  embedding lookup is the part the rows replace)
@@ -286,10 +343,12 @@ public:
     }
 
     sm::spec::ModelDrafter* drafter() override { return &drafter_; }
-    sm::vision::Tower* tower() override { return tower_.get(); }   // (host-pictures-141: null without "pic")
+    // (host-pictures-141: null without "pic"; gl-pictures-141 review F1: the test's tower when it swapped one in)
+    sm::vision::Tower* tower() override { return tower_override_ ? tower_override_ : tower_.get(); }
 
     int prefills = 0, steps = 0, max_rows = 0;
     std::vector<PicSeen> pic_log;   // every prefill that carried pictures (host-pictures-141)
+    sm::vision::Tower* tower_override_ = nullptr;   // (review F1) the test's tower (not owned): set_tower()
 
 private:
     ToyDrafter drafter_;
@@ -303,6 +362,10 @@ private:
 
 std::vector<PicSeen>& pic_log_of(sm::Model& m) {
     return dynamic_cast<ToyModel&>(m).pic_log;
+}
+
+void set_tower(sm::Model& m, sm::vision::Tower* t) {
+    dynamic_cast<ToyModel&>(m).tower_override_ = t;
 }
 
 namespace {
