@@ -73,6 +73,8 @@ public:
     virtual int reads_together() const { return 1; }
     virtual int64_t short_read() const { return 0; }
     virtual bool read_part_over(Model::ReadPart&) { return false; }
+    virtual bool reads_join() const { return false; }
+    virtual bool read_join(Model::ReadPart&) { return false; }
     virtual Status read_begin(std::span<Model::ReadPart>) { return Status::fail("qfn: one read at a time"); }
     virtual spec::ModelDrafter* drafter() { return nullptr; }
     // The experts' memory (qfn_expert_host.hpp): the plan before load(), then Model's calls of the same names.

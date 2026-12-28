@@ -17,11 +17,11 @@ inline bool refused_for_memory(const std::string& err) {
     return err.find("batch launch: ") == std::string::npos && no_memory(err);
 }
 
-// A refused window of prompts (RowRun; `run`, `cell`: of each of its tokens): `unrun`, they stand where it began and may
+// A refused window of prompts (`run(t)`, `cell`: of each of its tokens): `unrun`, they stand where it began and may
 // go on later, else they end with the reason.  Prompts without a token in it go on.
-template <class Run> void refuse_runs(std::span<Run> runs, const int* run, const size_t* cell, int n, bool unrun, const std::string& why) {
+template <class RunOf> void refuse_runs(RunOf&& run, const size_t* cell, int n, bool unrun, const std::string& why) {
     for (int t = 0; t < n; ++t) {
-        Run& r = runs[(size_t) run[t]];
+        auto& r = run(t);
         if (!r.err.empty()) continue;
         if (unrun) r.held = why, r.fed = std::min(r.fed, (int64_t) cell[t]);
         else r.err = why;

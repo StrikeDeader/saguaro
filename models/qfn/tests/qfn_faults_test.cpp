@@ -57,11 +57,11 @@ int main() {
     const int in[8] = {0, 0, 0, 2, 2, 3};
     const size_t cell[8] = {8, 9, 10, 0, 1, 0};
     std::vector<Run> a = four(), b = four();
-    refuse_runs(std::span<Run>(a), in, cell, 6, true, "out of memory");
+    refuse_runs([&](int t) -> Run& { return a[in[t]]; }, cell, 6, true, "out of memory");
     check(a[0].err.empty() && !a[0].held.empty() && a[0].fed == 8 && a[2].err.empty() && !a[2].held.empty() && a[2].fed == 0,
           "nothing of it ran: its prompts stand where it began");
     check(a[1].held.empty() && a[1].fed == 8 && a[3].err == "before" && a[3].held.empty(), "the others are as they were");
-    refuse_runs(std::span<Run>(b), in, cell, 6, false, "out of memory");
+    refuse_runs([&](int t) -> Run& { return b[in[t]]; }, cell, 6, false, "out of memory");
     check(!b[0].err.empty() && !b[2].err.empty() && b[1].err.empty() && b[3].err == "before", "a stage had run it: only its prompts end");
 
     DraftFault f;

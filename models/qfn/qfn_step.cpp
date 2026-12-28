@@ -191,27 +191,30 @@ void StepPipe::graphs_of(const RowState& row, uint64_t conv) {
 }
 
 bool StepPipe::rows_begin(std::span<RowRun> runs, const std::atomic<bool>* stop, std::string& err) {
-    if (!runs_.empty()) return err = "prompt rows are under way", false;
     for (RowRun& r : runs) {
         if (!settle(r.conv, err)) return false;
         graphs_of(r.row, 0);
         for (strata::core::SessionState* u : r.row.stages) u->turbo_drop = u->turbo_skip = 0;   // (a read is exact)
     }
-    runs_ = runs;
-    runs_stop_ = stop;
-    runs_on_ = 0;
+    for (RowRun& r : runs) {
+        r.stop = stop, r.on = 0;
+        r.turn = (int) runs_.size() % lanes();
+        runs_.push_back(&r);
+    }
     (void) pump(false);
     return true;
 }
 
-bool StepPipe::rows_landed() {
-    if (runs_.empty()) return true;
+static bool run_open(const RowRun& r) {
+    return r.err.empty() && r.held.empty() && r.fed < r.n && !(r.stop != nullptr && r.stop->load(std::memory_order_acquire));
+}
+
+bool StepPipe::rows_landed(std::span<RowRun> runs) {
+    if (runs.empty()) return true;
     (void) pump(false);
-    if (runs_on_ > 0) return false;
-    const bool stopped = runs_stop_ != nullptr && runs_stop_->load(std::memory_order_acquire);
-    for (const RowRun& r : runs_)
-        if (r.err.empty() && r.held.empty() && r.fed < r.n && !stopped) return false;
-    runs_ = {};
+    for (const RowRun& r : runs)
+        if (r.on > 0 || run_open(r)) return false;
+    std::erase_if(runs_, [&](const RowRun* r) { return r >= runs.data() && r < runs.data() + runs.size(); });
     if (windows_.empty() && !told_quiet_) {
         told_quiet_ = true;
         if (quiet) quiet();
@@ -221,10 +224,9 @@ bool StepPipe::rows_landed() {
 
 // The next windows of the runs: what is left in one when it fits, else a run after the other.
 void StepPipe::feed_runs() {
-    const auto open = [](const RowRun& r) { return r.err.empty() && r.held.empty(); };
-    while (!runs_.empty() && runs_on_ < lanes() && !(runs_stop_ != nullptr && runs_stop_->load(std::memory_order_acquire))) {
+    while (!runs_.empty() && runs_on_ < lanes()) {
         int64_t left = 0;
-        for (const RowRun& r : runs_) left += open(r) ? r.n - r.fed : 0;
+        for (const RowRun* r : runs_) left += run_open(*r) ? r->n - r->fed : 0;
         if (left <= 0) return;
         auto w = std::make_unique<Window>();
         w->lane = -1;
@@ -232,18 +234,19 @@ void StepPipe::feed_runs() {
         w->hbase = (lanes() * lane_windows_ + turn) * kRows;
         // each hand-off buffer has runs of its own while they last: a window's graph is captured for seat and buffer
         bool own = false;
-        for (size_t i = (size_t) turn; i < runs_.size(); i += (size_t) lanes()) own = own || (open(runs_[i]) && runs_[i].fed < runs_[i].n);
-        for (size_t i = 0; i < runs_.size(); ++i) {
-            RowRun& r = runs_[i];
-            if (!open(r) || (own && left > kRows && (int) i % lanes() != turn)) continue;
+        for (const RowRun* r : runs_) own = own || (r->turn == turn && run_open(*r));
+        for (RowRun* const run : runs_) {
+            RowRun& r = *run;
+            if (!run_open(r) || (own && left > kRows && r.turn != turn)) continue;
+            ++r.on;
             for (; r.fed < r.n && w->S < kRows; ++r.fed, ++w->S) {
                 w->rows[w->S] = r.row.seat;
                 w->tok[w->S] = r.tokens[r.fed];
                 w->pos[w->S] = r.pos + r.fed;
                 w->cell[w->S] = (size_t) r.fed;
-                w->run[w->S] = (int) i;
+                w->run[w->S] = run;
             }
-            if (w->S > 0 && left > kRows) break;
+            if (w->S == kRows || left > kRows) break;
         }
         windows_.push_back(std::move(w));
         ++runs_on_;
@@ -267,7 +270,7 @@ bool StepPipe::land_runs(Window& w, std::string& err) {
     bool ok = true;
     for (int t = 0, c = 0; t < w.S && ok; ++t) {
         c = t > 0 && w.run[t] == w.run[t - 1] ? c + 1 : 0;
-        RowRun& r = runs_[(size_t) w.run[t]];
+        RowRun& r = *w.run[t];
         if (v.nonfinite_in(t) && r.err.empty()) r.err = "non-finite logits (#879) at position " + std::to_string(w.pos[t]);
         if (r.dst != nullptr && (int64_t) w.cell[t] + 1 == r.n)
             ok = r.on_device ? cudaMemcpyAsync(r.dst, v.device_logits(t), row * sizeof(float), cudaMemcpyDeviceToDevice, copy_) == cudaSuccess
@@ -282,7 +285,8 @@ bool StepPipe::land_runs(Window& w, std::string& err) {
         return false;
     }
     for (int t = 0; t < w.S;) {
-        RowRun& r = runs_[(size_t) w.run[t]];
+        RowRun& r = *w.run[t];
+        --r.on;
         int n = 1;
         while (t + n < w.S && w.run[t + n] == w.run[t]) ++n;
         if (r.err.empty()) r.done = (int64_t) w.cell[t] + n;
@@ -438,11 +442,15 @@ void StepPipe::refuse(Window& w, const std::string& why) {
         if (w.stage == 0)
             for (const auto& x : windows_)
                 if (x->lane < 0 && !x->on && x->stage == 0 && x.get() != &w) next.push_back(x.get());
-        refuse_runs(std::span<RowRun>(runs_), w.run, w.cell, w.S, w.stage == 0, why);
-        --runs_on_;
-        for (Window* x : next) {
-            refuse_runs(std::span<RowRun>(runs_), x->run, x->cell, x->S, true, why);
+        const auto off = [&](Window& x, bool unrun) {
+            refuse_runs([&](int t) -> RowRun& { return *x.run[t]; }, x.cell, x.S, unrun, why);
+            for (int t = 0; t < x.S; ++t)
+                if (t == 0 || x.run[t] != x.run[t - 1]) --x.run[t]->on;
             --runs_on_;
+        };
+        off(w, w.stage == 0);
+        for (Window* x : next) {
+            off(*x, true);
             std::erase_if(windows_, [&](const auto& y) { return y.get() == x; });
         }
     } else {
@@ -467,8 +475,10 @@ void StepPipe::wreck(const std::string& why) {
     std::fill(on_.begin(), on_.end(), nullptr);
     for (Lane& l : lanes_)
         if (l.left > 0) l.left = 0, l.err = why;
-    for (RowRun& r : runs_)
-        if (r.err.empty() && r.done < r.n) r.err = why;
+    for (RowRun* r : runs_) {
+        r->on = 0;
+        if (r->err.empty() && r->done < r->n) r->err = why;
+    }
     runs_on_ = 0;
     s_.drive->d.failed = false;
 }

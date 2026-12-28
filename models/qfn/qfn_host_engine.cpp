@@ -258,7 +258,9 @@ public:
     }
     bool read_landed() override { const strata::core::OnDevice on_main(main_); return !read_ || read_->landed(); }
     int64_t short_read() const override { return read_ ? std::min<int64_t>(read_->short_most(), 96) : 0; }   // (a longer lane keeps the checkpoint)
-    bool read_part_over(Model::ReadPart& part) override { return read_ && read_->part_over(part); }
+    bool read_part_over(Model::ReadPart& part) override { const strata::core::OnDevice on_main(main_); return read_ && read_->part_over(part); }
+    bool reads_join() const override { return reads_beside() && read_->together() > 1; }
+    bool read_join(Model::ReadPart& part) override { const strata::core::OnDevice on_main(main_); return read_ && read_->join(part); }
     Status read_finish() override {
         const strata::core::OnDevice on_main(main_);
         if (!read_) return {};
@@ -592,7 +594,7 @@ private:
         r.seq_at = [this](const RowState& row, int64_t pos, std::span<const int32_t> tail) { return seats_.seq_at(row, pos, tail); };
         r.busy = [this](const RowState& row, bool on) { busy(row, on); };
         r.rows_begin = [this](std::span<RowRun> runs, const std::atomic<bool>* stop, std::string& e) { return pipe_.rows_begin(runs, stop, e); };
-        r.rows_landed = [this] { return pipe_.rows_landed(); };
+        r.rows_landed = [this](std::span<RowRun> runs) { return pipe_.rows_landed(runs); };
         if (drafts_) {
             r.window_rows = [this](int seat) { return pipe_.residuals(seat); };
             r.on_rows = [this](const RowState& at, const SeqView& row, const float* rows, std::span<const int32_t> tokens, int64_t pos,

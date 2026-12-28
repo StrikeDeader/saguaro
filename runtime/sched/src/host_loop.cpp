@@ -201,6 +201,7 @@ HostLoop::HostLoop(model::Model& m, const model::ModelSpec& spec, conv::Store& s
     const size_t lane_floats = (size_t) lane_rows * (size_t) max_width_ * (size_t) std::max(1, vocab_);
     window_floats_ = (size_t) lanes * lane_floats + (size_t) std::max(1, m_.reads_together()) * (size_t) std::max(1, vocab_);
     reading_.reserve((size_t) std::max(1, m_.reads_together()));
+    parts_.reserve(reading_.capacity());   // (the model holds their addresses, and rows join a call)
     window_ = static_cast<float*>(mem_.alloc(cfg_.head_dev, window_floats_ * sizeof(float)));
     if (!window_) return;
     groups_.resize((size_t) lanes);
@@ -250,7 +251,7 @@ void HostLoop::submit(Submit s) {
     {
         std::lock_guard lk(mu_);
         s.seq = ++seq_;
-        if (!read_slots_.empty()) yield_.store(true);   // (a next turn has little left to read, whatever its length: read_rows)
+        if (!read_slots_.empty() && !open_call_) yield_.store(true);   // (a next turn has little left to read, whatever its length: read_rows)
         in_submit_.push_back(std::move(s));
         news_.store(true, std::memory_order_release);
     }
@@ -422,7 +423,7 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
     if (!reading_.empty()) {
         const bool landed = m_.read_landed();
         if (part_over()) parts_ended(), worked = true;
-        if (!landed) return;
+        if (!landed) return join_reads(worked);
         const auto a = Clock::now();
         reads_ended(m_.read_finish());
         model_ms += ms_between(a, Clock::now());
@@ -459,7 +460,14 @@ void HostLoop::read_rows(double& model_ms, bool& worked) {
             return;
         }   // (it waits, for another row's opening, its picture or memory: the others go on)
     }
-    if (reads_beside() && m_.reads_together() > 1 && read_order_.size() > 1 && read_group(worked)) {
+    if (const uint64_t seq = std::exchange(pic_next_, 0); seq != 0)   // the pictures' chat a call of others ended for
+        for (Row* const r : read_order_)
+            if (r->req.seq == seq && !r->hold.sits_out(now_ms()) && read_one(*r)) {
+                worked = true;
+                for (const int l : under_way_) groups_[(size_t) l].beside_read = true;
+                return;
+            }
+    if (reads_beside() && m_.reads_together() > 1 && read_order_.size() > (m_.reads_join() && decoding() ? 0 : 1) && read_group(worked)) {
         for (const int l : under_way_) groups_[(size_t) l].beside_read = true;
         return;
     }
@@ -959,11 +967,13 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
         return false;
     }
     r.hold.clear();
-    Reading& c = reading_.emplace_back();
-    c.row = &r, c.pos = pos, c.n = n;
+    // (in a call others join: the place of one that is over)
+    const auto free = std::find_if(reading_.begin(), reading_.end(), [](const Reading& x) { return x.over; });
+    Reading& c = free != reading_.end() ? *free : reading_.emplace_back();
+    c.row = &r, c.pos = pos, c.n = n, c.over = false;
     c.view = store_.view(*r.rec);
     c.logits = {};
-    c.logits.rows = read_cell_ + (reading_.size() - 1) * (size_t) vocab_;
+    c.logits.rows = read_cell_ + (size_t) (&c - reading_.data()) * (size_t) vocab_;
     c.logits.n_rows = 1;
     c.logits.width = 1;
     c.logits.vocab = vocab_;
@@ -973,7 +983,7 @@ bool HostLoop::read_ready(Row& r, bool& worked) {
     c.ctx.total = total;
     c.ctx.yield = m_.reads_yield() ? &yield_ : nullptr;
     c.ctx.lone = lone;
-    if (lone)
+    if (lone || (m_.reads_join() && decoding()))
         c.ctx.read_to = [this, row = &r, pos, n, total](int64_t done) {   // (the call's end tells the rest)
             const int64_t at = pos + done;
             if (done < n) ev_.read_progress(row->req.slot, at, total, ms_between(row->t_admit, Clock::now()), at - row->reused);
@@ -1011,7 +1021,8 @@ void HostLoop::reads_begin() {
     const bool lone = reading_.size() == 1 && !decoding() && m_.reads_yield();
     lone_seq_ = lone ? reading_.front().row->req.seq : 0;
     lone_call_ = reading_.front().ctx.lone;
-    yield_.store(!in_submit_.empty() || (lone_call_ && !in_moves_.empty()) || (gone && reading_.size() > 1));
+    open_call_ = m_.reads_join() && parts_.size() == reading_.size() && parts_[0].ctx->decode_share >= 0;
+    yield_.store((!in_submit_.empty() && !open_call_) || (lone_call_ && !in_moves_.empty()) || (gone && reading_.size() > 1));
     stop_.store(quit_ || (gone && reading_.size() == 1));
 }
 
@@ -1026,7 +1037,7 @@ bool HostLoop::read_group(bool& worked) {
     }
     // (memory for a later one may have paused or ended one before it)
     std::erase_if(reading_, [](const Reading& c) { return !c.row->used || c.row->hold.waiting || c.row->rec->tier != conv::Tier::device; });
-    if (reading_.size() < 2) return reading_.clear(), false;
+    if (reading_.size() < (m_.reads_join() && decoding() ? 1u : 2u)) return reading_.clear(), false;
     parts_.clear();
     const double share = decoding() ? cfg_.decode_share : -1;
     for (Reading& c : reading_) {
@@ -1067,6 +1078,48 @@ bool HostLoop::read_one(Row& r) {
     return true;
 }
 
+// A call that began beside steps goes on for the rows that come (Model::read_join): a short prompt does not wait for the
+// long ones' next pieces to end, nor they for it.  What cannot join ends the call, as a request does another call.
+void HostLoop::join_reads(bool& worked) {
+    if (!open_call_ || yield_.load() || stop_.load()) return;
+    const auto on = std::count_if(reading_.begin(), reading_.end(), [](const Reading& c) { return !c.over; });
+    if (on == 1 && !decoding() && m_.reads_yield()) {   // a long read all alone is read faster by a call of its own
+        const Reading& c = *std::find_if(reading_.begin(), reading_.end(), [](const Reading& x) { return !x.over; });
+        if (c.n > 4 * cfg_.read_alone_over && std::none_of(rows_.begin(), rows_.end(), [&](const Row& o) { return o.used && &o != c.row; })) return yield_.store(true);
+    }
+    for (Row& r : rows_) {
+        if (!r.used || r.phase != Phase::reading || r.cancel || reads(&r) || r.hold.sits_out(now_ms())) continue;
+        if (!r.req.pictures.empty() || !r.req.img_keys.empty() || !r.rec->img_keys.empty()) {   // (read by itself, once its pictures are ready)
+            if (pic_waiting(r)) continue;
+            pic_next_ = r.req.seq;
+            return yield_.store(true);
+        }
+        if ((int) std::count_if(reading_.begin(), reading_.end(), [](const Reading& c) { return !c.over; }) >= m_.reads_together()) {
+            // no place: it waits for one, unless it is far shorter than a read under way or has waited too long
+            const auto left = [](const Row& x) { return x.req.prompt.size() - x.rec->fed.size(); };
+            if (starved(r, Clock::now()) || std::any_of(reading_.begin(), reading_.end(), [&](const Reading& c) { return !c.over && goes_before(left(r), left(*c.row)); }))
+                return yield_.store(true);
+            continue;
+        }
+        const auto was = reading_.size();
+        if (!read_ready(r, worked)) continue;
+        const auto at = std::find_if(reading_.begin(), reading_.end(), [&](const Reading& c) { return c.row == &r && !c.over; });
+        const size_t i = (size_t) (at - reading_.begin());
+        at->ctx.decode_share = cfg_.decode_share;
+        model::Model::ReadPart part{at->view, std::span<const int32_t>(r.req.prompt.data() + at->pos, (size_t) at->n), &at->ctx, {}};
+        if (reading_.size() > was) parts_.push_back(part);
+        else parts_[i] = part;
+        if (!r.used || r.hold.waiting || r.rec->tier != conv::Tier::device || !m_.read_join(parts_[i])) {
+            at->over = true;
+            return yield_.store(true);
+        }
+        worked = true;
+        std::lock_guard lk(mu_);
+        read_slots_.push_back(r.req.slot);
+        if (std::any_of(in_cancel_.begin(), in_cancel_.end(), [&](const auto& x) { return x.first == r.req.slot && x.second > r.req.seq; })) yield_.store(true);
+    }
+}
+
 bool HostLoop::part_over() {
     if (reading_.size() != parts_.size()) return false;   // (a call of one row)
     for (size_t i = 0; i < reading_.size(); ++i)
@@ -1097,7 +1150,7 @@ void HostLoop::reads_ended(model::Status st) {
     {
         std::lock_guard lk(mu_);
         ended = stop_.load();
-        lone_call_ = false;
+        lone_call_ = open_call_ = false;
         read_slots_.clear();
         if (!quit_) stop_.store(false);
     }

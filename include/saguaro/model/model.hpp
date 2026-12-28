@@ -589,6 +589,10 @@ public:
     // step.  Asked again after true it says true; read_finish() leaves such a part alone.
     virtual bool read_part_over(ReadPart&) { return false; }
     virtual Status read_begin(std::span<ReadPart>) { return Status::fail("this family reads one prompt at a time"); }
+    // A call of parts begun beside steps (decode_share >= 0; one part will do) that others may join: it goes on until every
+    // part is through, each of them told by read_part_over() as it is.  read_join(): false: not now, nothing was done.
+    virtual bool reads_join() const { return false; }
+    virtual bool read_join(ReadPart&) { return false; }
 
     // Steps under way at once: a model over several stages of cards takes the next group of rows while a later stage
     // still works on the one before.  The host sends one step a lane, a conversation in one lane at most, and calls

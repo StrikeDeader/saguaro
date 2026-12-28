@@ -62,9 +62,9 @@ public:
     bool turn() { verdict_ = -1; return pump(false); }
     bool drain();                                      // until no window runs, the lanes keep their results; false: one failed
     // Prompts' tokens through the windows, all kept (RowRun), beside the lanes' steps: a window a stage under way at most.
-    // The caller holds the rows and `runs` until rows_landed().
+    // The caller holds the rows and `runs` until rows_landed() of them; others may begin meanwhile.
     bool rows_begin(std::span<RowRun> runs, const std::atomic<bool>* stop, std::string& err);
-    bool rows_landed();                                // false: still at work; else each run says how far it came
+    bool rows_landed(std::span<RowRun> runs);          // false: still at work; else each run says how far it came
     bool idle() const { return windows_.empty(); }
     bool pumping() const { return pumping_; }          // the caller is inside a launch or a landing (no drain there)
     bool none_runs() const {                           // no stage has a window on its card
@@ -102,7 +102,7 @@ private:
         size_t cell[kRows] = {};                       // its place in the step's logits
         int stage = 0;                                 // the stage it runs on or waits for
         bool on = false, drafts = false;
-        int run[kRows] = {};                           // lane -1: the RowRun of each cell
+        RowRun* run[kRows] = {};                       // lane -1: the RowRun of each cell
         std::chrono::steady_clock::time_point t0{};
     };
     struct LaneRow {
@@ -160,8 +160,7 @@ private:
     cudaStream_t copy_ = nullptr;
     bool copy_mine_ = true;
     bool told_quiet_ = true;
-    std::span<RowRun> runs_;
-    const std::atomic<bool>* runs_stop_ = nullptr;
+    std::vector<RowRun*> runs_;
     int runs_on_ = 0, runs_seq_ = 0;                    // their windows under way; all so far
 
     std::thread bell_;

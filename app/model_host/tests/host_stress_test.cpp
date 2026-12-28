@@ -57,6 +57,7 @@ uint64_t g_seed = 0;
 int g_fail = 0;
 uint64_t g_refuse_seeds = 0;    // seeds whose model-level refusal actually fired (a path-coverage signal)
 uint64_t g_refusals = 0;        // model-level reads/steps refused across the run
+uint64_t g_joined = 0;          // parts that joined a read call under way
 uint64_t g_shared_refusals = 0; // calls for three rows or more that were refused whole
 uint64_t g_held_cancels = 0;    // cancels that came while three chats or more waited for memory
 uint64_t g_held_turns = 0;      // ... and answered chats that came back then
@@ -177,6 +178,7 @@ struct Shape {
     bool beside = false, yields = false, whole = false;
     int asks = 0;        // a read lands after so many questions, a step after a quarter of them
     int over_after = 0;  // 0: a shared read's parts end with the call; else each is through after so many questions more
+    bool joins = false;  // a call beside steps takes the parts that come, and goes on until all of them are through
     int cut = 0;         // 1 in `cut` parts of a shared read comes back stopped (0: none)
 };
 
@@ -209,6 +211,8 @@ struct RefusingModel final : sm::Model {
     sm::ReadCtx* ctx_ = nullptr;
     std::span<ReadPart> parts;
     std::set<const ReadPart*> over;
+    std::vector<ReadPart*> open;   // (a call others join)
+    int joined = 0;
     std::vector<uint64_t> read_convs;
     const std::atomic<bool>* stop = nullptr;
 
@@ -255,11 +259,11 @@ struct RefusingModel final : sm::Model {
     sm::Status read_begin(const sm::SeqView& row, std::span<const int32_t> chunk, sm::ReadCtx& ctx) override {
         wrong += reading || stepping(row.conv) || !sh.beside;
         if (refuses(row.conv)) return ++refused_reads, no_vram();
-        reading = true, down = false, asked = 0, row_ = &row, chunk_ = chunk, ctx_ = &ctx, parts = {}, read_convs = {row.conv};
+        open.clear(), reading = true, down = false, asked = 0, row_ = &row, chunk_ = chunk, ctx_ = &ctx, parts = {}, read_convs = {row.conv};
         return {};
     }
     sm::Status read_begin(std::span<ReadPart> ps) override {
-        wrong += reading || !sh.beside || ps.size() < 2 || (int) ps.size() > sh.together;
+        wrong += reading || !sh.beside || ps.size() < (reads_join() && ps[0].ctx->decode_share >= 0 ? 1u : 2u) || (int) ps.size() > sh.together;
         std::vector<uint64_t> convs;
         for (ReadPart& p : ps) {
             wrong += stepping(p.row.conv) || std::find(convs.begin(), convs.end(), p.row.conv) != convs.end();
@@ -268,13 +272,40 @@ struct RefusingModel final : sm::Model {
         }
         if (std::none_of(ps.begin(), ps.end(), [](const ReadPart& p) { return p.st.ok; }))
             return refused_whole += ps.size() > 2, ps[0].st;
-        reading = true, down = false, asked = 0, parts = ps, over.clear(), read_convs = convs;
+        reading = true, down = false, asked = 0, parts = ps, over.clear(), read_convs = convs, open.clear();
+        if (reads_join() && ps[0].ctx->decode_share >= 0)
+            for (ReadPart& p : ps)
+                if (p.st.ok) open.push_back(&p);
         return {};
     }
-    bool read_landed() override { return wrong += !reading, ++asked > sh.asks; }
+    bool reads_join() const override { return sh.joins && sh.beside && sh.together > 1; }
+    bool read_join(ReadPart& p) override {
+        wrong += !reading || open.empty() || stepping(p.row.conv) || being_read(p.row.conv) || (int) (open.size() - over.size()) >= sh.together;
+        std::erase_if(open, [&](ReadPart* x) { return over.count(x) > 0; });
+        over.clear();
+        if (open.empty() || rng() % 5 == 0 || refuses(p.row.conv)) return false;
+        p.st = {};
+        open.push_back(&p), read_convs.push_back(p.row.conv), ++joined;
+        return true;
+    }
+    bool ends_now(const ReadPart& p) const { return (stop && stop->load()) || (p.ctx->yield && p.ctx->yield->load()); }
+    bool read_landed() override {
+        wrong += !reading, ++asked;
+        if (open.empty()) return asked > sh.asks;
+        for (const ReadPart* p : open)
+            if (!over.count(p)) return ends_now(*p);
+        return true;
+    }
     bool read_part_over(ReadPart& p) override {
-        wrong += !reading || &p < parts.data() || &p >= parts.data() + parts.size();
+        wrong += !reading || (open.empty() && (&p < parts.data() || &p >= parts.data() + parts.size()));
         if (over.count(&p)) return true;
+        if (!open.empty()) {
+            if (std::find(open.begin(), open.end(), &p) == open.end() || ends_now(p) || rng() % (uint64_t) (sh.asks + 1) != 0) return false;
+            over.insert(&p);
+            std::erase(read_convs, p.row.conv);
+            p.st = work(p.row, p.chunk, *p.ctx, false);
+            return true;
+        }
         if (!p.st.ok || sh.over_after == 0 || asked < sh.over_after * (int) (over.size() + 1)) return false;
         over.insert(&p);
         std::erase(read_convs, p.row.conv);
@@ -284,6 +315,12 @@ struct RefusingModel final : sm::Model {
     sm::Status read_finish() override {
         wrong += !reading;
         reading = false;
+        if (!open.empty()) {
+            parts = {};
+            for (ReadPart* p : std::exchange(open, {}))
+                if (!over.count(p)) p->st = work(p->row, p->chunk, *p->ctx, true);
+            return {};
+        }
         if (parts.empty()) return work(*row_, chunk_, *ctx_, false);
         for (ReadPart& p : std::exchange(parts, {}))
             if (p.st.ok && !over.count(&p)) p.st = work(p.row, p.chunk, *p.ctx, true);
@@ -525,6 +562,7 @@ void run_seed(uint64_t seed) {
         shape.asks = pick2(0.6) ? ri2(1, 12) : 0;
         shape.over_after = pick2(0.4) ? ri2(1, 4) : 0;
         shape.cut = pick2(0.3) ? ri2(2, 6) : 0;
+        shape.joins = (seed / 3) % 2 == 0;
         wait_on_shortfall = pick2(0.2);
         refuse_who = pick2(0.5) ? 0 : ri2(1, 3);
         if (corner) {
@@ -778,6 +816,7 @@ void run_seed(uint64_t seed) {
         const uint64_t n = (uint64_t) r.refuse_model()->refused_reads + (uint64_t) r.refuse_model()->refused_steps;
         g_refusals += n;
         g_shared_refusals += (uint64_t) r.refuse_model()->refused_whole;
+        g_joined += (uint64_t) r.refuse_model()->joined;
         if (n > 0) ++g_refuse_seeds;
     }
 
@@ -805,6 +844,7 @@ void print_coverage() {   // (a REPORT signal: the model-level refusal path - wh
                  (unsigned long long) g_refuse_seeds, (unsigned long long) g_refusals);
     std::fprintf(stderr, "host_stress_test: %llu calls for three rows or more refused whole; while three or more waited: %llu cancels, %llu faults, %llu chats back\n",
                  (unsigned long long) g_shared_refusals, (unsigned long long) g_held_cancels, (unsigned long long) g_held_faults, (unsigned long long) g_held_turns);
+    std::fprintf(stderr, "host_stress_test: %llu parts joined a read call under way\n", (unsigned long long) g_joined);
 }
 
 }  // namespace

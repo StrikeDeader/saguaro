@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <list>
 #include <mutex>
 #include <functional>
 #include <span>
@@ -34,7 +35,7 @@ public:
     std::function<void(const RowState&, bool)> busy;                                            // StateBinding::busy
     // Tokens through the decode windows, beside the steps under way (StepPipe::rows_begin / rows_landed).
     std::function<bool(std::span<RowRun>, const std::atomic<bool>* stop, std::string&)> rows_begin;
-    std::function<bool()> rows_landed;
+    std::function<bool(std::span<RowRun>)> rows_landed;
     std::function<bool(std::string&)> land_steps;      // every step under way has landed: before experts' slots are lent
     std::function<bool(std::string&)> room;            // VRAM for the launches of a read (HostEngine's card_room)
     std::function<bool(std::string&)> quiet_experts;   // the adaptive tier moves nothing any more (TierLoop::quiesce)
@@ -60,6 +61,7 @@ public:
     Status begin(std::span<Model::ReadPart> parts);    // several rows' reads at once, by the prompt path's queue
     bool landed();                                     // on the host's thread: the last tokens go into the windows meanwhile
     Status finish();
+    bool join(Model::ReadPart& part);                  // Model::read_join
     bool part_over(Model::ReadPart& part);   // a short read among several: its last token is through (Model::read_part_over)
     int64_t short_most() const { return std::max<int64_t>(lane_max_, st_.options->short_read); }
     bool reading() const { return busy_; }
@@ -93,7 +95,10 @@ private:
     Status end();
     Status refuse(std::string err);
     // A chunk's tokens from `from` on through the windows: into runs_, all of those run, how far one came.
-    void add_run(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead);
+    void add_run(const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead) {
+        fill_run(runs_.emplace_back(), seat, row, chunk, ctx, from, ahead);
+    }
+    void fill_run(RowRun& r, const RowState& seat, const SeqView& row, std::span<const int32_t> chunk, ReadCtx& ctx, int64_t from, int64_t ahead);
     void run_rows();
     static Status ran(const RowRun& r, int64_t from);
     // SAGUARO_FAST_LANE(_MAX): so few tokens left to read go through the windows
@@ -119,8 +124,27 @@ private:
         std::atomic<bool> failed{false};
         std::mutex mu;
         std::string err;
+        std::vector<RowRun> run;                       // (an open call: its tokens through the windows, once they began)
     };
     std::deque<Shared> shared_;
+    // A call others join (begin() beside steps): the read's thread feeds what stands in `parts` until all of it is read.
+    // The host's thread sees to each part's last tokens and adds the new ones.
+    struct {
+        bool on = false;
+        std::mutex mu;                                 // parts, their `fed`, closed
+        std::list<std::shared_ptr<Shared>> parts;
+        bool closed = true;                            // the thread takes no more
+        bool more = false;                             // a part's prompt goes on after it
+        const std::atomic<bool>* yield = nullptr;
+    } open_;
+    Status begin_open(std::span<Model::ReadPart> parts);
+    void run_open();
+    void open_tail(Shared& s, int64_t from);
+    bool open_over(Shared& s);
+    bool open_landed();
+    Status end_open();
+    std::shared_ptr<strata::prefill::PromptJob> job_of(std::shared_ptr<Shared> s, int64_t a, int64_t z, bool urgent);
+    bool covers(int64_t tokens, int64_t reach, const RowState& seat);
     // ... before it begins: its seat, its room
     struct Prepared {
         Model::ReadPart* part = nullptr;

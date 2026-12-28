@@ -326,6 +326,7 @@ private:
         std::list<conv::Point> points;
         int64_t most = 0;               // (what the RAM takes)
     } ahead_;
+    void join_reads(bool& worked);    // the rows that wait to be read go into the call under way
     bool part_over();             // one of the call's parts is through and not yet answered
     void parts_ended();
     void admit();
@@ -421,6 +422,7 @@ private:
     std::vector<Row> rows_;
     std::deque<Pending> queue_;
     std::vector<Row*> read_order_;   // read_rows' scratch
+    uint64_t pic_next_ = 0;          // the request with pictures a call of others ended for (0: none)
     double read_rate_ = 0;        // prompt tokens a ms, measured (0: not yet)
     double decode_due_ms_ = 0;    // decode time owed since the last read beside it
     std::vector<Reading> reading_;   // the read call under way, its rows (empty: none)
@@ -465,6 +467,7 @@ private:
     std::atomic<bool> stop_{false};   // the model's stop flag: quit() sets it, or the cancel of the chat being read; prefill pieces see it
     mutable std::mutex mu_;
     bool lone_call_ = false;          // (with mu_) a read of up to lone_chunk is under way
+    bool open_call_ = false;          // (with mu_) rows join the call under way (Model::read_join): a request does not end it
     std::atomic<bool> yield_{false};  // a request came while a read was under way (ReadCtx::yield)
     std::atomic<bool> news_{false};   // in_submit_ holds a request
     std::vector<int> read_slots_;     // the slots whose read is under way
