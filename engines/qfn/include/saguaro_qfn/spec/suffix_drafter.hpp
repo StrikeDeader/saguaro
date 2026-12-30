@@ -79,6 +79,11 @@ public:
     /// The history end of the last locked match (-1 = none yet).
     long long cursor() const { return cursor_; }
 
+    /// Stay with the passage being copied (off by default).  The index keeps the WAYS latest places of a trigram, so in
+    /// repetitive text the passage a copy comes from is often not among them.  While its distance behind the text's
+    /// end still gives a match at least as long as the index's best, the proposal continues from there.
+    void set_hold(bool on) { hold_ = on; gap_ = 0; }
+
 private:
     struct Slot {
         uint64_t key = 0;             // trigram hash + 1 (0 = empty)
@@ -96,6 +101,9 @@ private:
     bool burst_edit_ = false;
     bool burst_active_ = false;
     long long cursor_ = -1;   // burst-a: the history end of the last locked match
+    int match_at(size_t p, size_t cur) const;   // how many tokens ending at p equal those ending at cur
+    bool hold_ = false;
+    size_t gap_ = 0;          // set_hold: how far behind the text's end the copied passage is (0 = none)
 };
 
 }  // namespace strata::spec

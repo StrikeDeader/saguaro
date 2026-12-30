@@ -17,7 +17,9 @@ class TextDrafts {
 public:
     // `widest`: the tokens a window may hold.
     TextDrafts(int seats, int min_match, int widest)
-        : policy_(widest), copy_(widest - 1), text_((size_t) seats, strata::program::window_plan::SlotText(min_match)) {}
+        : policy_(widest), copy_(widest - 1), text_((size_t) seats, strata::program::window_plan::SlotText(min_match)) {
+        for (auto& t : text_) t.drafter().set_hold(true);
+    }
 
     int most() const { return copy_; }
 

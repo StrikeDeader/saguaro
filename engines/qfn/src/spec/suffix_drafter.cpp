@@ -29,6 +29,7 @@ void SuffixDrafter::reset() {
     std::fill(table_.begin(), table_.end(), Slot{});
     last_match_ = 0;
     cursor_ = -1;
+    gap_ = 0;
 }
 
 uint64_t SuffixDrafter::key_at(size_t end) const {
@@ -74,6 +75,12 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     }
 }
 
+int SuffixDrafter::match_at(size_t p, size_t cur) const {
+    int len = 0;
+    while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
+    return len;
+}
+
 int SuffixDrafter::propose(int max_k, int32_t* out) {
     last_match_ = 0;
     const size_t n = hist_.size();
@@ -92,15 +99,17 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     for (int w = 0; w < s->n; ++w) {
         const size_t p = s->pos[w];
         if (p >= cur) continue;                             // the current suffix itself
-        int len = 0;
-        while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
+        const int len = match_at(p, cur);
         int score = len;
         if (relock && len >= min_match_ && cursor_ >= 0 && (long long) p > cursor_
             && (long long) p - cursor_ <= kRelockWindow)
             score += kRelockBonus;
         if (score > best_score) { best_score = score; best_len = len; best_end = p; }
     }
+    if (hold_ && gap_ > 0 && gap_ <= cur)
+        if (const int len = match_at(cur - gap_, cur); len >= best_len) best_len = len, best_end = cur - gap_;
     if (best_len < min_match_) return 0;
+    if (hold_ && best_len >= 2 * min_match_) gap_ = cur - best_end;   // (a short match is no passage yet)
     if (burst_edit_) cursor_ = (long long) best_end;        // the cursor follows the lock while the switch is on
     last_match_ = best_len;
     int k = 0;

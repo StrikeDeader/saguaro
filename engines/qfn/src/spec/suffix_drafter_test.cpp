@@ -349,6 +349,29 @@ void unit_tests() {
             check(bad == 0 && compared > 500 && edits > 50, "burst: randomized gate-down identity and re-lock soundness");
         }
     }
+    {   // set_hold: a passage followed by more than WAYS places that share its trigram
+        std::vector<int32_t> h;
+        for (int i = 0; i < 40; ++i) h.push_back(i == 20 ? 7 : i == 21 ? 8 : i == 22 ? 9 : 100 + i);
+        for (int r = 0; r < SuffixDrafter::WAYS + 2; ++r) for (int32_t t : {7, 8, 9, 500 + r}) h.push_back(t);
+        for (bool hold : {false, true}) {
+            SuffixDrafter d(3, 32, 256);
+            d.set_hold(hold);
+            d.append(h.data(), h.size());
+            int32_t out[8];
+            d.append(&h[0], 20);          // the copy, up to the repeated trigram
+            check(d.propose(3, out) == 3 && out[0] == 7 && out[2] == 9, "hold: the copy is found");
+            d.append(&h[20], 3);
+            const int n = d.propose(4, out);
+            check(n > 0 && (out[0] == h[23]) == hold, "hold: the passage is kept through a repeated trigram");
+            check(!hold || d.last_match() == 23, "hold: the passage's match length");
+            const int32_t other[] = {900, 901, 902};
+            d.append(other, 3);
+            check(d.propose(4, out) == 0, "hold: text that left the passage proposes nothing");
+            d.reset();
+            d.append(&h[0], 4);
+            check(d.propose(4, out) == 0, "hold: a reset forgets the passage");
+        }
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace
