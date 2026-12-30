@@ -24,6 +24,7 @@ public:
     // The window's drafts: `n` MTP ones of which `sure` are to be verified, or a copy written over them.  How many there are.
     int pick(int seat, std::span<const int32_t> text, int32_t next, uint64_t request, int room, int32_t* drafts, float* prob, int n, int sure) {
         now_ = {};
+        now_.request = request;
         int w = std::min(sure, room);
         if (n > 0) {
             strata::program::window_plan::SlotText& t = text_[(size_t) seat];
@@ -43,8 +44,10 @@ public:
         return w;
     }
 
-    // The window of the last pick() kept `kept` of its rows and took `ms` with the drafts after it.
-    void learn(int kept, double ms) {
+    // The window of the last pick() kept `kept` of its rows and took `ms` with the drafts after it.  `request`: whose turn
+    // it is now.  Another request's: `ms` also holds the wait between the two and the prompt's read, no window's time.
+    void learn(uint64_t request, int kept, double ms) {
+        if (request != now_.request) return forget();
         if (now_.rows > 0) policy_.observe(now_.copy, now_.rows, kept - 1, now_.match, ms);
         if (now_.copy) ++windows_, taken_ += kept - 1, offered_ += now_.rows - 1;
         now_ = {};
@@ -56,7 +59,7 @@ public:
     int64_t offered() const { return offered_; }
 
 private:
-    struct Round { int rows = 0, match = 0; bool copy = false; } now_;
+    struct Round { uint64_t request = 0; int rows = 0, match = 0; bool copy = false; } now_;
     strata::spec::DraftPolicy policy_;
     int copy_;
     std::vector<strata::program::window_plan::SlotText> text_;

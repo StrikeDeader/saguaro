@@ -375,7 +375,7 @@ Status SeatDrafts::propose(std::span<const spec::DraftReq> reqs, spec::DraftOut&
                 if (m.text) {
                     const bool read = reading && reading();
                     const uint64_t graphs = captures ? captures() : 0;
-                    if (seat == text_last && m.text_kept > 0 && !read && graphs == m.text_captures) m.text->learn(m.text_kept, Impl::ms_from(m.text_from));
+                    if (seat == text_last && m.text_kept > 0 && !read && graphs == m.text_captures) m.text->learn(reqs[i].request, m.text_kept, Impl::ms_from(m.text_from));
                     else m.text->forget();
                     float* const q = out.q.empty() ? nullptr : &out.q[i * (size_t) out.stride];
                     out.n[i] = m.text->pick(seat, reqs[i].text, reqs[i].anchor, reqs[i].request, std::min(reqs[i].max_drafts, out.stride),
